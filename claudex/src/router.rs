@@ -1035,7 +1035,7 @@ impl Router {
             );
             return;
         }
-        if side == Side::Claude
+        if side != Side::Codex
             && message["method"] == "thread/resume"
             && message["params"]["threadId"]
                 .as_str()

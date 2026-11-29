@@ -31,7 +31,11 @@ For example, a Codex parent can call:
 
 A Claude parent uses `harness: "codex"` and a model from Codex's catalog. Cross-
 harness children receive a fresh task briefing; transcripts are not forked.
-The selected harness's model catalog is checked before creating the child.
+For a configured ACP provider, use `harness: "acp"` and the exact model ID from
+the desktop picker, such as `gemini-4-neon`. The router checks both the configured
+model list and the provider's catalog before creating the child. Existing chats
+whose saved tool schema only accepts the two native harnesses can use
+`harness: "codex"` for an ACP model. Native Codex catalog matches take precedence.
 
 ## Permissions and scope
 
@@ -58,6 +62,10 @@ external sandboxes and permission settings that the target cannot reproduce are
 rejected. In particular, Claude currently cannot reproduce read-only profiles,
 granular approval policies or temporary-directory exclusions. Unknown effective
 permissions cause an error rather than a fallback to broader access.
+
+ACP agents run tools in the provider's process and require a confirmed full-access
+parent. The child inherits the approval policy and reviewer. An ACP child can
+receive direct input, follow-ups and interruption through its facade.
 
 The router retains authoritative start/resume/settings snapshots. It avoids
 rejoining an active Codex parent: the installed app-server can invalidate pending

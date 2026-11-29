@@ -9,6 +9,7 @@ impl From<Harness> for Side {
         match harness {
             Harness::Codex => Self::Codex,
             Harness::Claude => Self::Claude,
+            Harness::Acp => Self::Acp,
         }
     }
 }
@@ -57,9 +58,11 @@ const EARLY_CALL_GRACE: Duration = Duration::from_secs(10);
 pub(super) enum Step {
     Models {
         call: String,
+        harness: Harness,
     },
     Snapshot {
         call: String,
+        harness: Harness,
     },
     Started {
         call: String,
@@ -409,20 +412,25 @@ impl Router {
                 );
                 return;
             }
-            let target = if arguments["harness"] == "claude" {
-                Side::Claude
-            } else {
-                Side::Codex
-            };
-            if target == Side::Claude && !self.claude_available() {
-                self.finish_agent_call(&id, Err("The Claude service is reconnecting".into()));
+            let harness: Harness =
+                serde_json::from_value(arguments["harness"].clone()).expect("validated harness");
+            let target = Side::from(harness);
+            if target == Side::Acp && !self.is_acp_model(arguments["model"].as_str().unwrap()) {
+                self.finish_agent_call(
+                    &id,
+                    Err("Requested model is not configured for local ACP".into()),
+                );
+                return;
+            }
+            if target != Side::Codex && !self.facade_available(target) {
+                self.finish_agent_call(&id, Err(format!("{} is reconnecting", target.service())));
                 return;
             }
             self.agent_request(
                 target,
                 "model/list",
                 json!({"limit":1000}),
-                Step::Models { call: id },
+                Step::Models { call: id, harness },
             );
             return;
         }
@@ -522,7 +530,7 @@ impl Router {
                 .to_owned()
         });
         match step {
-            Step::Models { call } => {
+            Step::Models { call, harness } => {
                 let Some(pending) = self.agents.pending.get(&call) else {
                     return;
                 };
@@ -537,6 +545,10 @@ impl Router {
                     {
                         let parent = pending.parent.clone();
                         let source = pending.side;
+                        let step = Step::Snapshot {
+                            call: call.clone(),
+                            harness,
+                        };
                         if let Some(snapshot) = self
                             .agents
                             .snapshots
@@ -544,17 +556,33 @@ impl Router {
                             .filter(|_| !self.agents.stale_snapshots.contains(&parent))
                             .cloned()
                         {
-                            self.agent_continue(source, Step::Snapshot { call }, Ok(snapshot));
+                            self.agent_continue(source, step, Ok(snapshot));
                         } else if source == Side::Claude {
                             self.agent_request(
                                 source,
                                 "thread/resume",
                                 json!({"threadId":parent,"excludeTurns":true}),
-                                Step::Snapshot { call },
+                                step,
                             );
                         } else {
                             self.finish_agent_call(&call,Err("The native server has not confirmed the parent's current permissions; refresh its settings between turns before delegating".into()));
                         }
+                    }
+                    // Existing desktop chats retain the two-harness tool schema.
+                    // Prefer a genuine Codex catalog match before consulting ACP.
+                    Ok(_)
+                        if side == Side::Codex
+                            && self.is_acp_model(pending.arguments["model"].as_str().unwrap()) =>
+                    {
+                        self.agent_request(
+                            Side::Acp,
+                            "model/list",
+                            json!({"limit":1000}),
+                            Step::Models {
+                                call,
+                                harness: Harness::Acp,
+                            },
+                        );
                     }
                     Ok(_) => self.finish_agent_call(
                         &call,
@@ -566,7 +594,7 @@ impl Router {
                     Err(error) => self.finish_agent_call(&call, Err(error)),
                 }
             }
-            Step::Snapshot { call } => {
+            Step::Snapshot { call, harness } => {
                 let Some(pending) = self.agents.pending.get(&call) else {
                     return;
                 };
@@ -577,21 +605,23 @@ impl Router {
                         return;
                     }
                 };
-                let harness: Harness =
-                    serde_json::from_value(pending.arguments["harness"].clone()).unwrap();
                 let params = delegation::child_params(
                     &snapshot,
                     harness,
                     pending.arguments["model"].as_str().unwrap(),
                     pending.arguments["effort"].as_str(),
                 );
-                let params = match params {
+                let mut params = match params {
                     Ok(params) => params,
                     Err(error) => {
                         self.finish_agent_call(&call, Err(error.to_string()));
                         return;
                     }
                 };
+                if harness == Harness::Acp {
+                    params["modelProvider"] =
+                        json!(self.acp.as_ref().expect("configured ACP model").provider_id);
+                }
                 let agent = Agent {
                     id: String::new(),
                     parent: pending.parent.clone(),
@@ -672,7 +702,7 @@ impl Router {
                     self.agents.attached.insert(agent.id.clone());
                 }
                 self.threads.insert(agent.id.clone(), side);
-                if side == Side::Claude {
+                if side != Side::Codex {
                     self.facade_loaded.insert(agent.id.clone());
                 }
                 let child = agent.id.clone();
@@ -758,7 +788,7 @@ impl Router {
                     self.agents.scopes.insert(scope, child.clone());
                     self.agents.attached.insert(child.clone());
                 }
-                if side == Side::Claude {
+                if side != Side::Codex {
                     self.facade_loaded.insert(child.clone());
                 }
                 let agent = self.agents.registry.agents.get_mut(&child).unwrap();

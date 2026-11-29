@@ -20,6 +20,7 @@ pub const MAX_RUNNING: usize = 10;
 pub enum Harness {
     Codex,
     Claude,
+    Acp,
 }
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -34,8 +35,8 @@ pub fn catalog() -> Vec<Value> {
     vec![
         tool(
             "spawn_agent",
-            "Start a visible child agent in Codex or Claude. Supply a self-contained task briefing; history is not forked. Workspace and native approvals are inherited. Returns agent_id immediately; use wait_agent for the result.",
-            json!({"harness":{"type":"string","enum":["codex","claude"]},"model":target,"message":text,
+            "Start a visible child agent in Codex, Claude or the configured ACP provider. ACP requires an advertised model and a full-access parent. Supply a self-contained task briefing. Workspace and native approvals are inherited. Returns agent_id immediately; use wait_agent for the result.",
+            json!({"harness":{"type":"string","enum":["codex","claude","acp"]},"model":target,"message":text,
                 "name":{"type":"string","minLength":1,"maxLength":120},
                 "effort":{"type":"string","enum":["low","medium","high","xhigh","max","ultra"]}}),
             &["harness", "model", "message"],
@@ -139,12 +140,15 @@ pub fn child_params(
         "disabledPluginIds":snapshot["disabledPluginIds"].as_array().cloned().unwrap_or_default(),
         "developerInstructions":"You are a delegated child agent. Complete the supplied task within its scope, preserve user work, and return a concise result with evidence and validation. Use claudex_agents for cross-harness delegation. Do not commit, push, deploy or send messages to others unless the task explicitly authorizes it."});
     match harness {
-        Harness::Claude => {
+        Harness::Claude | Harness::Acp => {
+            if harness == Harness::Acp && sandbox["type"] != "dangerFullAccess" {
+                bail!("Local ACP agents require a full-access parent");
+            }
             if ![json!("on-request"), json!("never")].contains(policy) {
-                bail!("Claude cannot reproduce the parent's approval policy");
+                bail!("{harness:?} cannot reproduce the parent's approval policy");
             }
             let native: crate::sandbox::Policy = serde_json::from_value(sandbox.clone())
-                .context("Claude cannot reproduce the parent's sandbox policy")?;
+                .context("Unsupported parent sandbox policy")?;
             native.validate()?;
             if native.is_read_only() {
                 bail!(
@@ -252,6 +256,16 @@ pub struct Agent {
 }
 
 impl Agent {
+    fn filename(&self) -> String {
+        // Older routers parse every .json record and reject unknown harnesses.
+        // They can continue opening the native registry alongside ACP children.
+        let extension = if self.harness == Harness::Acp {
+            "acp"
+        } else {
+            "json"
+        };
+        format!("{}.{extension}", self.id)
+    }
     pub fn state(&self) -> Value {
         json!({"agent_id":self.id,"parent_thread_id":self.parent,"harness":self.harness,
             "name":self.name,"status":self.status,"report":self.report})
@@ -295,7 +309,10 @@ impl Registry {
         };
         for entry in fs::read_dir(directory)? {
             let path = entry?.path();
-            if path.extension().and_then(|v| v.to_str()) != Some("json") {
+            if !matches!(
+                path.extension().and_then(|v| v.to_str()),
+                Some("json" | "acp")
+            ) {
                 continue;
             }
             let agent: Agent = serde_json::from_slice(&fs::read(&path)?)?;
@@ -315,7 +332,7 @@ impl Registry {
         let Some(directory) = &self.directory else {
             return Ok(());
         };
-        let path = directory.join(format!("{}.json", agent.id));
+        let path = directory.join(agent.filename());
         let temporary = directory.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
         let write = || -> Result<()> {
             use std::io::Write;
@@ -340,16 +357,17 @@ impl Registry {
     }
     /// Forget a delegated agent whose thread was deleted.
     pub fn remove(&mut self, id: &str) -> Result<()> {
-        if self.agents.remove(id).is_none() {
-            return Ok(());
-        }
-        let Some(directory) = &self.directory else {
+        let Some(agent) = self.agents.get(id) else {
             return Ok(());
         };
-        match fs::remove_file(directory.join(format!("{id}.json"))) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
-            _ => Ok(()),
+        if let Some(directory) = &self.directory
+            && let Err(error) = fs::remove_file(directory.join(agent.filename()))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error.into());
         }
+        self.agents.remove(id);
+        Ok(())
     }
     pub fn root<'a>(&'a self, caller: &'a str) -> &'a str {
         self.agents.get(caller).map_or(caller, |agent| &agent.root)
