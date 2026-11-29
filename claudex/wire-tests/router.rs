@@ -650,6 +650,81 @@ async fn native_mcp_delegation_works_in_both_directions_with_linked_history() {
 }
 
 #[tokio::test]
+async fn codex_delegates_only_configured_acp_models_with_inherited_full_access() {
+    let facade = Facade::start_with_local_acp().await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    for (harness, sandbox, model, rejection) in [
+        (
+            "acp",
+            "workspace-write",
+            "fake-b",
+            Some("full-access parent"),
+        ),
+        ("codex", "read-only", "fake-b", Some("full-access parent")),
+        (
+            "acp",
+            "danger-full-access",
+            "fake-c",
+            Some("not configured"),
+        ),
+        ("acp", "danger-full-access", "fake-b", None),
+        ("codex", "danger-full-access", "fake-b", None),
+    ] {
+        let parent = desktop
+            .thread(json!({"model":"gpt-fake","cwd":facade._state.path(),
+            "sandbox":sandbox,"approvalPolicy":"never","approvalsReviewer":"user"}))
+            .await;
+        let mut actions = vec![json!({"tool":"spawn_agent","arguments":{
+            "harness":harness,"model":model,"effort":"high","message":"history"}})];
+        if rejection.is_none() {
+            actions.push(
+                json!({"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10000}}),
+            );
+        }
+        desktop
+            .turn(&parent, "gpt-fake", &script(json!(actions)))
+            .await;
+        let completed = desktop.completed(&parent).await;
+        let replies = reports(&completed);
+        let children = desktop
+            .ok("thread/list", json!({"parentThreadId":parent}))
+            .await;
+        if let Some(reason) = rejection {
+            assert_eq!(replies[0]["isError"], true, "{replies:?}");
+            assert!(replies[0].to_string().contains(reason), "{replies:?}");
+            assert!(ids(&children).is_empty());
+            continue;
+        }
+        assert_ne!(replies[0]["isError"], true, "{replies:?}");
+        let spawned = result(&replies[0]);
+        let child = spawned["agent_id"].as_str().unwrap();
+        assert_eq!(ids(&children), [child]);
+        assert_eq!(spawned["harness"], "acp");
+        let waited = result(&replies[1]);
+        assert_eq!(waited["status"], "completed", "{waited}");
+        assert!(
+            waited["report"]
+                .as_str()
+                .unwrap()
+                .contains("model=fake-b effort=high"),
+            "{waited}"
+        );
+        let opened = desktop
+            .ok(
+                "thread/resume",
+                json!({"threadId":child,"model":"fake-a","sandbox":"workspace-write"}),
+            )
+            .await;
+        assert_eq!(opened["thread"]["parentThreadId"], parent);
+        assert_eq!(opened["modelProvider"], "fake-provider");
+        assert_eq!(opened["model"], model);
+        assert_eq!(opened["approvalPolicy"], "never");
+        assert_eq!(opened["approvalsReviewer"], "user");
+        assert_eq!(opened["sandbox"]["type"], "dangerFullAccess");
+    }
+}
+
+#[tokio::test]
 async fn codex_parent_delegates_after_switching_to_approve_for_me() {
     for method in ["thread/settings/update", "turn/start"] {
         let facade = Facade::start(env!("CARGO_BIN_EXE_fake-claude")).await;
