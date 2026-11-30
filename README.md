@@ -1,44 +1,42 @@
 # Comradex
 
-Comradex runs on your computer and helps you use the coding agents and
-subscriptions you already have. It lets Codex share work across your ChatGPT
-subscriptions and Claude Code share work across your Claude subscriptions.
-It can also give Codex Desktop and Claude Desktop more agents and models to
-choose from, including models running on your own machine.
+Comradex is a local Rust relay that pools ChatGPT subscription accounts for
+Codex and Claude subscription accounts for Claude Code. Codex Desktop can use
+Comradex to launch the native Claude Code harness with a Claude subscription.
+Claude Desktop uses its own harness and can call eligible OpenAI models through
+Comradex using an authorized ChatGPT plan.
 
 ## Pool accounts for Codex and Claude Code
 
-Keep using Codex or Claude Code as usual. Once you connect the client to
-Comradex, it sends requests through the accounts you've signed in. Codex uses
-your ChatGPT accounts, and Claude Code uses your Claude accounts.
+Codex and Claude Code connect to separate loopback listeners. Each listener
+routes eligible inference requests through its configured account pool.
 
 ```mermaid
 flowchart LR
     subgraph relay["Comradex"]
-        codexPool["ChatGPT account pool"]
-        claudePool["Claude account pool"]
+        codexPool["Codex listener"]
+        claudePool["Claude Code listener"]
     end
-    codex["Codex"] --> codexPool --> chatgpt["Your ChatGPT accounts"]
-    claude["Claude Code"] --> claudePool --> anthropic["Your Claude accounts"]
+    codex["Codex"] --> codexPool --> chatgpt["ChatGPT account pool"]
+    claude["Claude Code"] --> claudePool --> anthropic["Claude account pool"]
 ```
 
-For example, add a second ChatGPT subscription and Comradex can start new Codex
-chats on whichever account has quota available. It tries to keep a chat on the
-same account. If an account hits a limit, Comradex can use another when the
-request can safely move. You can also [prefer one account or save one for later](docs/accounts.md#inspecting-and-removing-accounts).
+Comradex uses remaining quota and reset times to select accounts for new
+sessions. It keeps a session on the same account when possible and can retry
+eligible requests on another account after a quota rejection. See the
+[routing rules](docs/routing.md) and [account preferences](docs/accounts.md#inspecting-and-removing-accounts).
 
 ### Quick start for account pooling
 
-On macOS, install Comradex and create its configuration:
+On macOS, install Comradex and initialize its config.
 
 ```sh
 brew install nicosuave/tap/comradex
 comradex init
 ```
 
-**For Codex**, `init` picks up your existing ChatGPT sign-in when it is available
-to the CLI. Give the next account a name, such as `work`, and follow the
-sign-in prompt. Then start Comradex at login and connect Codex to it.
+**Codex.** `init` connects the existing file-based Codex login when available.
+`account add` signs in another ChatGPT account through Codex device auth.
 
 ```sh
 comradex account add work
@@ -46,12 +44,12 @@ comradex service install
 comradex install
 ```
 
-Quit and reopen Codex to load the new settings. Repeat `comradex account add`
-with a different name for each extra account.
+`service install` starts the relay and registers it with launchd.
+`comradex install` sets `openai_base_url` in the Codex config. Restart Codex
+to load it. Repeat `account add` with a different name for each account.
 
-**For Claude Code**, add each Claude subscription through Claude Code's sign-in
-flow. Install Claude Code first if you don't already have it. Run these
-commands after `comradex init`.
+**Claude Code.** Install Claude Code before running these commands.
+`account add --claude` signs in each Claude subscription through Claude Code.
 
 ```sh
 comradex account add personal --claude
@@ -60,8 +58,9 @@ comradex service install
 comradex install --listener claude
 ```
 
-Restart Claude Code and keep your usual Claude Code sign-in. You can use both
-setups with the same running Comradex service.
+`install --listener claude` sets `ANTHROPIC_BASE_URL` in Claude Code's settings.
+Restart Claude Code and keep its usual subscription sign-in. One Comradex
+service can run both listeners.
 
 Run `comradex status` to check the service and your accounts. Run
 `comradex uninstall` to restore the previous client settings.
@@ -70,52 +69,44 @@ On Linux, get a binary from [GitHub Releases](https://github.com/nicosuave/comra
 and [run the relay in a terminal](docs/installation.md#run-in-the-foreground).
 On macOS, you can use the same foreground setup in place of the login service.
 
-## Use more agents in your desktop app
-
-Both integrations are optional. The Comradex service can host the Codex Desktop
-model picker and the Claude Desktop gateway.
+## Subscription access across harnesses
 
 ```mermaid
 flowchart LR
-    codex["Codex Desktop"] --> picker["Comradex model picker"]
-    picker --> native["Codex, Claude Code, ACP agents, or local models"]
-    claude["Claude Desktop"] --> gateway["Comradex gateway"]
-    gateway --> backends["MLX-Serve and other configured backends"]
+    codex["Codex Desktop"] --> picker["Comradex model picker"] --> harness["Claude Code harness"] --> anthropic["Claude subscription"]
+    claude["Claude Desktop harness"] --> gateway["Comradex Messages gateway"]
+    gateway --> openai["OpenAI inference via ChatGPT plan"]
+    gateway --> local["MLX-Serve"]
 ```
 
-See [Codex Desktop routing](claudex/README.md) for setup and migration.
-The [Claude Desktop gateway](docs/claude-desktop.md) exposes local MLX-Serve
-models and OpenAI models through an explicitly authorized ChatGPT plan.
+### Claude Code in Codex Desktop
 
-Use a release that includes `comradex enable-model-picker`, or build this
-checkout with `cargo build --locked --bin comradex` and use
+Comradex routes GPT chats to the native Codex app-server and Claude chats to
+the installed Claude Code harness. Each harness owns its chat history and tool
+execution. Claude Code uses its subscription login or the Claude account pool
+configured above.
+
+On macOS, install Claude Code and sign in with `claude auth login`. Run
+`comradex enable-model-picker`, then quit and reopen Codex Desktop. To build
+Comradex from this checkout, run `cargo build --locked --bin comradex` and use
 `./target/debug/comradex`.
 
-### Codex Desktop
+The [Codex Desktop routing guide](claudex/README.md) covers migration, SSH
+connections, local Responses-compatible models via MLX-Serve, and OpenCode
+and Gemini CLI via the Agent Client Protocol (ACP).
 
-Start a GPT chat, a Claude Code chat, or a chat with another agent from the same
-model picker. Existing chats keep their original history and runtime. A Claude
-Code chat runs through your installed Claude Code. To pool Claude accounts,
-connect Claude Code to Comradex using the quick start above.
+### OpenAI inference in Claude Desktop
 
-To use Claude models, first install Claude Code and sign in with
-`claude auth login`. Then run `comradex enable-model-picker` on macOS, quit
-and reopen Codex Desktop, and choose a model in a new chat.
+Claude Desktop owns the chat history and tool loop. It sends Anthropic Messages
+requests to Comradex. Comradex calls the OpenAI Responses API using a separately
+authorized ChatGPT plan or forwards the request to a local MLX-Serve instance.
+See [Claude Desktop gateway setup](docs/claude-desktop.md).
 
-The routing guide also covers agents that support the Agent Client Protocol
-(ACP), local models, and connections to another Mac.
+## Quota reporting
 
-### Claude Desktop
-
-Claude Desktop keeps the chat history and uses Comradex to reach the model
-you choose. Follow the [Claude Desktop setup guide](docs/claude-desktop.md)
-to set up MLX-Serve and see the other backends your build supports.
-
-## See how much usage you have left
-
-The macOS menu app and desktop widget show remaining Codex and Claude quota.
-The menu also shows when each limit resets. With Comradex running on macOS 14 or
-later, install the menu app:
+The macOS menu app and widget show remaining quota per Codex and Claude account.
+The menu also shows reset times. Install the app on macOS 14 or later with
+the relay running.
 
 ```sh
 brew install --cask nicosuave/tap/comradex-menu
