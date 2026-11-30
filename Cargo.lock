@@ -389,6 +389,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
  "webpki-roots",
  "xxhash-rust",
 ]
