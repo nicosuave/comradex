@@ -71,17 +71,18 @@ On Linux, get a binary from [GitHub Releases](https://github.com/nicosuave/comra
 and [run the relay in a terminal](docs/installation.md#run-in-the-foreground).
 On macOS, you can use the same foreground setup in place of the login service.
 
-## Subscription access across harnesses
+## Desktop harnesses and inference providers
 
 ```mermaid
 flowchart LR
     codex["Codex Desktop"] --> server["Comradex app-server"]
     server --> native["Native Codex app-server"]
+    native -->|Local Responses API| mlx["Local MLX-Serve"]
     server --> harness["Claude Code harness"] --> anthropic["Claude subscription"]
     server -->|ACP| agy["Antigravity (agy)"]
     claude["Claude Desktop harness"] --> gateway["Comradex Messages gateway"]
-    gateway --> openai["OpenAI inference via ChatGPT plan"]
-    gateway --> local["MLX-Serve"]
+    gateway -->|Responses API| openai["OpenAI via ChatGPT plan"]
+    gateway -->|Messages API| mlx
 ```
 
 ### Claude Code in Codex Desktop
@@ -98,10 +99,9 @@ On macOS, install Claude Code and sign in with `claude auth login`. Run
 Comradex from this checkout, run `cargo build --locked --bin comradex` and use
 `./target/debug/comradex`.
 
-The [Codex Desktop routing guide](claudex/README.md) covers migration, SSH,
-and local Responses-compatible models via MLX-Serve. Other clients can run
-[`comradex app-server --stdio`](claudex/README.md#standalone-app-server) to use
-Claude Code or an ACP harness over the same protocol.
+The [Codex Desktop routing guide](claudex/README.md) covers migration and SSH.
+Other clients can run [`comradex app-server --stdio`](claudex/README.md#standalone-app-server)
+to use Claude Code or an ACP harness over the same protocol.
 
 ### Antigravity in Codex Desktop
 
@@ -119,7 +119,15 @@ and choose **Full access** so the harness can run its tools. See
 exposing multiple models and [other ACP harnesses](claudex/README.md#other-agents-over-acp)
 such as OpenCode and Gemini CLI.
 
-### OpenAI inference in Claude Desktop
+### MLX-Serve in Codex Desktop
+
+With the model picker enabled and MLX-Serve running, run
+`comradex set-provider --mlx`. Reopen Codex Desktop and select an MLX-Serve
+model. The native Codex harness calls MLX-Serve directly at
+`POST /v1/responses`. See [local provider setup](claudex/DESKTOP.md#self-hosted-models-in-the-local-picker)
+for custom endpoints and other Responses-compatible providers.
+
+### OpenAI and MLX-Serve in Claude Desktop
 
 Claude Desktop owns the chat history and tool loop. It sends Anthropic Messages
 requests to Comradex. Comradex calls the OpenAI Responses API using a separately
