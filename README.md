@@ -71,7 +71,7 @@ On Linux, get a binary from [GitHub Releases](https://github.com/nicosuave/comra
 and [run the relay in a terminal](docs/installation.md#run-in-the-foreground).
 On macOS, you can use the same foreground setup in place of the login service.
 
-## Desktop harnesses and inference providers
+## Desktop Apps, Harnesses, and Inference Providers
 
 ```mermaid
 flowchart LR
