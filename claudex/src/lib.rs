@@ -23,6 +23,8 @@ pub mod plugins;
 pub mod protocol;
 #[cfg(unix)]
 pub mod router;
+#[cfg(unix)]
+pub mod router_host;
 pub mod server;
 pub mod shell_env;
 pub mod store;

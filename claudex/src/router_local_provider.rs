@@ -23,7 +23,7 @@ impl Router {
             .as_ref()
             .is_some_and(|local_provider| local_provider.config.model(id).is_some())
             && !self.local_provider_conflicts.contains(id)
-            && !self.is_acp_model(id)
+            && self.acp_model_side(id).is_none()
     }
 
     pub(super) fn request_local_provider_models(&mut self) {

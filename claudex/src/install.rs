@@ -2,7 +2,7 @@
 use std::{
     ffi::OsStr,
     fs::{self, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -16,7 +16,10 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::{acp::AcpAgent, local_acp::LocalAcp};
+use crate::{
+    acp::{AcpAgent, DEFAULT_MODEL},
+    local_acp::{HostedAcp, LocalAcp},
+};
 
 const LABEL: &str = "com.claude-codex.desktop";
 /// Login job that points every desktop launch at the router.
@@ -74,6 +77,88 @@ pub struct Installation {
     end: String,
     acp: Option<AcpAgent>,
     auth_session: Option<AuthSession>,
+}
+
+/// Existing Desktop paths and native executables adopted by the Comradex daemon.
+pub struct HostedInstallation {
+    pub root: PathBuf,
+    pub claude: PathBuf,
+    pub codex: PathBuf,
+    pub plugin_executable: PathBuf,
+    pub plugin_home: PathBuf,
+    pub auth_session: AuthSession,
+}
+
+pub struct DedicatedAcp {
+    installation: Installation,
+    pub backend: HostedAcp,
+}
+
+impl DedicatedAcp {
+    pub async fn disconnect(&self, force: bool) -> Result<()> {
+        self.installation.uninstall(force).await
+    }
+
+    pub async fn activate<F: Future<Output = Result<()>>>(
+        agents: &[Self],
+        activate: F,
+    ) -> Result<()> {
+        let mut stopped = Vec::new();
+        let result = async {
+            for agent in agents {
+                let installation = &agent.installation;
+                installation.require_idle(false)?;
+                if installation.loaded().await? {
+                    if !installation.plist.is_file() {
+                        bail!(
+                            "Cannot migrate a loaded ACP job without its plist: {}",
+                            installation.label
+                        );
+                    }
+                    installation.bootout().await?;
+                    stopped.push(installation);
+                    installation.wait_unloaded().await?;
+                }
+            }
+            activate.await
+        }
+        .await;
+        if let Err(error) = result {
+            let mut failed = Vec::new();
+            for installation in stopped {
+                if let Err(error) = installation.bootstrap().await {
+                    failed.push(format!("{}: {error:#}", installation.label));
+                }
+            }
+            if !failed.is_empty() {
+                bail!(
+                    "ACP migration failed ({error:#}); restoring old jobs failed: {}",
+                    failed.join(", ")
+                );
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn finish(&self) -> Result<()> {
+        let installation = &self.installation;
+        // The daemon binds this installation's original socket. Keep the
+        // existing SSH and state paths while making their client a socket relay.
+        atomic_write(
+            &installation.facade_launcher(),
+            installation.facade_launcher_script_for(true)?.as_bytes(),
+            0o700,
+        )?;
+        let path = installation.root.join("installation.json");
+        let mut metadata: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        metadata["hosted"] = json!(true);
+        atomic_write(&path, &serde_json::to_vec_pretty(&metadata)?, 0o600)?;
+        if installation.plist.exists() {
+            fs::remove_file(&installation.plist)?;
+        }
+        Ok(())
+    }
 }
 
 impl Installation {
@@ -134,20 +219,65 @@ impl Installation {
     /// `ssh: false` installs only the service and the local desktop router;
     /// it needs no Remote Login, key, or SSH configuration.
     pub async fn install(
-        mut self,
+        self,
         claude: &Path,
         ssh: bool,
         auth_session: Option<AuthSession>,
     ) -> Result<()> {
+        self.install_inner(
+            claude,
+            ssh,
+            auth_session,
+            None::<fn(HostedInstallation) -> std::future::Ready<Result<()>>>,
+        )
+        .await
+    }
+
+    pub async fn install_hosted<F, Activate>(
+        self,
+        claude: &Path,
+        ssh: bool,
+        auth_session: Option<AuthSession>,
+        activate: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(HostedInstallation) -> Activate,
+        Activate: Future<Output = Result<()>>,
+    {
+        self.install_inner(claude, ssh, auth_session, Some(activate))
+            .await
+    }
+
+    async fn install_inner<F, Activate>(
+        mut self,
+        claude: &Path,
+        ssh: bool,
+        auth_session: Option<AuthSession>,
+        activate: Option<F>,
+    ) -> Result<()>
+    where
+        F: FnOnce(HostedInstallation) -> Activate,
+        Activate: Future<Output = Result<()>>,
+    {
+        let hosted = activate.is_some();
+        if hosted && self.acp.is_some() {
+            bail!("Configure standalone agents with the hosted model picker");
+        }
         self.auth_session = auth_session;
         // Resolve before replacing metadata or the service definition. Existing
         // installations keep the security session in which native auth works.
         let auth_session = self.selected_auth_session()?;
         self.auth_session = Some(auth_session);
-        // The default Claude installation serves both local and incoming
-        // desktop SSH connections. ACP instances keep their dedicated hosts.
-        let remote = self.acp.is_none();
-        let remote_profile = if remote {
+        let previous_metadata = read_optional(&self.root.join("installation.json"))?;
+        let previous_metadata: Value = if previous_metadata.is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&previous_metadata)?
+        };
+        // Local setup leaves shell files alone. Preserve records for previously
+        // configured remote access so disabling the picker can still remove it.
+        let configure_remote = self.acp.is_none() && (ssh || !hosted);
+        let remote_profile = if configure_remote {
             Some(self.remote_profile()?)
         } else {
             None
@@ -196,11 +326,11 @@ impl Installation {
             );
         }
         let loaded = self.loaded().await?;
-        if loaded {
+        if loaded || hosted {
             self.require_idle(false)?;
         }
         self.check_owned_files()?;
-        let facade_script = self.facade_launcher_script()?;
+        let facade_script = self.facade_launcher_script_for(hosted)?;
         for directory in [
             "",
             "bin",
@@ -212,7 +342,7 @@ impl Installation {
         ] {
             private_directory(&self.root.join(directory))?;
         }
-        if remote {
+        if configure_remote {
             // The desktop's proxy command updates the forwarded SSH-agent
             // socket here even though we skip the plain daemon bootstrap.
             private_directory(&plugin_home.join("app-server-control"))?;
@@ -222,22 +352,52 @@ impl Installation {
         } else {
             None
         };
-        // Record ownership before copying the executable so an interrupted
-        // first install can be retried safely. Ownership checks ran above.
-        let previous_metadata = read_optional(&self.root.join("installation.json"))?;
-        let previous_metadata: Value = if previous_metadata.is_empty() {
-            json!({})
+        // Preserve the recorded SSH connection on a local-only hosted setup.
+        let recorded_ssh = ssh || (hosted && previous_metadata["ssh"] == true);
+        let (remote, recorded_profile) = if configure_remote {
+            (true, json!(remote_profile))
         } else {
-            serde_json::from_str(&previous_metadata)?
+            (
+                hosted && previous_metadata["remote"] == true,
+                previous_metadata["remoteProfile"].clone(),
+            )
         };
         let mut metadata = json!({"application":"claude-codex-server","version":env!("CARGO_PKG_VERSION"),
-            "claude":claude,"codex":codex,"desktopCodex":desktop_codex,"ssh":ssh,"remote":remote,"remoteProfile":remote_profile,
+            "claude":claude,"codex":codex,"desktopCodex":desktop_codex,"ssh":recorded_ssh,"remote":remote,"remoteProfile":recorded_profile,
             "acp":self.acp.as_ref().map(|acp| json!({"agent":agent,"args":acp.args,
                 "providerId":acp.provider_id,"providerName":acp.provider_name}))});
         // Bootstrap can restore the previous plist on failure. Keep its saved
         // choice until the replacement definition has been bootstrapped.
-        if let Some(previous) = previous_metadata.get("authSession") {
+        if hosted {
+            metadata["authSession"] = json!(auth_session);
+            metadata["hosted"] = json!(true);
+        } else if let Some(previous) = previous_metadata.get("authSession") {
             metadata["authSession"] = previous.clone();
+        }
+        if let Some(activate) = activate {
+            if loaded {
+                self.stop_legacy_for_hosting().await?;
+            }
+            let installation = HostedInstallation {
+                root: self.root.clone(),
+                claude: claude.clone().context("Claude executable is required")?,
+                codex: desktop_codex.clone(),
+                plugin_executable: codex.clone(),
+                plugin_home: plugin_home.clone(),
+                auth_session,
+            };
+            if let Err(error) = activate(installation).await {
+                if loaded {
+                    self.bootstrap().await.with_context(|| {
+                        format!("Hosted setup failed ({error:#}); restore the previous facade")
+                    })?;
+                    self.wait_ready().await?;
+                }
+                return Err(error);
+            }
+            if self.plist.exists() {
+                fs::remove_file(&self.plist)?;
+            }
         }
         atomic_write(
             &self.root.join("installation.json"),
@@ -273,11 +433,13 @@ impl Installation {
         // A changed definition is unloaded and bootstrapped by service install.
         // Only an unchanged, already-loaded definition needs an explicit restart
         // to pick up the new binary and launcher environment.
-        let restart = loaded && read_optional(&self.plist)? == self.render_plist()?;
-        self.service(ServiceAction::Install, false).await?;
-        if restart {
-            // install is explicitly an upgrade, but only after the idle check.
-            self.service(ServiceAction::Restart, false).await?;
+        if !hosted {
+            let restart = loaded && read_optional(&self.plist)? == self.render_plist()?;
+            self.service(ServiceAction::Install, false).await?;
+            if restart {
+                // install is explicitly an upgrade, but only after the idle check.
+                self.service(ServiceAction::Restart, false).await?;
+            }
         }
         println!("Authentication session: {}", auth_session.name());
         if ssh {
@@ -287,13 +449,13 @@ impl Installation {
                 self.host,
                 self.root.join("id_ed25519").display()
             );
-        } else {
+        } else if !hosted {
             println!("Installed the Claude service without an SSH connection.");
         }
         if self.acp.is_none() {
             self.install_desktop_env().await?;
             println!(
-                "ChatGPT now shows Claude models beside Codex however it is opened. If it is running, quit and reopen it once."
+                "Quit and reopen Codex Desktop, then choose a Claude model in a new local chat."
             );
         } else {
             println!(
@@ -301,7 +463,7 @@ impl Installation {
                 shell_quote(&self.router_codex())?
             );
         }
-        if remote {
+        if configure_remote {
             println!(
                 "Desktop SSH routing enabled. Reconnect this host in the client desktop to load the combined model catalog."
             );
@@ -320,17 +482,7 @@ impl Installation {
         if !self.router_codex().is_file() || !binary.is_file() {
             bail!("Configure a local provider from an existing Claudex desktop installation");
         }
-        let config = options.refresh().await?;
-        if let Some(acp) = LocalAcp::read(&self.root)? {
-            for model in &config.models {
-                if acp.models().any(|id| id == model.id) {
-                    bail!(
-                        "Self-hosted model conflicts with the local ACP provider: {}",
-                        model.id
-                    );
-                }
-            }
-        }
+        let config = Self::resolve_provider(&self.root, options).await?;
         let executable = self.facade_launcher_script()?;
         config.write(&self.root)?;
         atomic_write(&binary, executable.as_bytes(), 0o700)?;
@@ -340,6 +492,171 @@ impl Installation {
             config.name
         );
         Ok(())
+    }
+
+    pub async fn resolve_provider(
+        root: &Path,
+        options: crate::local_provider::Config,
+    ) -> Result<crate::local_provider::Config> {
+        let config = options.refresh().await?;
+        if let Some(acp) = LocalAcp::read(root)?
+            && acp.model != DEFAULT_MODEL
+        {
+            for model in &config.models {
+                if acp.models().any(|id| id == model.id) {
+                    bail!(
+                        "Self-hosted model conflicts with the local ACP provider: {}",
+                        model.id
+                    );
+                }
+            }
+        }
+        Ok(config)
+    }
+
+    pub fn prepare_hosted_agent(
+        root: &Path,
+        agent: AcpAgent,
+        include_models: Vec<String>,
+    ) -> Result<LocalAcp> {
+        Self::check_hosted_idle(root)?;
+        let executable = resolve_executable(&agent.executable)?;
+        let config = LocalAcp::new(agent, executable, include_models)?;
+        if config.model != DEFAULT_MODEL
+            && let Some(provider) = crate::local_provider::Config::read(root)?
+            && let Some(model) = config.models().find(|id| provider.model(id).is_some())
+        {
+            bail!("Local ACP model conflicts with the self-hosted provider: {model}");
+        }
+        Ok(config)
+    }
+
+    pub fn check_hosted_idle(root: &Path) -> Result<()> {
+        Self::require_idle_store(&root.join("state/threads"))?;
+        if let Some(config) = LocalAcp::read(root)? {
+            Self::require_idle_store(&config.state(root).join("threads"))?;
+        }
+        Ok(())
+    }
+
+    pub fn check_idle_state(state: &Path) -> Result<()> {
+        Self::require_idle_store(&state.join("threads"))
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn was_hosted(&self) -> Result<bool> {
+        let metadata = read_optional(&self.root.join("installation.json"))?;
+        Ok(!metadata.is_empty() && serde_json::from_str::<Value>(&metadata)?["hosted"] == true)
+    }
+
+    pub fn forget_hosted(&self) -> Result<()> {
+        let path = self.root.join("installation.json");
+        let metadata = read_optional(&path)?;
+        if !metadata.is_empty() {
+            let mut metadata: Value = serde_json::from_str(&metadata)?;
+            if metadata["hosted"] == true {
+                metadata["hosted"] = json!(false);
+                atomic_write(&path, &serde_json::to_vec_pretty(&metadata)?, 0o600)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn dedicated_acp(&self) -> Result<Vec<DedicatedAcp>> {
+        let directory = self
+            .root
+            .parent()
+            .context("Missing application support directory")?;
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut agents = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("claude-codex-"))
+            else {
+                continue;
+            };
+            if !entry.file_type()?.is_dir()
+                || id.is_empty()
+                || !id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            {
+                continue;
+            }
+            let path = entry.path();
+            let metadata = read_optional(&path.join("installation.json"))?;
+            if metadata.is_empty() {
+                continue;
+            }
+            let Ok(metadata) = serde_json::from_str::<Value>(&metadata) else {
+                continue;
+            };
+            let acp = &metadata["acp"];
+            if metadata["application"] != "claude-codex-server" || acp["providerId"] != id {
+                continue;
+            }
+            let qualified = format!("{LABEL}.{id}.plist");
+            if !self
+                .home
+                .join("Library/LaunchAgents")
+                .join(qualified)
+                .exists()
+                && metadata["hosted"] != true
+            {
+                continue;
+            }
+            let executable: PathBuf = serde_json::from_value(acp["agent"].clone())?;
+            let args = serde_json::from_value(acp["args"].clone())?;
+            let name = acp["providerName"]
+                .as_str()
+                .context("Missing legacy ACP provider name")?;
+            let (model, timeout) = dedicated_acp_defaults(&path.join("bin/codex"))?;
+            let agent = AcpAgent::new(
+                executable.clone(),
+                args,
+                Some(id.into()),
+                Some(name.into()),
+                Some(model.clone()),
+                timeout,
+            )?;
+            let installation = Self::at_home(self.home.clone(), Some(agent.clone()));
+            installation.check_owned_files()?;
+            let backend = HostedAcp {
+                agent: LocalAcp {
+                    executable,
+                    args: agent.args,
+                    provider_id: id.into(),
+                    provider_name: name.into(),
+                    model,
+                    include_models: Vec::new(),
+                    initialize_timeout_seconds: timeout,
+                    paused: false,
+                },
+                dedicated_root: Some(path),
+            };
+            backend.validate()?;
+            agents.push(DedicatedAcp {
+                installation,
+                backend,
+            });
+        }
+        agents.sort_by(|left, right| {
+            left.backend
+                .agent
+                .provider_id
+                .cmp(&right.backend.agent.provider_id)
+        });
+        Ok(agents)
     }
 
     /// Upgrade the installed local router and restart the existing login job.
@@ -455,6 +772,10 @@ impl Installation {
     }
 
     fn facade_launcher_script(&self) -> Result<String> {
+        self.facade_launcher_script_for(false)
+    }
+
+    fn facade_launcher_script_for(&self, hosted: bool) -> Result<String> {
         let executable = std::env::current_exe()?.canonicalize()?;
         if self.facade_launcher().canonicalize().ok().as_ref() == Some(&executable) {
             bail!(
@@ -462,10 +783,14 @@ impl Installation {
             );
         }
         let executable = crate::cli::stable_executable_path(executable);
+        let entrypoint = if hosted {
+            "--hosted"
+        } else {
+            crate::cli::DESKTOP_COMMAND
+        };
         Ok(format!(
-            "{FACADE_LAUNCHER_SHEBANG}\n{GENERATED}\nexec {} {} \"$@\"\n",
+            "{FACADE_LAUNCHER_SHEBANG}\n{GENERATED}\nexec {} {entrypoint} \"$@\"\n",
             shell_quote(&executable)?,
-            crate::cli::DESKTOP_COMMAND,
         ))
     }
 
@@ -887,7 +1212,7 @@ impl Installation {
             }
             ServiceAction::Install => {
                 if !self.root.join("bin/codex").is_file() {
-                    bail!("Run comradex desktop install first");
+                    bail!("Run `comradex enable-model-picker` to set up the model picker");
                 }
                 private_directory(&self.root.join("logs"))?;
                 fs::create_dir_all(self.plist.parent().unwrap())?;
@@ -934,7 +1259,7 @@ impl Installation {
             }
             ServiceAction::Start => {
                 if !self.plist.exists() {
-                    bail!("Run comradex desktop install first");
+                    bail!("Run `comradex enable-model-picker` to set up the model picker");
                 }
                 if !loaded {
                     self.bootstrap().await?;
@@ -954,7 +1279,7 @@ impl Installation {
             }
             ServiceAction::Restart => {
                 if !self.plist.exists() {
-                    bail!("Run comradex desktop install first");
+                    bail!("Run `comradex enable-model-picker` to set up the model picker");
                 }
                 if loaded {
                     self.require_idle(force)?;
@@ -1013,11 +1338,27 @@ impl Installation {
         Ok(())
     }
 
+    async fn stop_legacy_for_hosting(&self) -> Result<()> {
+        self.bootout().await?;
+        self.wait_unloaded().await
+    }
+
+    async fn wait_unloaded(&self) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while self.loaded().await? {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("Timed out unloading the previous desktop service")?
+    }
+
     async fn ready(&self) -> Result<String> {
         Self::socket_ready(&self.socket()).await
     }
 
-    async fn socket_ready(path: &Path) -> Result<String> {
+    pub async fn socket_ready(path: &Path) -> Result<String> {
         tokio::time::timeout(Duration::from_secs(2), async {
             let stream = tokio::net::UnixStream::connect(path).await?;
             let (mut websocket, _) = tokio_tungstenite::client_async("ws://codex-app-server/rpc", stream).await?;
@@ -1080,16 +1421,14 @@ impl Installation {
         if running == crate::protocol::VERSION {
             return Ok(());
         }
-        let prefix = format!("{FACADE_LAUNCHER_SHEBANG}\n{GENERATED}\n");
-        let mut header = vec![0; prefix.len()];
-        let forwards_to_comradex = fs::File::open(self.facade_launcher())
-            .and_then(|mut file| file.read_exact(&mut header))
-            .is_ok()
-            && header == prefix.as_bytes();
-        let action = if forwards_to_comradex {
-            "Run `comradex desktop service restart` for this installation."
+        let hosted = fs::read(self.root.join("installation.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|metadata| metadata["hosted"] == true);
+        let action = if hosted {
+            "Run `comradex service restart` for this installation."
         } else {
-            "Run `comradex desktop install` with this installation's existing options to migrate its launcher."
+            "Run `comradex enable-model-picker` to migrate this installation."
         };
         bail!(
             "The running desktop service is {running} and this Comradex is {}. {action}",
@@ -1415,6 +1754,30 @@ fn read_optional(path: &Path) -> Result<String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
     }
+}
+
+fn dedicated_acp_defaults(path: &Path) -> Result<(String, u64)> {
+    let launcher = fs::read_to_string(path)?;
+    if !launcher.lines().any(|line| line == GENERATED) {
+        bail!("Unrecognized legacy ACP launcher: {}", path.display());
+    }
+    let exec = launcher
+        .lines()
+        .find(|line| line.starts_with("exec "))
+        .and_then(shlex::split)
+        .context("Invalid legacy ACP launcher arguments")?;
+    let value = |option| {
+        exec.iter()
+            .position(|arg| arg == option)
+            .and_then(|position| exec.get(position + 1))
+            .cloned()
+    };
+    let model = value("--model").unwrap_or_else(|| DEFAULT_MODEL.into());
+    let timeout = value("--initialize-timeout-seconds")
+        .map(|timeout| timeout.parse())
+        .transpose()?
+        .unwrap_or(60);
+    Ok((model, timeout))
 }
 
 fn private_directory(path: &Path) -> Result<()> {
@@ -1859,15 +2222,20 @@ mod tests {
         fs::create_dir_all(launcher.parent().unwrap()).unwrap();
         fs::write(&launcher, b"\xcf\xfa\xed\xfe").unwrap();
         let legacy = install.check_running_version("0.2.18").unwrap_err();
-        assert!(legacy.to_string().contains("`comradex desktop install`"));
-
-        fs::write(&launcher, install.facade_launcher_script().unwrap()).unwrap();
-        let outdated = install.check_running_version("0.2.18").unwrap_err();
         assert!(
-            outdated
+            legacy
                 .to_string()
-                .contains("`comradex desktop service restart`")
+                .contains("`comradex enable-model-picker`")
         );
+
+        fs::write(
+            install.root.join("installation.json"),
+            br#"{"hosted":true}"#,
+        )
+        .unwrap();
+        fs::write(&launcher, install.facade_launcher_script_for(true).unwrap()).unwrap();
+        let outdated = install.check_running_version("0.2.18").unwrap_err();
+        assert!(outdated.to_string().contains("`comradex service restart`"));
         assert!(
             install
                 .check_running_version(crate::protocol::VERSION)
@@ -2082,6 +2450,49 @@ mod tests {
                 .unwrap()
                 .contains("--model opus --login-shell-path")
         );
+    }
+
+    #[test]
+    fn dedicated_acp_discovery_keeps_its_original_store_and_options() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_owned();
+        let desktop = Installation::at_home(home.clone(), None);
+        let agent = AcpAgent::new(
+            "/bin/echo".into(),
+            vec!["literal '--model' argument".into()],
+            Some("fixture".into()),
+            Some("Fixture Agent".into()),
+            Some("legacy-model".into()),
+            27,
+        )
+        .unwrap();
+        let legacy = Installation::at_home(home, Some(agent.clone()));
+        fs::create_dir_all(legacy.root.join("bin")).unwrap();
+        fs::create_dir_all(legacy.plist.parent().unwrap()).unwrap();
+        fs::write(&legacy.plist, legacy.render_plist().unwrap()).unwrap();
+        fs::write(
+            legacy.root.join("bin/codex"),
+            legacy
+                .launcher(&legacy.facade_launcher(), "", Some(&agent.executable))
+                .unwrap(),
+        )
+        .unwrap();
+        fs::write(legacy.root.join("installation.json"), json!({
+            "application":"claude-codex-server",
+            "acp":{"agent":agent.executable,"args":agent.args,"providerId":agent.provider_id,"providerName":agent.provider_name}
+        }).to_string()).unwrap();
+        let installs = desktop.dedicated_acp().unwrap();
+        let [entry] = &installs[..] else {
+            panic!("Expected one dedicated ACP installation");
+        };
+        assert_eq!(
+            entry.backend.state(&desktop.root),
+            legacy.root.join("state")
+        );
+        assert_eq!(entry.backend.socket(&desktop.root), legacy.socket());
+        assert_eq!(entry.backend.agent.args, agent.args);
+        assert_eq!(entry.backend.agent.model, "legacy-model");
+        assert_eq!(entry.backend.agent.initialize_timeout_seconds, 27);
     }
 
     #[test]

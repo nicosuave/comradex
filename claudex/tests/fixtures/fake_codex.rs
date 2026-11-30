@@ -288,6 +288,7 @@ fn main() {
                     "serviceTiers": [{"id":"ultrafast", "name":"Ultrafast", "description":"Fixture speed tier"}]},
                 {"id": "gpt-fake-mini", "model": "gpt-fake-mini", "displayName": "GPT Fake Mini", "isDefault": false}
             ], "nextCursor": null})),
+            "skills/list" | "mcpServerStatus/list" => Ok(json!({"data": [], "nextCursor": null})),
             "config/read" => Ok(json!({"config":{"model":default_model}})),
             "config/batchWrite" => {
                 for edit in p["edits"].as_array().into_iter().flatten() {
@@ -411,6 +412,13 @@ fn main() {
                     }
                     None => Err("thread not found"),
                 }
+            }
+            "fs/readFile"
+                if p["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with("/desktop-private.png")) =>
+            {
+                Ok(json!({"dataBase64":"iVBORw0KGgpzY3JlZW5zaG90"}))
             }
             "thread/read" | "thread/resume" => {
                 let thread_id = p["threadId"].as_str().unwrap();

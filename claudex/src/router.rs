@@ -4,10 +4,9 @@
 //! The desktop spawns this process in place of `codex app-server` (through
 //! `CODEX_CLI_PATH`). Every request goes to genuine Codex unless it concerns a
 //! Claude model or a Claude-owned thread; thread lists and the model picker
-//! merge both backends. The facade itself runs as the separate login-session
-//! service and is reached through its private Unix WebSocket. On macOS the
-//! launcher execs genuine Codex in the desktop's direct child and keeps the
-//! router in a separate process, preserving native browser trust ancestry.
+//! merge both backends. The hosted router and facade run inside the Comradex
+//! daemon. On macOS the launcher execs genuine Codex in the desktop's direct
+//! child, preserving native browser trust ancestry.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -28,9 +27,10 @@ use tokio::{
     sync::mpsc,
 };
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use crate::{
-    local_acp::LocalAcp,
+    local_acp::{HostedAcp, LocalAcp},
     protocol::{ADOPT_THREAD_METHOD, SECTION_CHANGED_METHOD},
 };
 
@@ -111,7 +111,7 @@ pub fn is_app_server_launch(args: &[String]) -> bool {
 
 /// Desktop SSH carries a WebSocket over the proxy's stdin/stdout, rather than
 /// the JSON lines used by a local desktop launch.
-fn is_desktop_proxy(args: &[String]) -> bool {
+pub(crate) fn is_desktop_proxy(args: &[String]) -> bool {
     args == ["app-server", "proxy"]
 }
 
@@ -191,17 +191,19 @@ fn config_flags_only(args: &[String], app_server: bool) -> bool {
 enum Side {
     Codex,
     Claude,
-    Acp,
+    Acp(usize),
 }
 
 impl Side {
-    const FACADES: [Self; 2] = [Self::Claude, Self::Acp];
+    fn is_acp(self) -> bool {
+        matches!(self, Self::Acp(_))
+    }
 
     fn name(self) -> &'static str {
         match self {
             Self::Codex => "Codex",
             Self::Claude => "Claude",
-            Self::Acp => "local ACP",
+            Self::Acp(_) => "local ACP",
         }
     }
 
@@ -209,15 +211,16 @@ impl Side {
         match self {
             Self::Codex => "The Codex service",
             Self::Claude => "The Claude service",
-            Self::Acp => "The local ACP service",
+            Self::Acp(_) => "The local ACP service",
         }
     }
 
-    fn request_prefix(self) -> Option<&'static str> {
+    fn request_prefix(self) -> Option<String> {
         match self {
             Self::Codex => None,
-            Self::Claude => Some(CLAUDE_REQUEST_ID),
-            Self::Acp => Some(ACP_REQUEST_ID),
+            Self::Claude => Some(CLAUDE_REQUEST_ID.into()),
+            Self::Acp(0) => Some(ACP_REQUEST_ID.into()),
+            Self::Acp(index) => Some(format!("{ACP_REQUEST_ID}{index}:")),
         }
     }
 }
@@ -263,6 +266,12 @@ enum Continuation {
     Resume {
         thread_id: String,
         request: Value,
+    },
+    ReadImage {
+        target: Side,
+        request: Value,
+        index: usize,
+        failure: String,
     },
     Section {
         side: Side,
@@ -351,10 +360,12 @@ struct Facade {
 }
 
 pub struct Router {
+    owner_pid: u32,
+    native_attachment_reads: bool,
     client: mpsc::Sender<Value>,
     codex: mpsc::Sender<Value>,
     facades: HashMap<Side, Facade>,
-    acp: Option<LocalAcp>,
+    acp: Vec<HostedAcp>,
     local_provider: Option<crate::local_provider::Integration>,
     events: Option<mpsc::Sender<Input>>,
     local_provider_refreshing: bool,
@@ -403,6 +414,7 @@ enum Block {
     Models,
     Adopt,
     Resume,
+    Image,
     Section,
     DefaultModel,
     LocalProvider,
@@ -416,17 +428,6 @@ pub async fn run(
     log: Option<PathBuf>,
     codex_connection: Option<std::os::unix::net::UnixStream>,
 ) -> Result<()> {
-    let websocket = is_desktop_proxy(args);
-    let proxy_args = [
-        "-c".to_owned(),
-        "features.code_mode_host=true".to_owned(),
-        "app-server".to_owned(),
-    ];
-    let args = if is_desktop_proxy(args) {
-        &proxy_args[..]
-    } else {
-        args
-    };
     if let Some(path) = log {
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -435,17 +436,76 @@ pub async fn run(
             .with_context(|| format!("Cannot open {}", path.display()))?;
         let _ = LOG.set(std::sync::Mutex::new(file));
     }
+    run_connection(
+        Connection {
+            codex,
+            args,
+            claude_socket,
+            codex_connection,
+            shutdown: CancellationToken::new(),
+            launcher_pid: None,
+            native_environment: None,
+            hosted_agents: None,
+        },
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+    )
+    .await
+}
+
+pub(crate) struct Connection<'a> {
+    pub codex: &'a Path,
+    pub args: &'a [String],
+    pub claude_socket: Option<PathBuf>,
+    pub codex_connection: Option<std::os::unix::net::UnixStream>,
+    pub shutdown: CancellationToken,
+    pub launcher_pid: Option<u32>,
+    pub native_environment: Option<NativeEnvironment<'a>>,
+    pub hosted_agents: Option<&'a [HostedAcp]>,
+}
+
+pub(crate) struct NativeEnvironment<'a> {
+    pub cwd: &'a Path,
+    pub path: Option<&'a str>,
+}
+
+pub(crate) async fn run_connection<R, W>(
+    connection: Connection<'_>,
+    desktop_input: R,
+    desktop_output: W,
+) -> Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let Connection {
+        codex,
+        args,
+        claude_socket,
+        codex_connection,
+        shutdown,
+        launcher_pid,
+        native_environment,
+        hosted_agents,
+    } = connection;
+    let websocket = is_desktop_proxy(args);
+    let proxy_args = [
+        "-c".to_owned(),
+        "features.code_mode_host=true".to_owned(),
+        "app-server".to_owned(),
+    ];
+    let args = if websocket { &proxy_args[..] } else { args };
     note!("started for {}", codex.display());
     let (events, mut receiver) = mpsc::channel::<Input>(512);
 
     let (client, mut client_output) = mpsc::channel::<Value>(512);
-    let client_writer = if websocket {
+    let (_client_reader, _client_writer) = if websocket {
         let events = events.clone();
-        tokio::spawn(async move {
+        let client = AbortOnDropHandle::new(tokio::spawn(async move {
             let config = WebSocketConfig::default()
                 .max_message_size(Some(MAX_FRAME))
                 .max_frame_size(Some(MAX_FRAME));
-            let stream = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
+            let stream = tokio::io::join(desktop_input, desktop_output);
             match tokio_tungstenite::accept_async_with_config(stream, Some(config)).await {
                 Ok(mut socket) => loop {
                     tokio::select! {
@@ -482,42 +542,46 @@ pub async fn run(
                 Err(error) => note!("SSH WebSocket handshake failed: {error}"),
             }
             let _ = events.send(Input::ClientClosed).await;
-        })
+        }));
+        (None, client)
     } else {
-        spawn_lines(
-            tokio::io::stdin(),
+        let reader = spawn_lines(
+            desktop_input,
             events.clone(),
             Input::Client,
             Input::ClientClosed,
         );
-        tokio::spawn(async move {
-            let mut stdout = tokio::io::stdout();
-            while let Some(message) = client_output.recv().await {
-                let mut line = message.to_string();
-                line.push('\n');
-                if stdout.write_all(line.as_bytes()).await.is_err() || stdout.flush().await.is_err()
-                {
-                    break;
-                }
-            }
-        })
+        (
+            Some(reader),
+            spawn_line_writer(desktop_output, client_output),
+        )
     };
 
     let (codex_sender, codex_output) = mpsc::channel::<Value>(512);
-    let mut child = if let Some(connection) = codex_connection {
+    let (mut child, _codex_reader, _codex_writer) = if let Some(connection) = codex_connection {
         connection.set_nonblocking(true)?;
         let connection = tokio::net::UnixStream::from_std(connection)?;
         let (reader, writer) = connection.into_split();
-        spawn_line_writer(writer, codex_output);
-        spawn_lines(
+        let writer = spawn_line_writer(writer, codex_output);
+        let reader = spawn_lines(
             reader,
             events.clone(),
             |message| Input::Backend(Side::Codex, message),
             Input::BackendClosed(Side::Codex),
         );
-        None
+        (None, reader, writer)
     } else {
-        let mut child = Command::new(codex)
+        let mut command = Command::new(codex);
+        if let Some(environment) = native_environment {
+            command.current_dir(environment.cwd);
+            if let Some(path) = environment.path {
+                command.env("PATH", path);
+            }
+            command
+                .env_remove("COMRADEX_SERVICE_NONCE")
+                .env_remove("COMRADEX_APP_SERVER");
+        }
+        let mut child = command
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -525,34 +589,38 @@ pub async fn run(
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("Cannot start {}", codex.display()))?;
-        spawn_line_writer(child.stdin.take().unwrap(), codex_output);
-        spawn_lines(
+        let writer = spawn_line_writer(child.stdin.take().unwrap(), codex_output);
+        let reader = spawn_lines(
             child.stdout.take().unwrap(),
             events.clone(),
             |message| Input::Backend(Side::Codex, message),
             Input::BackendClosed(Side::Codex),
         );
-        Some(child)
+        (Some(child), reader, writer)
     };
 
     let mut paths = HashMap::new();
-    let mut acp = None;
+    let mut acp = hosted_agents.unwrap_or_default().to_vec();
     if let Some(path) = &claude_socket {
         paths.insert(Side::Claude, path.clone());
-        if !websocket && let Some(root) = LocalAcp::root_for_socket(path) {
-            match LocalAcp::read(root) {
-                Ok(Some(config)) => {
-                    paths.insert(Side::Acp, LocalAcp::socket(root));
-                    acp = Some(config);
+        if let Some(root) = LocalAcp::root_for_socket(path) {
+            if hosted_agents.is_none() && !websocket {
+                match LocalAcp::read(root) {
+                    Ok(Some(config)) => acp.push(HostedAcp::local(config)),
+                    Ok(None) => {}
+                    Err(error) => note!("Local ACP configuration is unavailable: {error:#}"),
                 }
-                Ok(None) => {}
-                Err(error) => note!("Local ACP configuration is unavailable: {error:#}"),
+            }
+            for (index, agent) in acp.iter().enumerate() {
+                paths.insert(Side::Acp(index), agent.socket(root));
             }
         }
     }
     let mut facades = HashMap::new();
     let mut reconnecting = HashSet::new();
-    for side in Side::FACADES {
+    let mut sides: Vec<_> = paths.keys().copied().collect();
+    sides.sort_unstable();
+    for side in sides {
         let Some(path) = paths.get(&side) else {
             continue;
         };
@@ -574,6 +642,17 @@ pub async fn run(
         );
     }
     let mut router = Router::new(client, codex_sender, facades, acp);
+    let proxy_pid = if websocket {
+        child.as_ref().and_then(|child| child.id())
+    } else {
+        None
+    };
+    if let Some(pid) = launcher_pid.or(proxy_pid) {
+        // A hosted router's lifetime follows its own Codex process, not the
+        // daemon shared by other Desktop connections.
+        router.owner_pid = pid;
+    }
+    router.native_attachment_reads = launcher_pid.is_some();
     router.events = Some(events.clone());
     if let Some(root) = claude_socket.as_deref().and_then(LocalAcp::root_for_socket) {
         match crate::local_provider::Integration::read(root) {
@@ -590,6 +669,7 @@ pub async fn run(
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
     loop {
         let input = tokio::select! {
+            _ = shutdown.cancelled() => break,
             input = receiver.recv() => match input { Some(input) => input, None => break },
             Some(call) = agent_calls.recv() => { router.agent_mcp_call(call); continue; },
             _ = tick.tick() => { router.agent_tick(); continue; },
@@ -614,7 +694,7 @@ pub async fn run(
         }
     }
     router.stop_agents();
-    // Native Claude sessions live in the separate service. Wait for interruption
+    // Native Claude sessions live in the facade. Wait for interruption
     // acknowledgements before closing its transport; never leave delegated work
     // running merely because the desktop disconnected.
     let shutdown = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -630,7 +710,6 @@ pub async fn run(
     if let Some(child) = &mut child {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
     }
-    client_writer.abort();
     Ok(())
 }
 
@@ -639,10 +718,11 @@ fn spawn_lines<R>(
     events: mpsc::Sender<Input>,
     wrap: impl Fn(Value) -> Input + Send + 'static,
     closed: Input,
-) where
+) -> AbortOnDropHandle<()>
+where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
-    tokio::spawn(async move {
+    AbortOnDropHandle::new(tokio::spawn(async move {
         let mut lines = BufReader::new(reader).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if line.trim().is_empty() {
@@ -655,14 +735,14 @@ fn spawn_lines<R>(
             }
         }
         let _ = events.send(closed).await;
-    });
+    }))
 }
 
-fn spawn_line_writer<W>(mut writer: W, mut messages: mpsc::Receiver<Value>)
+fn spawn_line_writer<W>(mut writer: W, mut messages: mpsc::Receiver<Value>) -> AbortOnDropHandle<()>
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    tokio::spawn(async move {
+    AbortOnDropHandle::new(tokio::spawn(async move {
         while let Some(message) = messages.recv().await {
             let mut line = message.to_string();
             line.push('\n');
@@ -670,7 +750,7 @@ where
                 break;
             }
         }
-    });
+    }))
 }
 
 async fn connect_facade(
@@ -712,7 +792,10 @@ async fn connect_facade(
         let _ = sink.close().await;
     });
     tokio::spawn(async move {
-        while let Some(frame) = source.next().await {
+        while let Some(frame) = tokio::select! {
+            _ = events.closed() => return,
+            frame = source.next() => frame,
+        } {
             match frame {
                 Ok(Message::Text(text)) => {
                     let Ok(message) = serde_json::from_str(&text) else {
@@ -759,6 +842,11 @@ fn selected_model(params: &Value) -> Option<&str> {
     params["collaborationMode"]["settings"]["model"]
         .as_str()
         .or_else(|| params["model"].as_str())
+}
+
+fn dedicated_model<'a>(provider: &str, model: &'a str) -> Option<&'a str> {
+    let (identity, model) = model.strip_prefix("acp:")?.split_once('/')?;
+    (identity == provider && !model.is_empty()).then_some(model)
 }
 
 fn id_key(id: &Value) -> String {
@@ -836,18 +924,40 @@ fn decode_cursor(cursor: &Value) -> (Value, Option<i64>) {
     (state["codex"].clone(), state["boundary"].as_i64())
 }
 
-/// Embed `localImage` attachments as data URLs before input reaches the facade.
-///
-/// The desktop can attach files that only its own process tree may open, such
-/// as screenshots dragged from the capture thumbnail. The router runs in that
-/// tree; the facade is a separate login-session service that macOS refuses.
-/// Malformed items are left for the facade to reject.
-fn inline_local_images(params: &mut Value) -> Result<(), String> {
+struct ImageReadError {
+    index: Option<usize>,
+    message: String,
+}
+
+fn inline_image(item: &mut Value, url: String) {
+    let item = item.as_object_mut().expect("typed input items are objects");
+    item.remove("path");
+    item.insert("type".into(), json!("image"));
+    item.insert("url".into(), json!(url));
+}
+
+fn image_url(mime: &str, bytes: &[u8]) -> String {
+    format!("data:{mime};base64,{}", STANDARD.encode(bytes))
+}
+
+/// Embed desktop attachments before forwarding a turn to a facade.
+fn inline_local_images(params: &mut Value) -> Result<(), ImageReadError> {
     let Some(input) = params.get_mut("input").and_then(Value::as_array_mut) else {
         return Ok(());
     };
-    let mut inlined = 0;
-    for item in input {
+    let mut inlined: usize = input
+        .iter()
+        .filter_map(|item| item["url"].as_str().filter(|url| url.starts_with("data:")))
+        .map(str::len)
+        .sum();
+    let too_large = || ImageReadError {
+        index: None,
+        message: "Attached images are too large to send together".into(),
+    };
+    if inlined > MAX_INLINED_IMAGES {
+        return Err(too_large());
+    }
+    for (index, item) in input.iter_mut().enumerate() {
         let Some(path) = item["path"]
             .as_str()
             .filter(|_| item["type"] == "localImage")
@@ -855,16 +965,18 @@ fn inline_local_images(params: &mut Value) -> Result<(), String> {
             continue;
         };
         let (mime, bytes) =
-            crate::translate::read_local_image(Path::new(path)).map_err(|error| error.message)?;
-        let url = format!("data:{mime};base64,{}", STANDARD.encode(bytes));
+            crate::translate::read_local_image_file(Path::new(path)).map_err(|error| {
+                ImageReadError {
+                    index: error.unavailable.then_some(index),
+                    message: error.rpc.message,
+                }
+            })?;
+        let url = image_url(mime, &bytes);
         inlined += url.len();
         if inlined > MAX_INLINED_IMAGES {
-            return Err("Attached images are too large to send together".into());
+            return Err(too_large());
         }
-        let item = item.as_object_mut().expect("typed input items are objects");
-        item.remove("path");
-        item.insert("type".into(), json!("image"));
-        item.insert("url".into(), json!(url));
+        inline_image(item, url);
     }
     Ok(())
 }
@@ -891,9 +1003,11 @@ impl Router {
         client: mpsc::Sender<Value>,
         codex: mpsc::Sender<Value>,
         facades: HashMap<Side, Facade>,
-        acp: Option<LocalAcp>,
+        acp: Vec<HostedAcp>,
     ) -> Self {
         Self {
+            owner_pid: std::process::id(),
+            native_attachment_reads: false,
             client,
             codex,
             facades,
@@ -994,7 +1108,7 @@ impl Router {
             }
             return;
         }
-        if side == Side::Acp
+        if side.is_acp()
             && message["method"] == "thread/start"
             && !explicit_full_access(&message["params"])
         {
@@ -1003,6 +1117,22 @@ impl Router {
                 "Local ACP chats require Full access",
             ));
             return;
+        }
+        if let Some(agent) = self.acp_backend(side)
+            && agent.uses_qualified_models()
+            && let Some(params) = message.get_mut("params")
+            && let Some(model) = selected_model(params)
+                .and_then(|model| dedicated_model(&agent.agent.provider_id, model))
+        {
+            let model = model.to_owned();
+            if params["collaborationMode"]["settings"]["model"].is_string() {
+                params["collaborationMode"]["settings"]["model"] = json!(model);
+            } else {
+                params["model"] = json!(model);
+            }
+            if params["modelProvider"].is_string() {
+                params["modelProvider"] = json!(agent.agent.provider_id);
+            }
         }
         if side == Side::Claude
             && message["params"]["modelProvider"] == "openai"
@@ -1060,7 +1190,7 @@ impl Router {
             && let Some(params) = message.get_mut("params")
             && let Err(failure) = inline_local_images(params)
         {
-            self.send_client(error(message["id"].clone(), failure));
+            self.read_image(side, message, failure);
             return;
         }
         let delegation_scope = match self.prepare_agent_tools(side, &mut message) {
@@ -1102,14 +1232,51 @@ impl Router {
         self.facade_available(Side::Claude)
     }
 
+    fn read_image(&mut self, target: Side, request: Value, failure: ImageReadError) {
+        // The signed Codex child can open files the desktop explicitly attached
+        // from its private temporary directory, including capture thumbnails.
+        let read = failure.index.and_then(|index| {
+            let path = request["params"]["input"][index]["path"].as_str()?;
+            (self.native_attachment_reads && Path::new(path).is_absolute())
+                .then(|| (index, path.to_owned()))
+        });
+        let Some((index, path)) = read else {
+            self.send_client(error(request["id"].clone(), failure.message));
+            if let Some(thread) = request["params"]["threadId"].as_str() {
+                self.unblock_thread(thread, Block::Image);
+            }
+            return;
+        };
+        if let Some(thread) = request["params"]["threadId"].as_str() {
+            self.block_thread(thread, Block::Image);
+        }
+        self.internal_request(
+            Side::Codex,
+            "fs/readFile",
+            json!({"path":path}),
+            Continuation::ReadImage {
+                target,
+                request,
+                index,
+                failure: failure.message,
+            },
+        );
+    }
+
     fn facade_available(&self, side: Side) -> bool {
         self.facades
             .get(&side)
             .is_some_and(|facade| facade.sender.is_some() && facade.initialized)
     }
 
+    fn facade_sides(&self) -> Vec<Side> {
+        let mut sides: Vec<_> = self.facades.keys().copied().collect();
+        sides.sort_unstable();
+        sides
+    }
+
     fn available_facades(&self) -> Vec<Side> {
-        Side::FACADES
+        self.facade_sides()
             .into_iter()
             .filter(|&side| self.facade_available(side))
             .collect()
@@ -1129,15 +1296,27 @@ impl Router {
             .map(|models| models.iter().any(|entry| entry["id"] == model))
     }
 
-    fn is_acp_model(&self, model: &str) -> bool {
-        self.acp
-            .as_ref()
-            .is_some_and(|config| config.models().any(|id| id == model))
+    fn acp_backend(&self, side: Side) -> Option<&HostedAcp> {
+        match side {
+            Side::Acp(index) => self.acp.get(index),
+            _ => None,
+        }
+    }
+
+    fn acp_model_side(&self, model: &str) -> Option<Side> {
+        self.acp.iter().enumerate().find_map(|(index, backend)| {
+            let matches = if backend.uses_qualified_models() {
+                dedicated_model(&backend.agent.provider_id, model).is_some()
+            } else {
+                backend.admits_model(model)
+            };
+            matches.then_some(Side::Acp(index))
+        })
     }
 
     fn model_side(&self, model: &str) -> Option<Side> {
-        if self.is_acp_model(model) {
-            return Some(Side::Acp);
+        if let Some(side) = self.acp_model_side(model) {
+            return Some(side);
         }
         self.is_claude_model(model)
             .map(|owned| if owned { Side::Claude } else { Side::Codex })
@@ -1148,12 +1327,12 @@ impl Router {
     fn provider_side(&self, provider: &str) -> Side {
         let side = if provider == CLAUDE_PROVIDER {
             Side::Claude
-        } else if self
+        } else if let Some(index) = self
             .acp
-            .as_ref()
-            .is_some_and(|config| config.provider_id == provider)
+            .iter()
+            .position(|backend| backend.agent.provider_id == provider)
         {
-            Side::Acp
+            Side::Acp(index)
         } else {
             return Side::Codex;
         };
@@ -1166,9 +1345,12 @@ impl Router {
 
     /// Whether the desktop may pick this facade catalog entry.
     fn selectable_model(&self, side: Side, entry: &Value) -> bool {
-        entry["id"].as_str().is_some_and(|id| {
-            id != CLAUDE_DEFAULT_ALIAS && (side != Side::Acp || self.is_acp_model(id))
-        })
+        entry["id"]
+            .as_str()
+            .is_some_and(|id| match self.acp_backend(side) {
+                Some(agent) => agent.admits_model(id),
+                None => id != CLAUDE_DEFAULT_ALIAS,
+            })
     }
 
     fn request_facade_models(&mut self, side: Side) {
@@ -1277,8 +1459,8 @@ impl Router {
     fn client_response(&mut self, mut message: Value) {
         let decoded = message["id"].as_str().and_then(|id| {
             self.facade_requests.remove(id);
-            Side::FACADES.into_iter().find_map(|side| {
-                let raw = id.strip_prefix(side.request_prefix()?)?;
+            self.facade_sides().into_iter().find_map(|side| {
+                let raw = id.strip_prefix(&side.request_prefix()?)?;
                 Some((side, serde_json::from_str::<Value>(raw).ok()?))
             })
         });
@@ -1325,7 +1507,7 @@ impl Router {
         match method.as_str() {
             "initialize" => {
                 self.initialize_params = Some(params.clone());
-                for side in Side::FACADES {
+                for side in self.facade_sides() {
                     if let Some(facade) = self.facades.get_mut(&side)
                         && facade.sender.is_some()
                     {
@@ -1389,7 +1571,8 @@ impl Router {
                 // A cancel names only the sample's request id, which tells
                 // which backend received that sample.
                 let request = id_key(&params["requestId"]);
-                let side = Side::FACADES
+                let side = self
+                    .facade_sides()
                     .into_iter()
                     .find(|&side| {
                         self.forwarded
@@ -1398,6 +1581,17 @@ impl Router {
                     })
                     .unwrap_or(Side::Codex);
                 self.forward(side, message);
+            }
+            "thread/start"
+                if params["modelProvider"]
+                    .as_str()
+                    .is_some_and(|provider| self.provider_side(provider).is_acp())
+                    && selected_model(&params).is_none_or(|model| !model.starts_with("acp:")) =>
+            {
+                self.forward(
+                    self.provider_side(params["modelProvider"].as_str().unwrap()),
+                    message,
+                );
             }
             "thread/start" => match selected_model(&params) {
                 Some(model) => match self.model_side(model) {
@@ -1448,7 +1642,18 @@ impl Router {
             return;
         }
         if let Some(model) = selected_model(&message["params"]).map(str::to_owned) {
-            let Some(target) = self.model_side(&model) else {
+            let target = self
+                .acp_backend(side)
+                .filter(|agent| agent.uses_qualified_models() && !model.starts_with("acp:"))
+                .filter(|_| {
+                    matches!(
+                        method.as_str(),
+                        "thread/resume" | "turn/start" | "thread/settings/update"
+                    )
+                })
+                .map(|_| side)
+                .or_else(|| self.model_side(&model));
+            let Some(target) = target else {
                 self.block(Block::Models, message);
                 self.request_facade_models(Side::Claude);
                 return;
@@ -1504,7 +1709,8 @@ impl Router {
             );
             return;
         }
-        if let Some(side) = Side::FACADES
+        if let Some(side) = self
+            .facade_sides()
             .into_iter()
             .find(|side| self.facades.contains_key(side) && !self.facade_available(*side))
         {
@@ -1602,7 +1808,7 @@ impl Router {
             .expect("fresh thread checked before adoption")
             .clone();
         let mut params = fresh.params;
-        if side == Side::Acp {
+        if side.is_acp() {
             let method = turn["method"].as_str().unwrap_or("turn/start");
             let mut overrides = fresh.permissions;
             remember_permissions(&mut overrides, &turn["params"]);
@@ -1652,7 +1858,15 @@ impl Router {
             return;
         }
         let mut params = start["params"].clone();
-        params["model"] = json!(selected_model(&turn["params"]));
+        let model = selected_model(&turn["params"]);
+        let model = self
+            .acp_backend(side)
+            .and_then(|agent| dedicated_model(&agent.agent.provider_id, model?))
+            .or(model);
+        params["model"] = json!(model);
+        if let Some(agent) = self.acp_backend(side) {
+            params["modelProvider"] = json!(agent.agent.provider_id);
+        }
         if let Some(effort) = turn["params"].get("effort").filter(|v| !v.is_null()) {
             params["effort"] = effort.clone();
         }
@@ -2220,11 +2434,12 @@ impl Router {
                     .and_then(Value::as_array_mut)
             {
                 models.retain(|model| self.selectable_model(side, model));
-                if side == Side::Acp
-                    && let Some(config) = &self.acp
+                if let Some(config) = self
+                    .acp_backend(side)
+                    .filter(|agent| !agent.uses_qualified_models())
                 {
                     for model in models {
-                        model["isDefault"] = json!(model["id"] == config.model.as_str());
+                        model["isDefault"] = json!(model["id"] == config.agent.model.as_str());
                     }
                 }
             }
@@ -2372,6 +2587,22 @@ impl Router {
                         .map(|model| {
                             let mut model = model.clone();
                             model["isDefault"] = json!(false);
+                            if let Some(agent) = self
+                                .acp_backend(side)
+                                .filter(|agent| agent.uses_qualified_models())
+                            {
+                                let id = format!(
+                                    "acp:{}/{}",
+                                    agent.agent.provider_id,
+                                    model["id"].as_str().unwrap_or_default()
+                                );
+                                if let Some(name) = model["displayName"].as_str() {
+                                    model["displayName"] =
+                                        json!(format!("{name} · {}", agent.agent.provider_name));
+                                }
+                                model["id"] = json!(id);
+                                model["model"] = json!(id);
+                            }
                             model
                         })
                         .collect(),
@@ -2424,6 +2655,40 @@ impl Router {
                     Err(failure) => self.send_client(json!({"id":request["id"],"error":failure})),
                 }
                 self.unblock_thread(&blocked, Block::Resume);
+            }
+            Continuation::ReadImage {
+                target,
+                mut request,
+                index,
+                failure,
+            } => {
+                let thread = request["params"]["threadId"].as_str().map(str::to_owned);
+                let image = result.ok().and_then(|result| {
+                    let encoded = result["dataBase64"].as_str()?;
+                    if encoded.len() > MAX_INLINED_IMAGES {
+                        return None;
+                    }
+                    let bytes = STANDARD.decode(encoded).ok()?;
+                    if bytes.len() > crate::translate::MAX_LOCAL_IMAGE_BYTES {
+                        return None;
+                    }
+                    let mime = crate::translate::image_mime(&bytes).ok()?;
+                    Some(image_url(mime, &bytes))
+                });
+                if let Some(url) = image {
+                    let params = &mut request["params"];
+                    inline_image(&mut params["input"][index], url);
+                    if let Err(failure) = inline_local_images(params) {
+                        self.read_image(target, request, failure);
+                        return;
+                    }
+                    self.forward(target, request);
+                } else {
+                    self.send_client(error(request["id"].clone(), failure));
+                }
+                if let Some(thread) = thread {
+                    self.unblock_thread(&thread, Block::Image);
+                }
             }
             Continuation::Section {
                 side,
@@ -2636,7 +2901,7 @@ mod tests {
                     ..Facade::default()
                 },
             )]),
-            None,
+            Vec::new(),
         );
         router.client_message(json!({"id":0,"method":"initialize","params":{}}));
         assert_eq!(codex_requests.recv().await.unwrap()["method"], "initialize");
@@ -2676,7 +2941,7 @@ mod tests {
                     ..Facade::default()
                 },
             )]),
-            None,
+            Vec::new(),
         );
         router.client_message(json!({"id":0,"method":"initialize","params":{}}));
         assert_eq!(codex_requests.recv().await.unwrap()["method"], "initialize");

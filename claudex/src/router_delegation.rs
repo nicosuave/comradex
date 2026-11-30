@@ -4,16 +4,6 @@ use crate::delegation::{self, Agent, Bridge, Harness, McpCall, Registry};
 use std::time::Duration;
 use tokio::time::Instant;
 
-impl From<Harness> for Side {
-    fn from(harness: Harness) -> Self {
-        match harness {
-            Harness::Codex => Self::Codex,
-            Harness::Claude => Self::Claude,
-            Harness::Acp => Self::Acp,
-        }
-    }
-}
-
 #[derive(Clone)]
 enum Reply {
     Dynamic {
@@ -118,6 +108,24 @@ impl State {
 }
 
 impl Router {
+    fn harness_side(&self, harness: Harness, model: &str) -> Option<Side> {
+        match harness {
+            Harness::Codex => Some(Side::Codex),
+            Harness::Claude => Some(Side::Claude),
+            Harness::Acp => self.acp_model_side(model),
+        }
+    }
+
+    fn recorded_agent_side(&self, agent: &Agent) -> Option<Side> {
+        match agent.harness {
+            Harness::Acp => agent.thread["modelProvider"]
+                .as_str()
+                .map(|provider| self.provider_side(provider))
+                .filter(|side| side.is_acp()),
+            harness => self.harness_side(harness, ""),
+        }
+    }
+
     /// Codex receives a real scoped stdio MCP server; Claude uses the existing
     /// native SDK MCP transport. Neither path replaces native same-harness tools.
     pub(super) fn prepare_agent_tools(
@@ -125,7 +133,7 @@ impl Router {
         side: Side,
         message: &mut Value,
     ) -> Result<Option<String>> {
-        if side == Side::Acp
+        if side.is_acp()
             || !self.facades.contains_key(&Side::Claude)
             || !matches!(
                 message["method"].as_str(),
@@ -243,7 +251,7 @@ impl Router {
     }
 
     pub(super) fn agent_dynamic_call(&mut self, side: Side, message: &Value) -> bool {
-        if side == Side::Acp
+        if side.is_acp()
             || message["method"] != "item/tool/call"
             || message["params"]["namespace"] != delegation::NAMESPACE
         {
@@ -414,14 +422,14 @@ impl Router {
             }
             let harness: Harness =
                 serde_json::from_value(arguments["harness"].clone()).expect("validated harness");
-            let target = Side::from(harness);
-            if target == Side::Acp && !self.is_acp_model(arguments["model"].as_str().unwrap()) {
+            let Some(target) = self.harness_side(harness, arguments["model"].as_str().unwrap())
+            else {
                 self.finish_agent_call(
                     &id,
                     Err("Requested model is not configured for local ACP".into()),
                 );
                 return;
-            }
+            };
             if target != Side::Codex && !self.facade_available(target) {
                 self.finish_agent_call(&id, Err(format!("{} is reconnecting", target.service())));
                 return;
@@ -482,6 +490,13 @@ impl Router {
             self.finish_agent_call(&id, result);
             return;
         }
+        let Some(agent_side) = self.recorded_agent_side(&agent) else {
+            self.finish_agent_call(
+                &id,
+                Err("This agent's ACP provider is not configured".into()),
+            );
+            return;
+        };
         if agent.running() {
             let Some(turn) = &agent.turn_id else {
                 self.finish_agent_call(
@@ -491,7 +506,7 @@ impl Router {
                 return;
             };
             self.agent_request(
-                agent.harness.into(),
+                agent_side,
                 "turn/steer",
                 json!({"threadId":agent.id,"expectedTurnId":turn,
                 "input":text_input(arguments["message"].as_str().unwrap())}),
@@ -502,7 +517,7 @@ impl Router {
             );
         } else {
             let mut message = json!({"method":"thread/resume","params":{"threadId":agent.id}});
-            let scope = match self.prepare_agent_tools(agent.harness.into(), &mut message) {
+            let scope = match self.prepare_agent_tools(agent_side, &mut message) {
                 Ok(scope) => scope,
                 Err(error) => {
                     self.finish_agent_call(&id, Err(error.to_string()));
@@ -510,7 +525,7 @@ impl Router {
                 }
             };
             self.agent_request(
-                agent.harness.into(),
+                agent_side,
                 "thread/resume",
                 message["params"].clone(),
                 Step::Resumed {
@@ -534,12 +549,17 @@ impl Router {
                 let Some(pending) = self.agents.pending.get(&call) else {
                     return;
                 };
+                let selected = pending.arguments["model"].as_str().unwrap();
+                let native_model = self
+                    .acp_backend(side)
+                    .and_then(|agent| dedicated_model(&agent.agent.provider_id, selected))
+                    .unwrap_or(selected);
+                let acp_side = self.acp_model_side(selected);
                 match result {
                     Ok(catalog)
                         if catalog["data"].as_array().is_some_and(|models| {
                             models.iter().any(|model| {
-                                model["id"] == pending.arguments["model"]
-                                    || model["model"] == pending.arguments["model"]
+                                model["id"] == native_model || model["model"] == native_model
                             })
                         }) =>
                     {
@@ -570,12 +590,9 @@ impl Router {
                     }
                     // Existing desktop chats retain the two-harness tool schema.
                     // Prefer a genuine Codex catalog match before consulting ACP.
-                    Ok(_)
-                        if side == Side::Codex
-                            && self.is_acp_model(pending.arguments["model"].as_str().unwrap()) =>
-                    {
+                    Ok(_) if side == Side::Codex && acp_side.is_some() => {
                         self.agent_request(
-                            Side::Acp,
+                            acp_side.unwrap(),
                             "model/list",
                             json!({"limit":1000}),
                             Step::Models {
@@ -605,10 +622,22 @@ impl Router {
                         return;
                     }
                 };
+                let model = pending.arguments["model"].as_str().unwrap();
+                let Some(target) = self.harness_side(harness, model) else {
+                    self.finish_agent_call(
+                        &call,
+                        Err("Requested model is not configured for local ACP".into()),
+                    );
+                    return;
+                };
+                let acp = self.acp_backend(target);
+                let native_model = acp
+                    .and_then(|agent| dedicated_model(&agent.agent.provider_id, model))
+                    .unwrap_or(model);
                 let params = delegation::child_params(
                     &snapshot,
                     harness,
-                    pending.arguments["model"].as_str().unwrap(),
+                    native_model,
                     pending.arguments["effort"].as_str(),
                 );
                 let mut params = match params {
@@ -618,9 +647,8 @@ impl Router {
                         return;
                     }
                 };
-                if harness == Harness::Acp {
-                    params["modelProvider"] =
-                        json!(self.acp.as_ref().expect("configured ACP model").provider_id);
+                if let Some(acp) = acp {
+                    params["modelProvider"] = json!(acp.agent.provider_id);
                 }
                 let agent = Agent {
                     id: String::new(),
@@ -644,11 +672,11 @@ impl Router {
                     queued: vec![],
                     spawn_parent_turn: pending.parent_turn.clone(),
                     spawn_item: json!({}),
-                    owner_pid: std::process::id(),
+                    owner_pid: self.owner_pid,
                     archived: false,
                 };
                 let mut message = json!({"method":"thread/start","params":params});
-                let scope = match self.prepare_agent_tools(harness.into(), &mut message) {
+                let scope = match self.prepare_agent_tools(target, &mut message) {
                     Ok(scope) => scope,
                     Err(error) => {
                         self.finish_agent_call(&call, Err(error.to_string()));
@@ -663,7 +691,7 @@ impl Router {
                     }
                 };
                 self.agent_request(
-                    harness.into(),
+                    target,
                     "thread/start",
                     message["params"].clone(),
                     Step::Started {
@@ -799,7 +827,7 @@ impl Router {
                 agent.status = "starting".into();
                 agent.report = None;
                 agent.turn_id = None;
-                agent.owner_pid = std::process::id();
+                agent.owner_pid = self.owner_pid;
                 let params = pending.child_turn(&child, &messages.join("\n\n"));
                 self.agents.owned.insert(child.clone());
                 self.agent_request(
@@ -1186,12 +1214,15 @@ impl Router {
         if !agent.running() {
             return;
         }
-        let Some(turn) = agent.turn_id else {
+        let Some(ref turn) = agent.turn_id else {
+            return;
+        };
+        let Some(side) = self.recorded_agent_side(&agent) else {
             return;
         };
         self.mark_agent(id, "interrupting", None);
         self.agent_request(
-            agent.harness.into(),
+            side,
             "turn/interrupt",
             json!({"threadId":id,"turnId":turn}),
             Step::Interrupted { child: id.into() },
@@ -1282,7 +1313,7 @@ impl Router {
             .values()
             .filter(|agent| {
                 self.agents.owned.contains(&agent.id)
-                    && Side::from(agent.harness) == side
+                    && self.recorded_agent_side(agent) == Some(side)
                     && agent.running()
             })
             .map(|agent| agent.id.clone())
@@ -1432,11 +1463,14 @@ impl Router {
         self.agents.recovered = true;
         let agents: Vec<Agent> = self.agents.registry.agents.values().cloned().collect();
         for agent in agents {
-            self.threads.insert(agent.id.clone(), agent.harness.into());
+            let Some(side) = self.recorded_agent_side(&agent) else {
+                continue;
+            };
+            self.threads.insert(agent.id.clone(), side);
             if agent.running() && !process_alive(agent.owner_pid) {
                 self.agents.owned.insert(agent.id.clone());
                 self.agent_request(
-                    agent.harness.into(),
+                    side,
                     "thread/resume",
                     json!({"threadId":agent.id}),
                     Step::Recovered { child: agent.id },
@@ -1582,7 +1616,7 @@ mod tests {
             client,
             codex,
             HashMap::from([(Side::Claude, Facade::default())]),
-            None,
+            Vec::new(),
         );
         router.remember_agent_snapshot(&json!({"thread":{"id":"parent"},"cwd":"/tmp",
             "approvalPolicy":"on-request","approvalsReviewer":"user",
@@ -1611,7 +1645,7 @@ mod tests {
             client,
             codex,
             HashMap::from([(Side::Claude, Facade::default())]),
-            None,
+            Vec::new(),
         );
         let cwd = tempfile::tempdir().unwrap();
         let extra = tempfile::tempdir().unwrap();
@@ -1650,7 +1684,7 @@ mod tests {
             client,
             codex,
             HashMap::from([(Side::Claude, Facade::default())]),
-            None,
+            Vec::new(),
         );
         let state = tempfile::tempdir().unwrap();
         router.agents.registry = Registry::open(state.path().join("agents")).unwrap();

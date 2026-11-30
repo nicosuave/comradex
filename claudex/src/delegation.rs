@@ -450,10 +450,8 @@ impl Bridge {
         })
     }
     pub fn config(&self) -> Result<Value> {
-        Ok(
-            json!({"command":std::env::current_exe()?,"args":[crate::cli::DESKTOP_COMMAND,"mcp-bridge","--socket",self.socket],
-            "tool_timeout_sec":120,"enabled":true}),
-        )
+        let (command, args) = crate::cli::mcp_bridge_command(&self.socket)?;
+        Ok(json!({"command":command,"args":args,"tool_timeout_sec":120,"enabled":true}))
     }
 }
 

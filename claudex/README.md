@@ -28,11 +28,11 @@ macOS-only; Linux can run the standalone app-server.
 
 ## Quickstart
 
-Set up the Claude service and local desktop router as your login user, without
-`sudo`:
+Enable the model picker as your login user. Comradex reuses the installed
+service's configuration or creates a default config on a fresh setup.
 
 ```sh
-comradex desktop install --no-ssh
+comradex enable-model-picker
 ```
 
 Quit and reopen the desktop app once so it picks up the router. Stay on the
@@ -40,10 +40,15 @@ ordinary local connection, start a new chat, and choose a Claude model such as
 `opus` or `sonnet`. GPT models and existing Codex chats remain available in the
 same window. This setup does not require Remote Login.
 
+The picker chooses a runtime for each chat. Claude chats use the installed
+Claude Code and its current sign-in. The account relay handles account
+selection only for clients configured to send it traffic. To configure that
+separately, see the [account pooling quick start](../README.md#quick-start-for-account-pooling).
+
 To also create a separate Claude-only connection, enable **System Settings >
-General > Sharing > Remote Login** for your user and run `comradex desktop install`
-without `--no-ssh`. Select `claude-codex-local` in **Settings > Connections**.
-See [desktop setup](DESKTOP.md#install) for identity-file selection and other
+General > Sharing > Remote Login** for your user and run
+`comradex enable-model-picker --ssh`. Select `claude-codex-local` in **Settings > Connections**.
+See [desktop setup](DESKTOP.md#optional-dedicated-ssh-connection) for identity-file selection and other
 connection settings.
 
 ## Ways to use desktop routing
@@ -52,7 +57,7 @@ connection settings.
 | --- | --- |
 | [Desktop router](#desktop-router) | GPT and Claude models, chats, and cross-harness agents in one window |
 | [Remote desktop over SSH](#connect-from-another-computer) | The combined model picker on another Mac |
-| [Dedicated Claude connection](DESKTOP.md#install) | A separate Claude-only desktop connection |
+| [Dedicated Claude connection](DESKTOP.md#optional-dedicated-ssh-connection) | A separate Claude-only desktop connection |
 | [Other agents over ACP](#other-agents-over-acp) | OpenCode, Gemini CLI, and other ACP v1 agents |
 | [Standalone app-server](#standalone-app-server) | Claude behind the Codex thread/turn protocol for your own client |
 
@@ -73,16 +78,15 @@ conversations and executes its own tools.
 - **Browse both histories together.** Model discovery, sorted and paginated chat
   lists, and sidebar sections span both backends. Within a shared section,
   Claude chats follow Codex chats; ordering cannot interleave the two backends.
-- **Recover after a service restart.** The router reconnects to Claude while
-  keeping Codex running. Claude requests receive a temporary reconnect error;
-  submitted messages are never automatically replayed or sent to Codex.
-  Restarting the Claude service interrupts its active turns. Requests for
-  threads whose backend is not yet known wait for ownership to be resolved.
+- **Reconnect to the owning backend.** The router reports an unavailable backend
+  and resolves unknown ownership before forwarding a turn. Submitted messages
+  require an explicit retry after a disconnect. Restarting the Comradex service
+  interrupts its relay and app-server connections.
 
 The installer configures `CODEX_CLI_PATH` for the desktop login session and
 restores it at each login. The generated launcher at
-`~/Library/Application Support/claude-codex/router/codex` runs `comradex desktop route`
-for desktop app-server launches and genuine Codex for other commands. The
+`~/Library/Application Support/claude-codex/router/codex` connects the desktop
+app-server to the Comradex daemon and runs genuine Codex for other commands. The
 default is the Codex binary bundled with the desktop;
 `CLAUDE_CODEX_ROUTER_CODEX` can select another executable.
 
@@ -92,7 +96,7 @@ creation, model selection, metadata, and reconnection behavior. Claude
 [prompt-bar predictions](docs/prompt-predictions.md) also use the router.
 
 To add self-hosted Responses-compatible models to the same picker, use
-`comradex desktop local-provider`; `comradex desktop mlx` is the MLX-Serve preset. Reopen the
+`comradex set-provider --url`; `comradex set-provider --mlx` is the MLX-Serve preset. Reopen the
 desktop app to load the models. These chats use genuine Codex's tools and
 permissions with direct inference; GPT, Claude and ACP routing stay available.
 See [self-hosted setup](DESKTOP.md#self-hosted-models-in-the-local-picker).
@@ -120,7 +124,7 @@ arguments, permission boundaries, and lifecycle behavior.
 
 ## Connect from another computer
 
-On the remote Mac, install Claudex and run `comradex desktop install` as the user you
+On the remote Mac, run `comradex enable-model-picker --ssh` as the user you
 connect to. Enable Remote Login there, then reconnect that Mac's ordinary SSH
 connection in the client desktop. GPT and Claude models appear together using
 your existing SSH authentication and Codex home.
@@ -132,19 +136,10 @@ remote routing currently supports zsh and bash login shells. See
 
 ## Other agents over ACP
 
-Claudex can expose [Agent Client Protocol](https://agentclientprotocol.com) v1
+Comradex can expose [Agent Client Protocol](https://agentclientprotocol.com) v1
 agents through the same Codex-compatible interface. Sign in with the agent's own
 CLI first. To put selected ACP models alongside Claude and Codex in the same
 local desktop picker, use [local ACP setup](DESKTOP.md#acp-models-in-the-local-picker).
-For a separate desktop connection, use:
-
-```sh
-comradex desktop install --acp-agent opencode --acp-arg=acp --provider-name OpenCode
-```
-
-Select `claude-codex-opencode` in **Settings > Connections**. Each agent gets its
-own service, state, SSH identity, and connection. Pass the same `--acp-agent` or
-`--provider-id` flags to `doctor`, `service`, and `uninstall` to select it.
 
 ACP agents execute their own tools and require full access. Their permission
 requests become desktop approvals; optional automatic review uses Claude.
@@ -180,32 +175,29 @@ and [COMPATIBILITY.md](COMPATIBILITY.md) for exact behavior and limitations.
 ## Troubleshooting
 
 ```sh
-comradex desktop doctor             # Check the installed setup; makes no model request
-comradex desktop service status     # Show installed, loaded, and ready state
-comradex desktop service restart    # Restart an idle service
+comradex status
+comradex service logs
+comradex service restart
 ```
 
 If Claude models are missing after the first install, quit and reopen the
-desktop app. Logs live under
-`~/Library/Application Support/claude-codex/logs/`: `router.log` for routing and
-`server.log` for the Claude service. `comradex desktop uninstall` removes the managed
-service and routing setup while retaining conversations, binaries, logs, and
-identity files. See [service management](DESKTOP.md#manage-the-service).
+desktop app. `comradex disable-model-picker` disconnects the picker and
+retains conversations and identity files. See [service management](DESKTOP.md#manage-the-service).
 
 ## Standalone app-server
 
 For a client that accepts an app-server command:
 
 ```sh
-comradex desktop app-server --stdio
+comradex app-server --stdio
 ```
 
 This serves Claude directly, without the combined Codex router. Other agents can
 use the same interface:
 
 ```sh
-comradex desktop app-server --stdio --acp-agent opencode --acp-arg=acp --provider-name OpenCode
-comradex desktop app-server --stdio --acp-agent gemini --acp-arg=--experimental-acp --provider-name Gemini
+comradex app-server --stdio --acp-agent opencode --acp-arg=acp --provider-name OpenCode
+comradex app-server --stdio --acp-agent gemini --acp-arg=--experimental-acp --provider-name Gemini
 ```
 
 The facade targets the vendored Codex CLI **0.170.0** schema. Unsupported methods

@@ -3,22 +3,39 @@ use std::{ffi::OsString, path::PathBuf, time::Duration};
 use crate as claude_codex_server;
 use crate::{
     backend::{BackendConfig, BackendProtocol},
-    server::{Event, Server, ServerConfig},
-    store::Store,
+    server::ServerConfig,
     transport,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub const DESKTOP_COMMAND: &str = "desktop";
 
+#[cfg(unix)]
+pub(crate) fn mcp_bridge_command(socket: &std::path::Path) -> Result<(PathBuf, Vec<String>)> {
+    #[cfg(target_os = "macos")]
+    let (command, flag) = (PathBuf::from("/usr/bin/nc"), "-U");
+    #[cfg(not(target_os = "macos"))]
+    let (command, flag) = (std::env::current_exe()?, "--socket");
+    let mut args = Vec::new();
+    #[cfg(not(target_os = "macos"))]
+    args.push("mcp-bridge".into());
+    args.extend([
+        flag.into(),
+        socket
+            .to_str()
+            .context("MCP socket path must be UTF-8")?
+            .into(),
+    ]);
+    Ok((command, args))
+}
+
 #[derive(Parser)]
 #[command(
     version = concat!("0.170.0 (claude-codex-server ", env!("CARGO_PKG_VERSION"), "; core protocol subset)"),
-    name = "desktop",
-    bin_name = "comradex desktop",
+    name = "comradex",
+    bin_name = "comradex",
     about = "Codex app-server protocol over Claude Code's streaming subprocess"
 )]
 struct Args {
@@ -87,6 +104,8 @@ struct Args {
     /// so a LaunchAgent-started server matches the user's terminal.
     #[arg(long, global = true)]
     login_shell_path: bool,
+    #[arg(long, global = true, hide = true)]
+    hosted: bool,
 }
 
 #[derive(Subcommand)]
@@ -192,8 +211,117 @@ enum AppServerAction {
     Proxy,
 }
 
-pub fn run_cli(arguments: impl IntoIterator<Item = OsString>) -> Result<()> {
+#[cfg(unix)]
+pub enum LegacyManagement {
+    Install {
+        claude: PathBuf,
+        ssh: bool,
+        auth_session: Option<crate::install::AuthSession>,
+        agent: Option<crate::acp::AcpAgent>,
+    },
+    Uninstall {
+        force: bool,
+        agent: Option<crate::acp::AcpAgent>,
+    },
+    Service {
+        action: crate::install::ServiceAction,
+        force: bool,
+        agent: Option<crate::acp::AcpAgent>,
+    },
+    Doctor {
+        claude: PathBuf,
+        agent: Option<crate::acp::AcpAgent>,
+    },
+    LocalAcp {
+        agent: crate::acp::AcpAgent,
+        models: Vec<String>,
+    },
+    Provider(crate::local_provider::Config),
+}
+
+impl Args {
+    fn agent(&self) -> Result<Option<crate::acp::AcpAgent>> {
+        self.acp_agent
+            .as_ref()
+            .map(|executable| {
+                crate::acp::AcpAgent::new(
+                    executable.clone(),
+                    self.acp_arg.clone(),
+                    self.provider_id.clone(),
+                    self.provider_name.clone(),
+                    self.model.clone(),
+                    self.initialize_timeout_seconds,
+                )
+            })
+            .transpose()
+    }
+
+    #[cfg(unix)]
+    fn legacy_management(&self) -> Result<Option<LegacyManagement>> {
+        Ok(Some(match &self.command {
+            Some(Command::Install {
+                no_ssh,
+                auth_session,
+            }) => LegacyManagement::Install {
+                claude: self.claude.clone(),
+                ssh: !no_ssh,
+                auth_session: *auth_session,
+                agent: self.agent()?,
+            },
+            Some(Command::Uninstall { force }) => LegacyManagement::Uninstall {
+                force: *force,
+                agent: self.agent()?,
+            },
+            Some(Command::Service { action, force }) => LegacyManagement::Service {
+                action: *action,
+                force: *force,
+                agent: self.agent()?,
+            },
+            Some(Command::Doctor) => LegacyManagement::Doctor {
+                claude: self.claude.clone(),
+                agent: self.agent()?,
+            },
+            Some(Command::LocalAcp { include_models }) => LegacyManagement::LocalAcp {
+                agent: self
+                    .agent()?
+                    .context("Pass --acp-agent and --model to configure an ACP agent")?,
+                models: include_models.clone(),
+            },
+            Some(Command::Mlx { url }) => {
+                let mut config = crate::local_provider::Config::new(url, "MLX-Serve");
+                config.reasoning = true;
+                LegacyManagement::Provider(config)
+            }
+            Some(Command::LocalProvider {
+                url,
+                name,
+                context_window,
+                env_key,
+                codex_tools,
+                reasoning,
+            }) => {
+                let mut config = crate::local_provider::Config::new(url, name);
+                config.context_window = *context_window;
+                config.env_key = env_key.clone();
+                config.codex_tools = *codex_tools;
+                config.reasoning = *reasoning;
+                config.selected_models = self.model.clone().into_iter().collect();
+                LegacyManagement::Provider(config)
+            }
+            _ => return Ok(None),
+        }))
+    }
+}
+
+pub fn run_cli(
+    arguments: impl IntoIterator<Item = OsString>,
+    #[cfg(unix)] on_management: impl FnOnce(LegacyManagement) -> Result<()>,
+) -> Result<()> {
     let args = Args::parse_from(arguments);
+    #[cfg(unix)]
+    if let Some(command) = args.legacy_management()? {
+        return on_management(command);
+    }
     #[cfg(unix)]
     if let Some(Command::Route {
         codex,
@@ -206,6 +334,35 @@ pub fn run_cli(arguments: impl IntoIterator<Item = OsString>) -> Result<()> {
         // Replace this process so exit status, signals, and stdio are Codex's own.
         let error = std::process::Command::new(codex).args(codex_args).exec();
         return Err(error).with_context(|| format!("Cannot run {}", codex.display()));
+    }
+    #[cfg(unix)]
+    if args.hosted
+        && let Some(Command::Route {
+            codex,
+            args: codex_args,
+            ..
+        }) = &args.command
+    {
+        let socket = args.sock.clone().map_or_else(default_socket, Ok)?;
+        let root = crate::local_acp::LocalAcp::root_for_socket(&socket)
+            .context("Hosted routing requires the installed app-server socket layout")?;
+        return crate::router_host::launch(root, codex, codex_args);
+    }
+    #[cfg(unix)]
+    if args.hosted
+        && matches!(
+            &args.command,
+            Some(Command::AppServer {
+                action: Some(AppServerAction::Proxy)
+            })
+        )
+    {
+        let socket = args.sock.clone().map_or_else(default_socket, Ok)?;
+        return crate::router_host::exec_proxy(&socket);
+    }
+    #[cfg(unix)]
+    if args.hosted {
+        bail!("A hosted launcher can only connect to the Comradex service");
     }
     // Children inherit PATH, so set it before the runtime starts other threads.
     if args.login_shell_path {
@@ -255,20 +412,7 @@ async fn run(
     args: Args,
     #[cfg(unix)] codex_connection: Option<std::os::unix::net::UnixStream>,
 ) -> Result<()> {
-    let acp = args
-        .acp_agent
-        .clone()
-        .map(|executable| {
-            claude_codex_server::acp::AcpAgent::new(
-                executable,
-                args.acp_arg.clone(),
-                args.provider_id.clone(),
-                args.provider_name.clone(),
-                args.model.clone(),
-                args.initialize_timeout_seconds,
-            )
-        })
-        .transpose()?;
+    let acp = args.agent()?;
     if let Some(Command::SandboxProxyConnect { host, port }) = &args.command {
         return claude_codex_server::ssh_proxy::connect(host, *port);
     }
@@ -277,80 +421,25 @@ async fn run(
         return claude_codex_server::acp::run_bridge(socket).await;
     }
     #[cfg(unix)]
-    match &args.command {
-        Some(Command::Mlx { url }) => {
-            let mut config = claude_codex_server::local_provider::Config::new(url, "MLX-Serve");
-            config.reasoning = true;
-            return claude_codex_server::install::Installation::current(None)?
-                .configure_local_provider(config)
-                .await;
-        }
-        Some(Command::LocalProvider {
-            url,
-            name,
-            context_window,
-            env_key,
-            codex_tools,
-            reasoning,
-        }) => {
-            let mut config = claude_codex_server::local_provider::Config::new(url, name);
-            config.context_window = *context_window;
-            config.env_key = env_key.clone();
-            config.codex_tools = *codex_tools;
-            config.reasoning = *reasoning;
-            config.selected_models = args.model.clone().into_iter().collect();
-            return claude_codex_server::install::Installation::current(None)?
-                .configure_local_provider(config)
-                .await;
-        }
-        Some(Command::LocalAcp { include_models }) => {
-            let agent = acp.context("Pass --acp-agent and --model for the desktop connection")?;
-            return claude_codex_server::install::Installation::current(None)?
-                .configure_local_acp(agent, include_models.clone())
-                .await;
-        }
-        Some(Command::Install {
-            no_ssh,
-            auth_session,
-        }) => {
-            return claude_codex_server::install::Installation::current(acp.clone())?
-                .install(&args.claude, !no_ssh, *auth_session)
-                .await;
-        }
-        Some(Command::Doctor) => {
-            return claude_codex_server::install::Installation::current(acp.clone())?
-                .doctor(&args.claude)
-                .await;
-        }
-        Some(Command::Service { action, force }) => {
-            return claude_codex_server::install::Installation::current(acp.clone())?
-                .service(*action, *force)
-                .await;
-        }
-        Some(Command::Route {
+    if let Some(Command::Route {
+        codex,
+        log,
+        args: codex_args,
+        ..
+    }) = &args.command
+    {
+        let socket = match &args.sock {
+            Some(path) => Some(path.clone()),
+            None => default_socket().ok(),
+        };
+        return claude_codex_server::router::run(
             codex,
-            log,
-            args: codex_args,
-        }) => {
-            let socket = match &args.sock {
-                Some(path) => Some(path.clone()),
-                None => default_socket().ok(),
-            };
-            return claude_codex_server::router::run(
-                codex,
-                codex_args,
-                socket,
-                log.clone(),
-                codex_connection,
-            )
-            .await;
-        }
-        Some(Command::Uninstall { force }) => {
-            return claude_codex_server::install::Installation::current(acp.clone())?
-                .uninstall(*force)
-                .await;
-        }
-        _ => {}
+            codex_args,
+            socket,
+            log.clone(),
+            codex_connection,
+        )
+        .await;
     }
     // This flag enables a Codex-specific host service; it does not change Claude
     // execution. Reject other overrides instead of silently discarding settings.
@@ -411,22 +500,17 @@ async fn run(
             .join(&state_name)
     });
     // Claude threads use Claude's native auto mode; ACP agents are reviewed by Claude.
-    let reviewer = acp
-        .is_some()
-        .then(|| claude_codex_server::auto_review::ReviewerConfig {
-            executable: args.claude.clone(),
-            model: args.auto_review_model.clone(),
-            timeout: Duration::from_secs(args.auto_review_timeout_seconds),
-        });
-    let (backend, default_model) = match acp {
+    let reviewer = claude_codex_server::auto_review::ReviewerConfig {
+        executable: args.claude.clone(),
+        model: args.auto_review_model.clone(),
+        timeout: Duration::from_secs(args.auto_review_timeout_seconds),
+    };
+    let serves_acp = acp.is_some();
+    let (backend, default_model, provider) = match acp {
         Some(agent) => {
             if !args.claude_arg.is_empty() {
                 bail!("--claude-arg does not apply to an ACP agent; use --acp-arg");
             }
-            claude_codex_server::protocol::set_provider(claude_codex_server::protocol::Provider {
-                id: agent.provider_id,
-                name: agent.provider_name,
-            });
             (
                 BackendConfig {
                     executable: agent.executable,
@@ -437,6 +521,10 @@ async fn run(
                 agent
                     .model
                     .unwrap_or_else(|| claude_codex_server::acp::DEFAULT_MODEL.into()),
+                claude_codex_server::protocol::Provider {
+                    id: agent.provider_id,
+                    name: agent.provider_name,
+                },
             )
         }
         None => (
@@ -447,34 +535,47 @@ async fn run(
                 protocol: BackendProtocol::Claude,
             },
             args.model.unwrap_or_else(|| "sonnet".into()),
+            claude_codex_server::protocol::Provider::default(),
         ),
     };
+    let default_cwd = std::env::current_dir()?;
     let config = ServerConfig {
         backend,
-        default_cwd: std::env::current_dir()?,
+        default_cwd: default_cwd.clone(),
         default_model,
         approval_timeout: Duration::from_secs(args.approval_timeout_seconds),
         idle_session_timeout: Duration::from_secs(args.idle_session_timeout_seconds),
         max_idle_sessions: args.max_idle_sessions,
-        reviewer,
+        reviewer: serves_acp.then(|| reviewer.clone()),
+        path: None,
+        codex_plugins: None,
     };
-    let store = Store::open(state)?;
-    let (events, receiver) = mpsc::channel(512);
-    let server = Server::new(config, store, events.clone())?;
     // Register handlers before a listener can advertise readiness.
     let termination = termination()?;
-    let engine = tokio::spawn(server.run(receiver));
     let shutdown = CancellationToken::new();
     #[cfg(unix)]
-    let local_acp =
-        local_acp.map(|(root, config)| tokio::spawn(config.supervise(root, shutdown.clone())));
+    let local_acp = local_acp.map(|(root, config)| {
+        let shutdown = shutdown.child_token();
+        let cwd = default_cwd.clone();
+        tokio::spawn(async move {
+            if let Err(error) = config
+                .serve(&root, cwd, reviewer, None, None, shutdown)
+                .await
+            {
+                eprintln!("Local ACP server stopped: {error:#}");
+            }
+        })
+    });
+    let facade = transport::serve_facade(&endpoint, state, config, provider, shutdown.clone());
+    tokio::pin!(facade);
     let result = tokio::select! {
-        result = transport::serve(&endpoint, events.clone(), shutdown.clone()) => result,
-        _ = termination => Ok(()),
+        result = &mut facade => result,
+        _ = termination => {
+            shutdown.cancel();
+            facade.await
+        },
     };
     shutdown.cancel();
-    let _ = events.send(Event::Shutdown).await;
-    let _ = engine.await;
     #[cfg(unix)]
     if let Some(worker) = local_acp {
         let _ = worker.await;

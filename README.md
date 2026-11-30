@@ -4,10 +4,10 @@
 
 Comradex is a small Rust relay that gives native Codex and Claude Code sticky, quota-aware account pools.
 
-The same executable includes the former Claudex desktop router. It adds native
-Claude Code and ACP chats alongside GPT in Codex Desktop and supports self-hosted
-Responses models such as MLX-Serve. Each chat stays with its original runtime.
-See [Codex Desktop routing](claudex/README.md) for setup and migration.
+The Comradex service can also host the Codex Desktop model picker. Run
+`comradex enable-model-picker` to add native Claude Code and ACP chats
+alongside GPT and self-hosted models such as MLX-Serve. Each chat stays with
+its original runtime. See [Codex Desktop routing](claudex/README.md) for setup.
 The [Claude Desktop gateway](docs/claude-desktop.md) exposes local ACP agents,
 MLX-Serve models, and GPT models from managed ChatGPT subscriptions.
 
@@ -18,7 +18,7 @@ The [macOS menu app](macos/ComradexMenu/README.md) and desktop widget show remai
   <img src="docs/screenshots/account-usage-widget.png" alt="Comradex desktop widget showing remaining quota for Codex and Claude accounts" height="320">
 </p>
 
-## Quick start
+## Quick start for account pooling
 
 Install the latest release with Homebrew:
 
@@ -26,43 +26,29 @@ Install the latest release with Homebrew:
 brew install nicosuave/tap/comradex
 ```
 
-On macOS 14 (Sonoma) or later, also install the menu bar app and desktop widget:
-
-```sh
-brew install --cask nicosuave/tap/comradex-menu
-```
-
-Create the default configuration, verify it, and start the relay:
+On macOS, create the config, sign in another account, and start the login service:
 
 ```sh
 comradex init
-comradex check
-comradex serve
-```
-
-In another terminal, point Codex at the running relay:
-
-```sh
+comradex account add work
+comradex service install
 comradex install
 ```
 
-Restart the Codex app after installation, or let Comradex restart its background processes for you:
+Reopen Codex so it picks up the relay URL. `init` reuses your existing Codex login
+when available, and `account add` walks through native device sign-in. Repeat
+`account add` for each additional account. The model picker and desktop
+integrations are optional.
+
+For a foreground relay, run `comradex serve` in place of `service install` and
+run `comradex install` from another terminal. Restart the foreground relay after
+adding accounts. See [Accounts](#accounts) for manual setup and credential
+details.
+
+The optional menu bar app and widget are available on macOS 14 or later:
 
 ```sh
-comradex restart-codex
-```
-
-That's enough to route Codex through Comradex. Setup reuses your existing local Codex login when available. To sign in another account:
-
-```sh
-comradex account add personal_2
-```
-
-The command updates the configuration, restarts the daemon if it is installed as a service, and walks through device login. See [Accounts](#accounts) for the manual setup and credential details.
-
-With the relay running, open the menu bar app:
-
-```sh
+brew install --cask nicosuave/tap/comradex-menu
 open -a ComradexMenu
 ```
 
@@ -621,7 +607,7 @@ native controls with guidance to use direct or raw mode; raw mode remains an uni
 ### Optional Desktop backend compatibility
 
 Native Desktop backend compatibility is disabled unless `[proxy.desktop]` specifies a loopback
-`address` and an existing `pool`. `comradex install --desktop` sets the macOS launch environment's
+`address` and an existing `pool`. `comradex install --desktop-relay` sets the macOS launch environment's
 `CODEX_API_BASE_URL` to the authenticated listener path. Fully quit and reopen Desktop to apply it.
 `comradex uninstall` restores the exact prior value, including unset or empty values; it refuses to
 overwrite a later foreign change and retains its recovery record on failure.

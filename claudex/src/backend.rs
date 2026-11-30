@@ -43,6 +43,8 @@ pub(crate) const FACADE_ENVIRONMENT: &[&str] = &[
     "CLAUDE_CODEX_SOCKET_DIR",
     "CLAUDE_CODEX_PLUGIN_HOME",
     "CLAUDE_CODEX_PLUGIN_EXECUTABLE",
+    "COMRADEX_SERVICE_NONCE",
+    "COMRADEX_APP_SERVER",
 ];
 type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>>;
 type SharedStdin = Arc<tokio::sync::Mutex<Option<ChildStdin>>>;

@@ -221,7 +221,6 @@ impl AcpBackend {
         for key in FACADE_ENVIRONMENT {
             command.env_remove(key);
         }
-        command.env_remove("COMRADEX_SERVICE_NONCE");
         if let Some(environment) = options.native_settings["env"].as_object() {
             for (key, value) in environment {
                 if let Some(value) = value.as_str() {
@@ -1350,8 +1349,7 @@ fn permission_subject(call: &Value, desktop_names: &[String]) -> (String, Value)
     }
 }
 
-/// A private Unix socket the `mcp-bridge` helper connects to. The agent
-/// launches the helper as a stdio MCP server; the helper relays its stdio here.
+/// A private Unix socket for the agent's stdio MCP relay.
 struct Bridge {
     directory: PathBuf,
     socket: PathBuf,
@@ -1401,9 +1399,8 @@ impl Bridge {
     }
 
     fn server_entry(&self) -> Result<Value> {
-        let executable = std::env::current_exe().context("locating facade executable")?;
-        Ok(json!({"name":DESKTOP_SERVER,"command":executable,
-            "args":[crate::cli::DESKTOP_COMMAND,"mcp-bridge","--socket",self.socket],"env":[]}))
+        let (command, args) = crate::cli::mcp_bridge_command(&self.socket)?;
+        Ok(json!({"name":DESKTOP_SERVER,"command":command,"args":args,"env":[]}))
     }
 }
 

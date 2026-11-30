@@ -21,11 +21,35 @@ use tokio_util::{
     sync::CancellationToken,
 };
 
-use crate::server::Event;
+use crate::{
+    protocol::Provider,
+    server::{Event, Server, ServerConfig},
+    store::Store,
+};
 
 const MAX_FRAME: usize = 32 * 1024 * 1024;
 const OUTPUT_QUEUE: usize = 256;
 static NEXT_CLIENT: AtomicU64 = AtomicU64::new(1);
+
+pub async fn serve_facade(
+    endpoint: &str,
+    state: PathBuf,
+    config: ServerConfig,
+    provider: Provider,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    let store = Store::open(state)?;
+    let (events, receiver) = mpsc::channel(512);
+    let server = Server::new(config, store, events.clone())?;
+    let listen = async {
+        let result = serve(endpoint, events.clone(), shutdown.clone()).await;
+        shutdown.cancel();
+        let _ = events.send(Event::Shutdown).await;
+        result
+    };
+    let ((), result) = tokio::join!(server.run_with_provider(receiver, provider), listen);
+    result
+}
 
 pub async fn serve(
     endpoint: &str,
@@ -58,26 +82,8 @@ pub async fn serve(
         .strip_prefix("unix://")
         .or_else(|| endpoint.strip_prefix("unix-lines://"))
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let path = PathBuf::from(path);
-        if !path.is_absolute() {
-            bail!("Unix socket path must be absolute");
-        }
-        remove_stale_socket(&path).await?;
-        let listener = tokio::net::UnixListener::bind(&path)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        let metadata = std::fs::symlink_metadata(&path)?;
-        struct SocketGuard(PathBuf, u64, u64);
-        impl Drop for SocketGuard {
-            fn drop(&mut self) {
-                if std::fs::symlink_metadata(&self.0)
-                    .is_ok_and(|m| m.ino() == self.1 && m.dev() == self.2)
-                {
-                    let _ = std::fs::remove_file(&self.0);
-                }
-            }
-        }
-        let _guard = SocketGuard(path.clone(), metadata.ino(), metadata.dev());
+        let (listener, _guard) = bind_private_socket(&path).await?;
         eprintln!("Listening on {endpoint}");
         loop {
             let (stream, _) = tokio::select! { _ = shutdown.cancelled() => break, result = listener.accept() => result? };
@@ -98,6 +104,36 @@ pub async fn serve(
     bail!(
         "Unsupported transport; use stdio://, ws://127.0.0.1:PORT, unix:///absolute/path, or unix-lines:///absolute/path"
     )
+}
+
+#[cfg(unix)]
+pub(crate) struct SocketGuard(PathBuf, u64, u64);
+
+#[cfg(unix)]
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::symlink_metadata(&self.0).is_ok_and(|m| m.ino() == self.1 && m.dev() == self.2)
+        {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) async fn bind_private_socket(
+    path: &std::path::Path,
+) -> Result<(tokio::net::UnixListener, SocketGuard)> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if !path.is_absolute() {
+        bail!("Unix socket path must be absolute");
+    }
+    remove_stale_socket(path).await?;
+    let listener = tokio::net::UnixListener::bind(path)?;
+    let metadata = std::fs::symlink_metadata(path)?;
+    let guard = SocketGuard(path.to_owned(), metadata.ino(), metadata.dev());
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok((listener, guard))
 }
 
 async fn dispatch_line(id: u64, text: &str, events: &mpsc::Sender<Event>) -> Result<()> {

@@ -43,6 +43,10 @@ pub struct ServerConfig {
     pub max_idle_sessions: usize,
     /// Reviews ACP permission requests when a thread selects automatic review.
     pub reviewer: Option<crate::auto_review::ReviewerConfig>,
+    /// Host PATH for native agents launched by a managed service.
+    pub path: Option<String>,
+    /// Genuine Codex profile used for desktop connector services.
+    pub codex_plugins: Option<crate::codex_plugins::Config>,
 }
 
 pub enum Event {
@@ -262,6 +266,16 @@ pub struct Server {
 }
 
 impl Server {
+    fn plugin_config(&self, cwd: PathBuf) -> Option<crate::codex_plugins::Config> {
+        match &self.config.codex_plugins {
+            Some(config) => Some(crate::codex_plugins::Config {
+                cwd,
+                ..config.clone()
+            }),
+            None => crate::plugin_runtime::configured(cwd),
+        }
+    }
+
     pub fn new(
         config: ServerConfig,
         mut store: Store,
@@ -297,6 +311,14 @@ impl Server {
             events,
             samples: Arc::default(),
         })
+    }
+
+    pub async fn run_with_provider(
+        self,
+        events: mpsc::Receiver<Event>,
+        provider: protocol::Provider,
+    ) {
+        protocol::with_provider(provider, self.run(events)).await;
     }
 
     pub async fn run(mut self, mut events: mpsc::Receiver<Event>) {
@@ -702,7 +724,11 @@ impl Server {
             output_schema: None,
             ephemeral: true,
             dynamic_tools: vec![],
-            native_settings: json!({}),
+            native_settings: self
+                .config
+                .path
+                .as_ref()
+                .map_or_else(|| json!({}), |path| json!({"env":{"PATH":path}})),
         };
         let config = self.config.backend.clone();
         let events = self.events.clone();
@@ -864,7 +890,13 @@ impl Server {
             native_settings: {
                 let mut settings =
                     crate::plugins::disabled_settings(&record.settings.disabled_plugin_ids)?;
-                settings["env"] = json!(record.settings.environment_overrides);
+                let mut environment = record.settings.environment_overrides.clone();
+                if let Some(path) = &self.config.path {
+                    environment
+                        .entry("PATH".into())
+                        .or_insert_with(|| path.clone());
+                }
+                settings["env"] = json!(environment);
                 // Claude honors fast mode from SDK clients only as a flag setting.
                 if fast_mode {
                     settings["fastMode"] = json!(true);
@@ -976,7 +1008,7 @@ impl Server {
                 previous_process: self.closing.remove(&id),
                 config: self.config.backend.clone(),
                 plugins: (!record.settings.sandbox.is_read_only())
-                    .then(|| crate::plugin_runtime::configured(record.settings.cwd.clone()))
+                    .then(|| self.plugin_config(record.settings.cwd.clone()))
                     .flatten()
                     .map(|config| {
                         (
@@ -1375,7 +1407,7 @@ impl Server {
                 "{method}.{field} requires initialize.capabilities.experimentalApi=true"
             )));
         }
-        if let Some(config) = crate::plugin_runtime::configured(
+        if let Some(config) = self.plugin_config(
             p["cwd"]
                 .as_str()
                 .map(PathBuf::from)
@@ -1412,8 +1444,7 @@ impl Server {
                         .active
                         .get(thread_id)
                         .and_then(|active| active.plugins.clone());
-                    let config =
-                        crate::plugin_runtime::configured(record.settings.cwd.clone()).unwrap();
+                    let config = self.plugin_config(record.settings.cwd.clone()).unwrap();
                     let output = self.connections[&client].output.clone();
                     let rpc_id = rpc_id.clone();
                     let params = p.clone();
@@ -2214,9 +2245,7 @@ impl Server {
                 // Genuine Codex writes the diagnostics archive with its logs.
                 // A facade thread contributes its saved record instead of a
                 // Codex rollout.
-                let Some(config) =
-                    crate::plugin_runtime::configured(self.config.default_cwd.clone())
-                else {
+                let Some(config) = self.plugin_config(self.config.default_cwd.clone()) else {
                     return Err(RpcError::invalid(
                         "Saving diagnostics requires the genuine Codex executable",
                     ));
@@ -2787,7 +2816,7 @@ impl Server {
                     "sandbox_workspace_write".into(),
                     self.workspace_defaults.desktop_config(),
                 );
-                if let Some(sidecar_config) = crate::plugin_runtime::configured(
+                if let Some(sidecar_config) = self.plugin_config(
                     p["cwd"]
                         .as_str()
                         .map(PathBuf::from)

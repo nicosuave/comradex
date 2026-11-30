@@ -1086,22 +1086,49 @@ pub async fn user_input(input: &Value) -> RpcResult<(Vec<Value>, Vec<Value>)> {
 /// that reason; a refusal here names the file rather than surfacing a bare
 /// OS error.
 pub fn read_local_image(path: &Path) -> RpcResult<(&'static str, Vec<u8>)> {
+    read_local_image_file(path).map_err(|error| error.rpc)
+}
+
+pub(crate) const MAX_LOCAL_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+pub(crate) struct LocalImageError {
+    pub rpc: RpcError,
+    pub unavailable: bool,
+}
+
+pub(crate) fn read_local_image_file(
+    path: &Path,
+) -> Result<(&'static str, Vec<u8>), LocalImageError> {
+    let invalid = |rpc| LocalImageError {
+        rpc,
+        unavailable: false,
+    };
     if !path.is_absolute() {
-        return Err(RpcError::invalid("localImage path must be absolute"));
+        return Err(invalid(RpcError::invalid(
+            "localImage path must be absolute",
+        )));
     }
-    let unreadable = |error: std::io::Error| {
-        RpcError::invalid(format!(
+    let unreadable = |error: std::io::Error| LocalImageError {
+        unavailable: matches!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+        ),
+        rpc: RpcError::invalid(format!(
             "Cannot read attached image {}: {error}",
             path.display()
-        ))
+        )),
     };
     let metadata = std::fs::metadata(path).map_err(unreadable)?;
-    if !metadata.is_file() || metadata.len() > 20 * 1024 * 1024 {
-        return Err(RpcError::invalid(
+    if !metadata.is_file() || metadata.len() > MAX_LOCAL_IMAGE_BYTES as u64 {
+        return Err(invalid(RpcError::invalid(
             "localImage must be a regular file of at most 20 MiB",
-        ));
+        )));
     }
     let bytes = std::fs::read(path).map_err(unreadable)?;
+    Ok((image_mime(&bytes).map_err(invalid)?, bytes))
+}
+
+pub(crate) fn image_mime(bytes: &[u8]) -> RpcResult<&'static str> {
     let mime = if bytes.starts_with(b"\x89PNG") {
         "image/png"
     } else if bytes.starts_with(b"\xff\xd8\xff") {
@@ -1113,7 +1140,7 @@ pub fn read_local_image(path: &Path) -> RpcResult<(&'static str, Vec<u8>)> {
     } else {
         return Err(RpcError::invalid("Unsupported image file type"));
     };
-    Ok((mime, bytes))
+    Ok(mime)
 }
 
 fn validate_image_type(mime: &str) -> RpcResult<()> {

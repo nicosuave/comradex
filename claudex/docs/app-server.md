@@ -16,7 +16,7 @@ reads credentials nor changes login settings.
 
 ```sh
 mbx build --locked --bin comradex
-./target/debug/comradex desktop app-server --stdio
+./target/debug/comradex app-server --stdio
 ```
 
 Use `cargo build` if Boxington (`mbx`) is unavailable. The facade is a command
@@ -31,8 +31,8 @@ connections, see [desktop setup](../DESKTOP.md).
 Other transports:
 
 ```sh
-./target/debug/comradex desktop --listen ws://127.0.0.1:4510
-./target/debug/comradex desktop --listen unix:///tmp/claude-codex.sock
+./target/debug/comradex app-server --listen ws://127.0.0.1:4510
+./target/debug/comradex app-server --listen unix:///tmp/claude-codex.sock
 ```
 
 WebSockets accept loopback IP bindings only. All browser Origin headers are

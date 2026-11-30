@@ -1,0 +1,273 @@
+//! Host desktop router connections in the daemon. A local launcher hands off
+//! its desktop pipes, then replaces itself with genuine Codex.
+use std::{
+    io::{self, IoSlice, IoSliceMut, Read},
+    mem::MaybeUninit,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::{net::UnixStream as StdUnixStream, process::CommandExt},
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use rustix::{
+    fs::{FileType, fstat},
+    io::{FdFlags, fcntl_setfd},
+    net::{
+        RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
+        SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+    },
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, Interest},
+    net::{UnixStream, unix::pipe},
+    task::JoinSet,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    local_acp::HostedAcp,
+    router::{self, Connection, NativeEnvironment},
+    transport::bind_private_socket,
+};
+
+const ATTACH: u8 = 1;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_ROUTERS: usize = 64;
+
+pub fn socket(root: &Path) -> PathBuf {
+    root.join("sockets/router.sock")
+}
+
+pub fn remote_socket(root: &Path) -> PathBuf {
+    root.join("sockets/remote-router.sock")
+}
+
+pub fn launch(root: &Path, codex: &Path, args: &[String]) -> Result<()> {
+    if router::is_desktop_proxy(args) {
+        // SSH keeps its original stdio connection connected to the daemon.
+        return exec_proxy(&remote_socket(root));
+    }
+    let mut control = match StdUnixStream::connect(socket(root)) {
+        Ok(control) => control,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            // The Desktop launcher may outlive an intentionally stopped or
+            // removed daemon. Codex can still serve its own chats directly.
+            return Err(Command::new(codex).args(args).exec())
+                .with_context(|| format!("Cannot run {}", codex.display()));
+        }
+        Err(error) => {
+            return Err(error).context("Connect to the Comradex service's desktop router");
+        }
+    };
+    control.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    control.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    let (router, backend) = StdUnixStream::pair()?;
+    let backend_input = backend.try_clone()?;
+    let input = io::stdin();
+    let output = io::stdout();
+    let descriptors = [input.as_fd(), output.as_fd(), router.as_fd()];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
+    let mut control_data = SendAncillaryBuffer::new(&mut space);
+    assert!(control_data.push(SendAncillaryMessage::ScmRights(&descriptors)));
+    if sendmsg(
+        &control,
+        &[IoSlice::new(&[ATTACH])],
+        &mut control_data,
+        SendFlags::empty(),
+    )? != 1
+    {
+        bail!("Incomplete desktop router attachment");
+    }
+    let mut reply = [0];
+    control
+        .read_exact(&mut reply)
+        .context("Attach to Comradex desktop router")?;
+    if reply != [ATTACH] {
+        bail!("Comradex rejected the desktop router attachment");
+    }
+    drop((control, router));
+    let error = Command::new(codex)
+        .args(args)
+        .stdin(Stdio::from(OwnedFd::from(backend_input)))
+        .stdout(Stdio::from(OwnedFd::from(backend)))
+        .exec();
+    Err(error).with_context(|| format!("Cannot run {}", codex.display()))
+}
+
+pub(crate) fn exec_proxy(socket: &Path) -> Result<()> {
+    let error = Command::new("/usr/bin/nc").arg("-U").arg(socket).exec();
+    Err(error).context("Start the SSH app-server socket relay")
+}
+
+pub async fn serve(
+    root: &Path,
+    codex: &Path,
+    facade: &Path,
+    cwd: &Path,
+    path: Option<&str>,
+    agents: Arc<[HostedAcp]>,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    let (remote, _remote_guard) = bind_private_socket(&remote_socket(root)).await?;
+    let (local, _local_guard) = bind_private_socket(&socket(root)).await?;
+    let mut clients = JoinSet::new();
+    loop {
+        let (client, is_remote) = tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = clients.join_next(), if !clients.is_empty() => continue,
+            client = local.accept() => (client?.0, false),
+            client = remote.accept() => (client?.0, true),
+        };
+        let Ok(peer) = client.peer_cred() else {
+            continue;
+        };
+        if clients.len() >= MAX_ROUTERS || peer.uid() != unsafe { libc::geteuid() } {
+            continue;
+        }
+        let codex = codex.to_owned();
+        let facade = facade.to_owned();
+        let cwd = cwd.to_owned();
+        let path = path.map(str::to_owned);
+        let agents = agents.clone();
+        let shutdown = shutdown.child_token();
+        clients.spawn(async move {
+            let result = if is_remote {
+                let (read, write) = client.into_split();
+                router::run_connection(
+                    Connection {
+                        codex: &codex,
+                        args: &["app-server".into(), "proxy".into()],
+                        claude_socket: Some(facade),
+                        codex_connection: None,
+                        shutdown,
+                        launcher_pid: None,
+                        native_environment: Some(NativeEnvironment {
+                            cwd: &cwd,
+                            path: path.as_deref(),
+                        }),
+                        hosted_agents: Some(&agents),
+                    },
+                    read,
+                    write,
+                )
+                .await
+            } else {
+                let pid = peer.pid().and_then(|pid| u32::try_from(pid).ok());
+                local_client(client, &codex, facade, shutdown, pid, &agents).await
+            };
+            if let Err(error) = result {
+                eprintln!("Desktop router connection closed: {error:#}");
+            }
+        });
+    }
+    while clients.join_next().await.is_some() {}
+    Ok(())
+}
+
+async fn local_client(
+    mut control: UnixStream,
+    codex: &Path,
+    facade: PathBuf,
+    shutdown: CancellationToken,
+    launcher_pid: Option<u32>,
+    agents: &[HostedAcp],
+) -> Result<()> {
+    let Some([read, write, backend]) = (tokio::select! {
+        _ = shutdown.cancelled() => return Ok(()),
+        result = tokio::time::timeout(HANDSHAKE_TIMEOUT, control.async_io(
+            Interest::READABLE, || receive_descriptors(&control),
+        )) => result??,
+    }) else {
+        return Ok(());
+    };
+    let input = desktop_input(read)?;
+    let output = desktop_output(write)?;
+    if FileType::from_raw_mode(fstat(&backend)?.st_mode) != FileType::Socket {
+        bail!("Desktop router's Codex connection must be a socket");
+    }
+    control.write_all(&[ATTACH]).await?;
+    drop(control);
+    router::run_connection(
+        Connection {
+            codex,
+            args: &[],
+            claude_socket: Some(facade),
+            codex_connection: Some(StdUnixStream::from(backend)),
+            shutdown,
+            launcher_pid,
+            native_environment: None,
+            hosted_agents: Some(agents),
+        },
+        input,
+        output,
+    )
+    .await
+}
+
+fn receive_descriptors(control: &UnixStream) -> io::Result<Option<[OwnedFd; 3]>> {
+    let mut message = [0];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
+    let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+    #[cfg(target_os = "linux")]
+    let flags = RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = RecvFlags::DONTWAIT;
+    let received = recvmsg(
+        control,
+        &mut [IoSliceMut::new(&mut message)],
+        &mut ancillary,
+        flags,
+    )?;
+    let mut descriptors = Vec::new();
+    for ancillary in ancillary.drain() {
+        if let RecvAncillaryMessage::ScmRights(fds) = ancillary {
+            for fd in fds {
+                fcntl_setfd(&fd, FdFlags::CLOEXEC)?;
+                descriptors.push(fd);
+            }
+        }
+    }
+    if received.bytes == 0 && descriptors.is_empty() {
+        return Ok(None);
+    }
+    if received.bytes != 1 || message != [ATTACH] || received.flags.contains(ReturnFlags::CTRUNC) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid router attachment",
+        ));
+    }
+    descriptors.try_into().map(Some).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Expected three router descriptors",
+        )
+    })
+}
+
+fn desktop_input(fd: OwnedFd) -> Result<Box<dyn AsyncRead + Send + Unpin>> {
+    if FileType::from_raw_mode(fstat(&fd)?.st_mode) == FileType::Socket {
+        let stream = StdUnixStream::from(fd);
+        stream.set_nonblocking(true)?;
+        return Ok(Box::new(UnixStream::from_std(stream)?.into_split().0));
+    }
+    Ok(Box::new(pipe::Receiver::from_owned_fd(fd)?))
+}
+
+fn desktop_output(fd: OwnedFd) -> Result<Box<dyn AsyncWrite + Send + Unpin>> {
+    if FileType::from_raw_mode(fstat(&fd)?.st_mode) == FileType::Socket {
+        let stream = StdUnixStream::from(fd);
+        stream.set_nonblocking(true)?;
+        return Ok(Box::new(UnixStream::from_std(stream)?.into_split().1));
+    }
+    Ok(Box::new(pipe::Sender::from_owned_fd(fd)?))
+}
