@@ -4,18 +4,22 @@ use crate::proxy::{
     websocket_protocol::classify_failure,
 };
 use http_body_util::StreamBody;
+use hyper::header::RETRY_AFTER;
 
 struct Wire {
     body: ProxyBody,
     decoder: SseDecoder,
+    last_event: tokio::time::Instant,
 }
 
 impl Wire {
     async fn next(&mut self) -> Result<Vec<ProtocolEvent>> {
-        while let Some(frame) = self.body.frame().await {
+        let deadline = self.last_event + RESPONSE_TIMEOUT;
+        while let Some(frame) = tokio::time::timeout_at(deadline, self.body.frame()).await? {
             if let Ok(data) = frame?.into_data() {
                 let events = self.decoder.push(&data)?;
                 if !events.is_empty() {
+                    self.last_event = tokio::time::Instant::now();
                     return Ok(events);
                 }
             }
@@ -29,26 +33,31 @@ pub(super) async fn translate(
     alias: String,
     tools: BTreeMap<String, String>,
     stream: bool,
+    plan: ChatGptPlan,
 ) -> Response<ProxyBody> {
     let mut wire = Wire {
         body,
         decoder: SseDecoder::default(),
+        last_event: tokio::time::Instant::now(),
     };
     if !stream {
         let mut finished_items = Vec::new();
         let mut finished_bytes = 0usize;
         let result = 'response: loop {
             let Ok(events) = wire.next().await else {
-                break Err("Codex stream ended before completion");
+                break Err("OpenAI stream ended before completion");
             };
             if events.is_empty() {
-                break Err("Codex stream ended before completion");
+                break Err("OpenAI stream ended before completion");
             }
             for mut event in events {
                 if event.terminal == Some(TerminalStatus::Failed) {
                     let (status, kind, message) =
-                        inference_error(&event.value, StatusCode::BAD_GATEWAY);
-                    return messages_error(status, kind, message);
+                        observed_error(&event.value, StatusCode::BAD_GATEWAY, &plan, None);
+                    return messages_error_response(
+                        status,
+                        provider_error_event(&event.value, kind, message),
+                    );
                 }
                 if event.terminal.is_some() {
                     break 'response complete_message(
@@ -58,7 +67,7 @@ pub(super) async fn translate(
                         &tools,
                     );
                 }
-                // Codex can send the completed items only in item events.
+                // OpenAI can send the completed items only in item events.
                 if event.event_type == "response.output_item.done"
                     && matches!(
                         event.value["item"]["type"].as_str(),
@@ -67,7 +76,7 @@ pub(super) async fn translate(
                 {
                     finished_bytes += event.payload.len();
                     if finished_bytes > DEFAULT_MAX_EVENT_BYTES {
-                        break 'response Err("Codex reply is too large");
+                        break 'response Err("OpenAI reply is too large");
                     }
                     finished_items.push(event.value["item"].take());
                 }
@@ -83,8 +92,8 @@ pub(super) async fn translate(
     }
 
     let frames = futures_util::stream::unfold(
-        (wire, MessagesStream::new(alias, tools), false),
-        |(mut wire, mut stream, finished)| async move {
+        (wire, MessagesStream::new(alias, tools), false, plan),
+        |(mut wire, mut stream, finished, plan)| async move {
             if finished {
                 return None;
             }
@@ -94,7 +103,7 @@ pub(super) async fn translate(
                     Ok(Ok(events)) if !events.is_empty() => {
                         let result = events
                             .iter()
-                            .try_for_each(|event| stream.translate(event, &mut out));
+                            .try_for_each(|event| stream.translate(event, &mut out, &plan));
                         if let Err(message) = result {
                             emit(&mut out, error_event("api_error", message));
                             break true;
@@ -106,7 +115,7 @@ pub(super) async fn translate(
                     Ok(_) => {
                         emit(
                             &mut out,
-                            error_event("api_error", "Codex stream ended before completion"),
+                            error_event("api_error", "OpenAI stream ended before completion"),
                         );
                         break true;
                     }
@@ -116,7 +125,10 @@ pub(super) async fn translate(
                     }
                 }
             };
-            Some((Ok(Frame::data(Bytes::from(out))), (wire, stream, done)))
+            Some((
+                Ok(Frame::data(Bytes::from(out))),
+                (wire, stream, done, plan),
+            ))
         },
     );
     Response::builder()
@@ -126,7 +138,10 @@ pub(super) async fn translate(
         .expect("static Messages stream headers")
 }
 
-pub(super) async fn http_error(upstream: Response<ProxyBody>) -> Response<ProxyBody> {
+pub(super) async fn http_error(
+    upstream: Response<ProxyBody>,
+    plan: &ChatGptPlan,
+) -> Response<ProxyBody> {
     let (parts, body) = upstream.into_parts();
     let value = match tokio::time::timeout(
         Duration::from_secs(5),
@@ -137,17 +152,100 @@ pub(super) async fn http_error(upstream: Response<ProxyBody>) -> Response<ProxyB
         Ok(Ok(bytes)) => serde_json::from_slice(&bytes.to_bytes()).unwrap_or(Value::Null),
         _ => Value::Null,
     };
-    let (status, kind, message) = inference_error(&value, parts.status);
-    let mut response = messages_error(status, kind, message);
-    if let Some(value) = parts.headers.get(RETRY_AFTER) {
-        response.headers_mut().insert(RETRY_AFTER, value.clone());
+    let retry_after = parts
+        .headers
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_secs);
+    let (status, kind, message) = observed_error(&value, parts.status, plan, retry_after);
+    let mut response = messages_error_response(status, provider_error_event(&value, kind, message));
+    for header in [
+        RETRY_AFTER,
+        hyper::header::HeaderName::from_static("x-request-id"),
+    ] {
+        if let Some(value) = parts.headers.get(&header) {
+            response.headers_mut().insert(header, value.clone());
+        }
     }
     response
+}
+
+fn observed_error(
+    value: &Value,
+    status: StatusCode,
+    plan: &ChatGptPlan,
+    retry_after: Option<Duration>,
+) -> (StatusCode, &'static str, &'static str) {
+    let error = inference_error(value, status);
+    if error.0 == StatusCode::TOO_MANY_REQUESTS {
+        plan.pause_inference(retry_after);
+    }
+    error
+}
+
+fn provider_error_event(value: &Value, kind: &str, message: &str) -> Value {
+    let mut event = error_event(kind, message);
+    let source = value
+        .get("error")
+        .or_else(|| value["response"].get("error"))
+        .unwrap_or(value);
+    for field in ["code", "param"] {
+        if let Some(value) = source[field].as_str()
+            && !value.is_empty()
+            && value.len() <= 128
+            && value.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            event["error"][field] = json!(value);
+        }
+    }
+    event
 }
 
 fn inference_error(value: &Value, status: StatusCode) -> (StatusCode, &'static str, &'static str) {
     let failure = classify_failure(value);
     match (status, failure.kind, failure.code.as_deref()) {
+        (_, _, Some("subscription_sharing_usage_limit_exceeded")) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            PLAN_LIMIT_MESSAGE,
+        ),
+        (
+            _,
+            _,
+            Some(
+                "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable",
+            ),
+        ) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded_error",
+            "ChatGPT plan usage is temporarily unavailable",
+        ),
+        (StatusCode::UNAUTHORIZED, _, _) | (_, _, Some("subscription_sharing_invalid_user")) => (
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "OpenAI rejected the ChatGPT plan authorization",
+        ),
+        (StatusCode::FORBIDDEN, _, _)
+        | (
+            _,
+            _,
+            Some(
+                "subscription_sharing_user_not_eligible"
+                | "subscription_sharing_route_not_supported"
+                | "chatpass_v2_scope_not_authorized"
+                | "chatpass_v2_invalid_authorization_context",
+            ),
+        ) => (
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "OpenAI did not authorize this ChatGPT plan request",
+        ),
+        (_, _, Some("subscription_sharing_unsupported_capability")) => (
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "OpenAI does not support this request capability through ChatGPT plan usage",
+        ),
         (_, _, Some("context_length_exceeded" | "context_window_exceeded")) => (
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -157,12 +255,12 @@ fn inference_error(value: &Value, status: StatusCode) -> (StatusCode, &'static s
         | (_, FailureKind::Quota | FailureKind::ScopedQuota, _) => (
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limit_error",
-            "Codex inference rate limit reached",
+            "OpenAI inference rate limit reached",
         ),
         (StatusCode::SERVICE_UNAVAILABLE, _, _) | (_, FailureKind::Capacity, _) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "overloaded_error",
-            "Codex inference is unavailable",
+            "OpenAI inference is unavailable",
         ),
         (
             StatusCode::BAD_REQUEST
@@ -173,17 +271,17 @@ fn inference_error(value: &Value, status: StatusCode) -> (StatusCode, &'static s
         ) => (
             status,
             "invalid_request_error",
-            "Codex rejected the inference request",
+            "OpenAI rejected the inference request",
         ),
         (StatusCode::NOT_FOUND, _, _) => (
             status,
             "not_found_error",
-            "configured Codex model is unavailable",
+            "configured OpenAI model is unavailable",
         ),
         _ => (
             StatusCode::BAD_GATEWAY,
             "api_error",
-            "Codex inference request failed",
+            "OpenAI inference request failed",
         ),
     }
 }
@@ -205,7 +303,7 @@ fn usage(response: &Value) -> Value {
 fn message_shell(alias: &str, response: &Value) -> Translation<Value> {
     let id = response["id"]
         .as_str()
-        .ok_or("Codex response has no message ID")?;
+        .ok_or("OpenAI response has no message ID")?;
     let mut usage = usage(response);
     usage["output_tokens"] = json!(0);
     Ok(json!({
@@ -267,14 +365,24 @@ fn incomplete_tool(item: &Value) -> bool {
 }
 
 fn tool_block(item: &Value, tools: &BTreeMap<String, String>) -> Translation<Value> {
+    let namespace = item["namespace"].as_str();
+    if namespace.is_some_and(|name| !name.is_empty() && name != TOOL_NAMESPACE) {
+        return Err("OpenAI returned an undefined tool namespace");
+    }
     let name = item["name"]
         .as_str()
-        .and_then(|name| tools.get(name))
-        .ok_or("Codex returned an undefined tool")?;
+        .and_then(|name| {
+            let local_name = name
+                .strip_prefix(TOOL_NAMESPACE)
+                .and_then(|name| name.strip_prefix('.'))
+                .unwrap_or(name);
+            tools.get(local_name)
+        })
+        .ok_or("OpenAI returned an undefined tool")?;
     let id = item["call_id"]
         .as_str()
         .filter(|id| !id.is_empty())
-        .ok_or("Codex tool call is missing its ID")?;
+        .ok_or("OpenAI tool call is missing its ID")?;
     Ok(json!({"type":"tool_use","id":id,"name":name,"input":{}}))
 }
 
@@ -326,7 +434,7 @@ fn parse_arguments(value: &str) -> Translation<Value> {
     serde_json::from_str::<Value>(value)
         .ok()
         .filter(Value::is_object)
-        .ok_or("Codex returned invalid tool arguments")
+        .ok_or("OpenAI returned invalid tool arguments")
 }
 
 struct MessagesStream {
@@ -372,7 +480,7 @@ impl MessagesStream {
             return Ok(());
         }
         if !self.started {
-            return Err("Codex output arrived before the message started");
+            return Err("OpenAI output arrived before the message started");
         }
         let index = self.blocks.len();
         self.has_tool |= key.1.is_none();
@@ -395,7 +503,7 @@ impl MessagesStream {
         let block = self
             .blocks
             .get_mut(&key)
-            .ok_or("Codex delta arrived before its block started")?;
+            .ok_or("OpenAI delta arrived before its block started")?;
         if !block.stopped && !text.is_empty() {
             let delta = if key.1.is_some() {
                 json!({"type":"text_delta","text":text})
@@ -428,7 +536,7 @@ impl MessagesStream {
         }
         let remaining = full
             .get(progress.bytes_sent..)
-            .ok_or("Codex output did not match its stream")?;
+            .ok_or("OpenAI output did not match its stream")?;
         self.delta(key, remaining, out)?;
         self.stop_block(key, out);
         Ok(())
@@ -447,7 +555,7 @@ impl MessagesStream {
 
     fn finish_item(&mut self, index: u64, item: &Value, out: &mut String) -> Translation<()> {
         if incomplete_tool(item) {
-            return Err("Codex stream ended during a tool call");
+            return Err("OpenAI stream ended during a tool call");
         }
         self.has_refusal |= item_has_refusal(item);
         for (part, block, full) in item_blocks(item, &self.tools)? {
@@ -456,23 +564,28 @@ impl MessagesStream {
         Ok(())
     }
 
-    fn translate(&mut self, event: &ProtocolEvent, out: &mut String) -> Translation<()> {
+    fn translate(
+        &mut self,
+        event: &ProtocolEvent,
+        out: &mut String,
+        plan: &ChatGptPlan,
+    ) -> Translation<()> {
         let value = &event.value;
         let index = || {
             value["output_index"]
                 .as_u64()
-                .ok_or("Codex output has no item index")
+                .ok_or("OpenAI output has no item index")
         };
         let part = || {
             value["content_index"]
                 .as_u64()
-                .ok_or("Codex output has no content index")
+                .ok_or("OpenAI output has no content index")
         };
-        let delta = || value["delta"].as_str().ok_or("Codex output has no delta");
+        let delta = || value["delta"].as_str().ok_or("OpenAI output has no delta");
 
         if event.terminal == Some(TerminalStatus::Failed) {
-            let (_, kind, message) = inference_error(value, StatusCode::BAD_GATEWAY);
-            emit(out, error_event(kind, message));
+            let (_, kind, message) = observed_error(value, StatusCode::BAD_GATEWAY, plan, None);
+            emit(out, provider_error_event(value, kind, message));
         } else if event.terminal.is_some() {
             let response = &value["response"];
             self.start(response, out)?;
@@ -491,7 +604,7 @@ impl MessagesStream {
                 .iter()
                 .any(|(key, progress)| key.1.is_none() && !progress.stopped)
             {
-                return Err("Codex stream ended during a tool call");
+                return Err("OpenAI stream ended during a tool call");
             }
             let open: Vec<_> = self.blocks.keys().copied().collect();
             for key in open {
@@ -545,4 +658,14 @@ impl MessagesStream {
         }
         Ok(())
     }
+}
+
+fn emit(out: &mut String, value: Value) {
+    use std::fmt::Write;
+    writeln!(
+        out,
+        "event: {}\ndata: {value}\n",
+        value["type"].as_str().unwrap()
+    )
+    .expect("write to a string");
 }

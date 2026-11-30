@@ -1,18 +1,15 @@
-//! Claude Desktop's third-party Messages endpoint and local model discovery.
+//! Claude Desktop's third-party Messages endpoint and model discovery.
 use super::*;
-use crate::config::ClaudeDesktopConfig;
+use crate::{chatgpt_plan::ChatGptPlan, config::ClaudeDesktopConfig};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use http_body_util::{LengthLimitError, Limited};
 use hyper::HeaderMap;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::net::SocketAddr;
+use std::{net::SocketAddr, path::Path};
 
-mod acp;
-mod codex;
-#[cfg(test)]
-mod codex_tests;
+mod responses;
 
 const MLX_PREFIX: &str = "claude-sonnet-mlx-";
 const MAX_MODEL_ID: usize = 512;
@@ -23,19 +20,33 @@ impl App {
         self: Arc<Self>,
         config: ClaudeDesktopConfig,
     ) -> Result<()> {
+        let plan = config
+            .chatgpt_plan
+            .as_deref()
+            .map(|name| {
+                let state_dir = self
+                    .config
+                    .proxy
+                    .state_dir
+                    .as_deref()
+                    .unwrap_or(Path::new("."));
+                ChatGptPlan::new(state_dir, name)
+            })
+            .transpose()?;
         let tcp = TcpListener::bind(config.address)
             .await
             .context("bind Claude Desktop listener")?;
-        self.serve_claude_desktop_tcp(config, tcp).await
+        self.serve_claude_desktop_tcp(config, tcp, plan).await
     }
 
     async fn serve_claude_desktop_tcp(
         self: Arc<Self>,
         config: ClaudeDesktopConfig,
         tcp: TcpListener,
+        plan: Option<ChatGptPlan>,
     ) -> Result<()> {
         info!(address = %tcp.local_addr()?, "listening for Claude Desktop");
-        let config = Arc::new(config);
+        let gateway = Arc::new((config, plan));
         let connections = Arc::new(Semaphore::new(self.config.proxy.max_inflight));
         loop {
             let (stream, peer) = tcp.accept().await?;
@@ -46,14 +57,17 @@ impl App {
                 continue;
             };
             let app = self.clone();
-            let config = config.clone();
+            let gateway = gateway.clone();
             self.spawn_tracked(async move {
                 let _connection = connection;
                 let service = service_fn(move |request| {
                     let app = app.clone();
-                    let config = config.clone();
+                    let gateway = gateway.clone();
                     async move {
-                        Ok::<_, Infallible>(app.claude_desktop_request(request, &config).await)
+                        Ok::<_, Infallible>(
+                            app.claude_desktop_request(request, &gateway.0, gateway.1.as_ref())
+                                .await,
+                        )
                     }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
@@ -70,6 +84,7 @@ impl App {
         &self,
         request: Request<Incoming>,
         config: &ClaudeDesktopConfig,
+        plan: Option<&ChatGptPlan>,
     ) -> Response<ProxyBody> {
         if request.method() == Method::GET && self.service_health_path(request.uri()) {
             return self.health_response();
@@ -83,7 +98,7 @@ impl App {
         }
         let path = request.uri().path();
         if request.method() == Method::GET && path == "/v1/models" {
-            return self.claude_desktop_catalog(config).await;
+            return self.claude_desktop_catalog(config, plan).await;
         }
         if request.method() != Method::POST || path != "/v1/messages" {
             return messages_error(
@@ -125,8 +140,18 @@ impl App {
                 "provider-side Auto mode review is unavailable",
             );
         }
-        if let Some(agent) = config.acp.get(model) {
-            return self.forward_acp_messages(agent, model, &message).await;
+        if let Some(plan) = plan
+            && let Some(slug) = responses::model_slug(model)
+        {
+            return responses::forward(
+                plan,
+                model,
+                slug,
+                &parts.headers,
+                &message,
+                self.config.proxy.max_request_bytes,
+            )
+            .await;
         }
         if let Some(upstream) = config.mlx_serve
             && let Some(upstream_id) = mlx_model_id(model)
@@ -157,17 +182,6 @@ impl App {
                     )
                 });
         }
-        if let Some(codex) = config.codex.as_ref()
-            && let Some(upstream_id) = codex.models.get(model)
-        {
-            let listener = ListenerConfig {
-                address: config.address,
-                pool: codex.pool.clone(),
-            };
-            return self
-                .forward_codex_messages(&listener, model, upstream_id, &parts.headers, &message)
-                .await;
-        }
         messages_error(
             StatusCode::NOT_FOUND,
             "not_found_error",
@@ -175,38 +189,46 @@ impl App {
         )
     }
 
-    async fn claude_desktop_catalog(&self, config: &ClaudeDesktopConfig) -> Response<ProxyBody> {
-        let mut models = Vec::new();
-        if let Some(upstream) = config.mlx_serve {
-            match self.mlx_models(upstream).await {
-                Ok(local) => models = local,
-                Err(_) if config.codex.is_some() || !config.acp.is_empty() => (),
-                Err(_) => {
-                    return messages_error(
-                        StatusCode::BAD_GATEWAY,
-                        "api_error",
-                        "could not load MLX-Serve models",
-                    );
+    async fn claude_desktop_catalog(
+        &self,
+        config: &ClaudeDesktopConfig,
+        plan: Option<&ChatGptPlan>,
+    ) -> Response<ProxyBody> {
+        let (local, chatgpt) = tokio::join!(
+            async {
+                match config.mlx_serve {
+                    Some(address) => self.mlx_models(address).await.map_err(|_| {
+                        (
+                            StatusCode::BAD_GATEWAY,
+                            "api_error",
+                            "could not load MLX-Serve models",
+                        )
+                    }),
+                    None => Ok(Vec::new()),
                 }
+            },
+            async {
+                match plan {
+                    Some(plan) => responses::catalog(plan)
+                        .await
+                        .map_err(|error| responses::connection_error(&error)),
+                    None => Ok(Vec::new()),
+                }
+            },
+        );
+        let mut models = Vec::new();
+        let mut failure = None;
+        for result in [local, chatgpt] {
+            match result {
+                Ok(entries) => models.extend(entries),
+                Err(error) => failure = Some(error),
             }
         }
-        if let Some(codex) = &config.codex {
-            models.extend(codex.models.iter().map(|(alias, upstream)| {
-                json!({
-                    "type": "model",
-                    "id": alias,
-                    "display_name": format!("{upstream} (ChatGPT subscription)"),
-                })
-            }));
+        if models.is_empty()
+            && let Some((status, kind, message)) = failure
+        {
+            return messages_error(status, kind, message);
         }
-        models.extend(config.acp.iter().map(|(alias, agent)| {
-            json!({
-                "type": "model",
-                "id": alias,
-                "display_name": agent.display_name,
-                "description": "Local ACP agent",
-            })
-        }));
         Response::builder()
             .header(CONTENT_TYPE, "application/json")
             .body(json_body(json!({
@@ -347,25 +369,19 @@ async fn collect_limited(body: Incoming, limit: usize) -> Result<Bytes, StatusCo
 }
 
 fn messages_error(status: StatusCode, kind: &str, message: &str) -> Response<ProxyBody> {
+    messages_error_response(status, error_event(kind, message))
+}
+
+fn messages_error_response(status: StatusCode, event: Value) -> Response<ProxyBody> {
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "application/json")
-        .body(json_body(error_event(kind, message)))
+        .body(json_body(event))
         .expect("static Messages error response")
 }
 
 fn error_event(kind: &str, message: &str) -> Value {
     json!({"type":"error","error":{"type":kind,"message":message}})
-}
-
-fn emit(out: &mut String, value: Value) {
-    use std::fmt::Write;
-    writeln!(
-        out,
-        "event: {}\ndata: {value}\n",
-        value["type"].as_str().unwrap()
-    )
-    .expect("write to a string");
 }
 
 fn mlx_catalog_model(model: &Value) -> Option<Value> {
@@ -423,8 +439,131 @@ fn valid_mlx_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chatgpt_plan::tests::PlanFixture;
 
     const KEY: &str = "fixture-key-for-claude-desktop-only";
+
+    #[tokio::test]
+    async fn chatgpt_plan_gateway_uses_the_authorized_public_api_for_tool_round_trips() {
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = PlanFixture::new(directory.path()).await;
+        let (app, _, _, _) = super::super::tests::direct_test_app_with_upstream(
+            directory.path(),
+            crate::config::CANONICAL_UPSTREAM.into(),
+        );
+        let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = gateway.local_addr().unwrap();
+        let listener = tokio::spawn(app.clone().serve_claude_desktop_tcp(
+            ClaudeDesktopConfig {
+                address,
+                api_key: KEY.into(),
+                mlx_serve: None,
+                mlx_response_timeout_seconds: None,
+                chatgpt_plan: Some("fixture".into()),
+            },
+            gateway,
+            Some(fixture.plan.clone()),
+        ));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let catalog = || {
+            client
+                .get(format!("http://{address}/v1/models"))
+                .bearer_auth(KEY)
+                .send()
+        };
+        let send = |message: &Value| {
+            client
+                .post(format!("http://{address}/v1/messages"))
+                .header("x-api-key", KEY)
+                .header("x-claude-code-session-id", "fixture-session")
+                .header("cookie", "fixture-downstream-only")
+                .body(message.to_string())
+                .send()
+        };
+        let mut message = json!({
+            "model": "claude-sonnet-gpt-gpt-fixture",
+            "stream": true,
+            "max_tokens": 78,
+            "tools": [{"name":"inspect", "input_schema":{"type":"object"}}],
+            "messages": [{"role":"user", "content":[
+                {"type":"text", "text":"Inspect key 7."},
+                {"type":"image", "source":{"type":"url", "url":"https://example.test/image.png"}}
+            ]}],
+        });
+        assert_eq!(catalog().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            send(&message).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(fixture.requests().is_empty());
+
+        assert!(fixture.authorize(false).await.plan_enabled);
+        let found: Value = catalog().await.unwrap().json().await.unwrap();
+        assert_eq!(found["data"].as_array().unwrap().len(), 1);
+        assert_eq!(found["data"][0]["id"], message["model"]);
+        assert_eq!(
+            found["data"][0]["display_name"],
+            "GPT Fixture (ChatGPT plan)"
+        );
+        let tool_reply = send(&message).await.unwrap();
+        assert_eq!(tool_reply.status(), StatusCode::OK);
+        let stream = tool_reply.text().await.unwrap();
+        assert!(stream.contains("\"name\":\"inspect\""));
+        assert!(stream.contains("\"stop_reason\":\"tool_use\""));
+
+        message["stream"] = json!(false);
+        message["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant", "content":[{
+                "type":"text","text":"I’ll inspect the key."
+            },{
+                "type":"tool_use","id":"call_fixture","name":"inspect","input":{"key":7}
+            }]}),
+            json!({"role":"system","content":"Return the inspected value."}),
+            json!({"role":"user","content":[{
+                "type":"tool_result","tool_use_id":"call_fixture","content":"value 9"
+            }]}),
+        ]);
+        let reply: Value = send(&message).await.unwrap().json().await.unwrap();
+        assert_eq!(reply["content"][0]["text"], "Fixture response");
+        assert_eq!(reply["usage"]["cache_read_input_tokens"], 8);
+        let requests = fixture.requests();
+        for request in &requests {
+            assert_eq!(request["model"], "gpt-fixture");
+            assert_eq!(request["store"], false);
+            assert_eq!(request["stream"], true);
+            assert_eq!(request["tools"][0]["type"], "namespace");
+            assert_eq!(request["tools"][0]["tools"][0]["name"], "inspect");
+            assert!(request.get("max_output_tokens").is_none());
+        }
+        assert_eq!(
+            requests[0]["prompt_cache_key"],
+            requests[1]["prompt_cache_key"]
+        );
+        assert_ne!(requests[0]["prompt_cache_key"], "fixture-session");
+        assert_eq!(requests[1]["input"][0]["content"][1]["detail"], "auto");
+        assert_eq!(requests[1]["input"][1]["role"], "assistant");
+        assert_eq!(requests[1]["input"][1]["content"][0]["type"], "input_text");
+        assert_eq!(requests[1]["input"][2]["namespace"], "claude_tools");
+        assert_eq!(requests[1]["input"][3]["role"], "developer");
+        assert_eq!(requests[1]["input"][4]["type"], "function_call_output");
+
+        fixture.exhaust_plan();
+        let limited = send(&message).await.unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            limited.json::<Value>().await.unwrap()["error"]["code"],
+            "subscription_sharing_usage_limit_exceeded"
+        );
+        assert_eq!(fixture.requests().len(), 3);
+        assert_eq!(
+            send(&message).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(fixture.requests().len(), 3);
+
+        listener.abort();
+        app.shutdown_connections().await;
+    }
 
     #[tokio::test]
     async fn mlx_catalog_and_streaming_tool_call_use_the_native_api() {
@@ -504,10 +643,10 @@ mod tests {
                 api_key: KEY.into(),
                 mlx_serve: Some(ml_address),
                 mlx_response_timeout_seconds: std::num::NonZeroU32::new(1),
-                codex: None,
-                acp: Default::default(),
+                chatgpt_plan: None,
             },
             gateway,
+            None,
         ));
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let url = format!("http://{address}/v1/models");
@@ -530,17 +669,24 @@ mod tests {
         assert_eq!(catalog["data"].as_array().unwrap().len(), 1);
         assert_eq!(catalog["data"][0]["supports_1m"], true);
         let unknown = format!("{MLX_PREFIX}{}", URL_SAFE_NO_PAD.encode("owner/removed"));
-        assert_eq!(
-            client
-                .post(format!("http://{address}/v1/messages"))
-                .header("x-api-key", KEY)
-                .body(json!({"model": unknown, "messages": []}).to_string())
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::NOT_FOUND
-        );
+        for model in [
+            unknown.as_str(),
+            "claude-sonnet-gpt-removed",
+            "claude-sonnet-acp-removed",
+        ] {
+            assert_eq!(
+                client
+                    .post(format!("http://{address}/v1/messages"))
+                    .header("x-api-key", KEY)
+                    .body(json!({"model": model, "messages": []}).to_string())
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND,
+                "{model}"
+            );
+        }
         let send = |case| {
             client
                 .post(format!("http://{address}/v1/messages?beta=true"))
