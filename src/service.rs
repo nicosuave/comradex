@@ -38,13 +38,6 @@ fn configured_listener_addresses(config: &crate::config::Config) -> Vec<SocketAd
         .values()
         .chain(config.proxy.desktop.iter())
         .map(|listener| listener.address)
-        .chain(
-            config
-                .proxy
-                .claude_desktop
-                .iter()
-                .map(|listener| listener.address),
-        )
         .collect()
 }
 
@@ -430,9 +423,7 @@ pub fn while_daemon_stopped<T>(action: impl FnOnce() -> Result<T>) -> Result<T> 
         let config = crate::config::Config::load(&config_path)?;
         let listener_addresses: Vec<_> = configured_listener_addresses(&config);
         let service_nonce = plist_string_after(&plist, "<key>COMRADEX_SERVICE_NONCE</key><string>");
-        if (config.proxy.desktop.is_some() || config.proxy.claude_desktop.is_some())
-            && service_nonce.is_none()
-        {
+        if config.proxy.desktop.is_some() && service_nonce.is_none() {
             bail!(
                 "Desktop readiness requires a service nonce; run `comradex service install` to update the legacy LaunchAgent"
             )
@@ -578,9 +569,7 @@ fn installed_service() -> Result<InstalledService> {
         bail!("installed service configuration requires fixed non-zero listener ports")
     }
     let service_nonce = plist_string_after(&plist, "<key>COMRADEX_SERVICE_NONCE</key><string>");
-    if (config.proxy.desktop.is_some() || config.proxy.claude_desktop.is_some())
-        && service_nonce.is_none()
-    {
+    if config.proxy.desktop.is_some() && service_nonce.is_none() {
         bail!(
             "Desktop readiness requires a service nonce; run `comradex service install` to update the legacy LaunchAgent"
         )

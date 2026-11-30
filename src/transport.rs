@@ -46,17 +46,6 @@ pub(crate) fn codex_websocket_connector() -> Result<RustlsHttpsConnector<HttpCon
         .build())
 }
 
-/// Ordinary HTTP for OpenAI's public OAuth and API endpoints.
-pub(crate) fn public_https_connector() -> Result<RustlsHttpsConnector<HttpConnector>> {
-    let builder =
-        hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(public_rustls_tls_config()?);
-    #[cfg(not(test))]
-    let builder = builder.https_only();
-    #[cfg(test)]
-    let builder = builder.https_or_http();
-    Ok(builder.enable_http1().enable_http2().build())
-}
-
 fn public_rustls_tls_config() -> Result<ClientConfig> {
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let builder = ClientConfig::builder_with_provider(Arc::new(provider))

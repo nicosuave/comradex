@@ -4,7 +4,6 @@ mod accepted_retry_tests;
 #[cfg(test)]
 mod account_pin_tests;
 mod claude;
-mod claude_desktop;
 #[cfg(test)]
 mod compression_tests;
 mod context;

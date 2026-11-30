@@ -4,8 +4,7 @@ Comradex is an alternate Codex app-server implementation and a local
 account-pooling relay in one Rust binary. It routes Codex Desktop sessions to
 native Codex, Claude Code, or an ACP harness such as Antigravity (`agy`).
 The relay pools ChatGPT subscriptions for Codex and Claude subscriptions for
-Claude Code. Claude Desktop runs its own harness and can call eligible OpenAI
-models through Comradex using an authorized ChatGPT plan.
+Claude Code.
 
 ## Pool accounts for Codex and Claude Code
 
@@ -80,9 +79,6 @@ flowchart LR
     native -->|Local Responses API| mlx["Local MLX-Serve"]
     server --> harness["Claude Code harness"] --> anthropic["Claude subscription"]
     server -->|ACP| agy["Antigravity (agy)"]
-    claude["Claude Desktop harness"] --> gateway["Comradex Messages gateway"]
-    gateway -->|Responses API| openai["OpenAI via ChatGPT plan"]
-    gateway -->|Messages API| mlx
 ```
 
 ### Claude Code in Codex Desktop
@@ -127,14 +123,6 @@ model. The native Codex harness calls MLX-Serve directly at
 `POST /v1/responses`. See [local provider setup](claudex/DESKTOP.md#self-hosted-models-in-the-local-picker)
 for custom endpoints and other Responses-compatible providers.
 
-### OpenAI and MLX-Serve in Claude Desktop
-
-Claude Desktop owns the chat history and tool loop. It sends Anthropic Messages
-requests to Comradex. Comradex calls the OpenAI Responses API using a separately
-authorized ChatGPT plan or forwards the Messages request to MLX-Serve's native
-`/v1/messages` endpoint.
-See [Claude Desktop gateway setup](docs/claude-desktop.md).
-
 ## Quota reporting
 
 The macOS menu app and widget show remaining quota per Codex and Claude account.
@@ -167,5 +155,4 @@ Apps that support the CLIProxyAPI usage endpoint can also
 | [Codex transports](docs/transports.md) | WebSocket modes, Desktop backend compatibility, and Live Voice |
 | [Usage and reset credits](docs/usage.md) | Status, manual and automatic reset credits, and the usage endpoint |
 | [Codex Desktop routing](claudex/README.md) | Model picker, local and remote agents, and migration |
-| [Claude Desktop gateway](docs/claude-desktop.md) | Available backends and third-party inference setup |
 | [Build verification and releases](docs/releasing.md) | Docker verification, macOS signing, and Homebrew publishing |

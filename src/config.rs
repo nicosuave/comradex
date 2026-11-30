@@ -2,7 +2,6 @@ use std::{
     collections::BTreeMap,
     fs,
     net::SocketAddr,
-    num::NonZeroU32,
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -76,12 +75,6 @@ pub struct ProxyConfig {
     /// Optional native Desktop backend listener. Omitted by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<ListenerConfig>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_claude_desktop"
-    )]
-    pub claude_desktop: Option<ClaudeDesktopConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_app_server: Option<CodexAppServerConfig>,
     #[serde(default = "default_upstream")]
@@ -138,7 +131,6 @@ impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
             desktop: None,
-            claude_desktop: None,
             codex_app_server: None,
             upstream: default_upstream(),
             switch_at: default_switch(),
@@ -169,53 +161,6 @@ impl Default for ProxyConfig {
 pub struct ListenerConfig {
     pub address: SocketAddr,
     pub pool: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClaudeDesktopConfig {
-    pub address: SocketAddr,
-    pub api_key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mlx_serve: Option<SocketAddr>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mlx_response_timeout_seconds: Option<NonZeroU32>,
-    /// An explicitly authorized Sign in with ChatGPT connection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chatgpt_plan: Option<String>,
-}
-
-impl ClaudeDesktopConfig {
-    pub fn mlx_response_timeout(&self) -> Duration {
-        Duration::from_secs(
-            self.mlx_response_timeout_seconds
-                .map_or(300, |value| value.get())
-                .into(),
-        )
-    }
-}
-
-fn deserialize_claude_desktop<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<ClaudeDesktopConfig>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let mut fields = toml::Table::deserialize(deserializer)?;
-    // Discard retired routes from older configurations. Keep an existing
-    // MLX-Serve gateway, or disable the listener if it only served retired routes.
-    let retired_codex = fields.remove("codex").is_some();
-    let retired_acp = fields.remove("acp").is_some();
-    if (retired_codex || retired_acp)
-        && !fields.contains_key("mlx_serve")
-        && !fields.contains_key("chatgpt_plan")
-    {
-        return Ok(None);
-    }
-    toml::Value::Table(fields)
-        .try_into()
-        .map(Some)
-        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -584,49 +529,6 @@ impl Config {
                 }
             }
         }
-        if let Some(desktop) = &self.proxy.claude_desktop {
-            if !desktop.address.ip().is_loopback() || desktop.address.port() == 0 {
-                bail!("proxy.claude_desktop.address must use loopback and a nonzero port");
-            }
-            if desktop.api_key.len() < 32
-                || !desktop.api_key.bytes().all(|byte| byte.is_ascii_graphic())
-            {
-                bail!("proxy.claude_desktop.api_key must be at least 32 visible ASCII characters");
-            }
-            let addresses = self
-                .listeners
-                .values()
-                .map(|listener| listener.address)
-                .chain(self.proxy.desktop.iter().map(|listener| listener.address));
-            if addresses
-                .clone()
-                .any(|address| addresses_conflict(address, desktop.address))
-            {
-                bail!("proxy.claude_desktop.address conflicts with another listener");
-            }
-            if let Some(upstream) = desktop.mlx_serve {
-                if !upstream.ip().is_loopback() || upstream.port() == 0 {
-                    bail!("proxy.claude_desktop.mlx_serve must use loopback and a nonzero port");
-                }
-                if addresses_conflict(desktop.address, upstream)
-                    || addresses
-                        .clone()
-                        .any(|address| addresses_conflict(address, upstream))
-                {
-                    bail!("proxy.claude_desktop.mlx_serve points to a Comradex listener");
-                }
-            }
-            if desktop
-                .chatgpt_plan
-                .as_deref()
-                .is_some_and(|name| !crate::chatgpt_plan::valid_profile(name))
-            {
-                bail!("proxy.claude_desktop.chatgpt_plan must name a valid ChatGPT plan profile");
-            }
-            if desktop.mlx_serve.is_none() && desktop.chatgpt_plan.is_none() {
-                bail!("proxy.claude_desktop requires mlx_serve or chatgpt_plan");
-            }
-        }
         Ok(())
     }
 
@@ -641,11 +543,6 @@ impl Config {
             .and_then(|member| self.accounts.get(member))
             .is_some_and(AccountConfig::is_claude)
     }
-}
-
-fn addresses_conflict(left: SocketAddr, right: SocketAddr) -> bool {
-    left.port() == right.port()
-        && (left.ip() == right.ip() || left.ip().is_unspecified() || right.ip().is_unspecified())
 }
 
 /// Atomically replace a configuration file only after the full loader accepts the candidate.
@@ -720,46 +617,41 @@ kind = "inbound"
     }
 
     #[test]
-    fn retired_claude_desktop_routes_preserve_mlx_and_account_relay() {
-        let base = config_text(None);
-        let gateway = r#"
+    fn retired_claude_desktop_gateway_does_not_affect_existing_listeners() {
+        let source = format!(
+            "{}{}",
+            config_text(None),
+            r#"
 [proxy.claude_desktop]
-address = "127.0.0.1:10550"
+address = "127.0.0.1:10100"
 api_key = "fixture-secret-for-claude-desktop-only"
-"#;
-        let mlx = "mlx_serve = \"127.0.0.1:11234\"\n";
-        let retired_routes = r#"
+mlx_serve = "127.0.0.1:11234"
+chatgpt_plan = "personal"
+
 [proxy.claude_desktop.codex]
 pool = "old-pool"
 
-[proxy.claude_desktop.codex.models]
-claude-sonnet-gpt-example = "gpt-example"
+[listeners.claude]
+address = "127.0.0.1:10101"
+pool = "claude"
 
-[proxy.claude_desktop.acp.claude-sonnet-acp-example]
-executable = "/example/agent"
-"#;
-        let without_mlx: Config =
-            toml::from_str(&format!("{base}{gateway}{retired_routes}")).unwrap();
-        assert!(without_mlx.proxy.claude_desktop.is_none());
-        assert!(without_mlx.validate().is_ok());
+[pools.claude]
+members = ["ada"]
 
-        let mut with_mlx: Config =
-            toml::from_str(&format!("{base}{gateway}{mlx}{retired_routes}")).unwrap();
-        assert!(with_mlx.validate().is_ok());
-        let serialized = toml::to_string(&with_mlx).unwrap();
-        assert!(serialized.contains("mlx_serve"));
-        assert!(!serialized.contains("old-pool"));
-        assert!(!serialized.contains("/example/agent"));
-
-        with_mlx.proxy.claude_desktop.as_mut().unwrap().address =
-            "127.0.0.1:10100".parse().unwrap();
-        assert!(
-            with_mlx
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("conflicts")
+[accounts.ada]
+kind = "claude_inbound"
+"#,
         );
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), source).unwrap();
+
+        let config = Config::load(file.path()).unwrap();
+
+        assert_eq!(config.listeners.len(), 2);
+        assert_eq!(config.listeners["default"].address.port(), 10100);
+        assert_eq!(config.listeners["claude"].address.port(), 10101);
+        assert!(config.is_claude_pool(&config.listeners["claude"].pool));
+        assert!(!toml::to_string(&config).unwrap().contains("claude_desktop"));
     }
 
     #[test]
