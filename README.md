@@ -25,7 +25,7 @@ flowchart LR
 For example, add a second ChatGPT subscription and Comradex can start new Codex
 chats on whichever account has quota available. It tries to keep a chat on the
 same account. If an account hits a limit, Comradex can use another when the
-request can safely move. You can also [prefer one account or save one for later](docs/relay-reference.md#inspecting-and-removing-accounts).
+request can safely move. You can also [prefer one account or save one for later](docs/accounts.md#inspecting-and-removing-accounts).
 
 ### Quick start for account pooling
 
@@ -66,14 +66,14 @@ setups with the same running Comradex service.
 Run `comradex status` to check the service and your accounts. Run
 `comradex uninstall` to restore the previous client settings.
 
-On Linux, get a binary from [GitHub Releases](https://github.com/nicosuave/comradex/releases).
-Run `comradex init` and add your accounts as shown above. Run `comradex serve`
-in one terminal and the appropriate `comradex install` command in another.
-Restart `comradex serve` when you add more accounts. See the
-[relay reference](docs/relay-reference.md) for source builds, configuration,
-and account management.
+On Linux, get a binary from [GitHub Releases](https://github.com/nicosuave/comradex/releases)
+and [run the relay in a terminal](docs/installation.md#run-in-the-foreground).
+On macOS, you can use the same foreground setup in place of the login service.
 
 ## Use more agents in your desktop app
+
+Both integrations are optional. The Comradex service can host the Codex Desktop
+model picker and the Claude Desktop gateway.
 
 ```mermaid
 flowchart LR
@@ -127,6 +127,21 @@ open -a ComradexMenu
   <img src="docs/screenshots/account-usage-widget.png" alt="Comradex desktop widget showing remaining quota for Codex and Claude accounts" height="320">
 </p>
 
-The [menu app guide](macos/ComradexMenu/README.md) shows how to add the widget on
-your Mac or iPhone. Apps that support the CLIProxyAPI usage endpoint can also
-[read quota directly](docs/relay-reference.md#usage-endpoint).
+Add the widget [on your Mac](macos/ComradexMenu/README.md#desktop-widget) or
+[on your iPhone over Tailscale](macos/ComradexMenu/README.md#iphone-widget).
+Apps that support the CLIProxyAPI usage endpoint can also
+[read quota directly](docs/usage.md#usage-endpoint).
+
+## Reference
+
+| Guide | Covers |
+| --- | --- |
+| [Installation and service](docs/installation.md) | Prebuilt binaries, source builds, configuration, foreground setup, and macOS service commands |
+| [Accounts and sessions](docs/accounts.md) | Sign-in, browser profiles, account preferences, model pins, and moving sessions |
+| [Connect Codex and Claude Code](docs/clients.md) | Client configuration, selecting a listener, restarting, and uninstalling |
+| [Account routing](docs/routing.md) | Session affinity, quota limits, retries, and experimental Codex history |
+| [Codex transports](docs/transports.md) | WebSocket modes, Desktop backend compatibility, and Live Voice |
+| [Usage and reset credits](docs/usage.md) | Status, manual and automatic reset credits, and the usage endpoint |
+| [Codex Desktop routing](claudex/README.md) | Model picker, local and remote agents, and migration |
+| [Claude Desktop gateway](docs/claude-desktop.md) | Available backends and third-party inference setup |
+| [Build verification and releases](docs/releasing.md) | Docker verification, macOS signing, and Homebrew publishing |

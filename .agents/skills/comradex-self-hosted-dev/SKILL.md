@@ -90,5 +90,5 @@ Update CLI symlinks and deployment records after the service is verified. Retain
 the previous executable until recovery is no longer needed.
 
 Read `src/service.rs`, account lifecycle calls in `src/main.rs`, and the
-[macOS service reference](../../../docs/relay-reference.md#running-as-a-macos-service)
+[macOS service reference](../../../docs/installation.md#running-as-a-macos-service)
 for current behavior.
