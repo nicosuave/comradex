@@ -76,7 +76,11 @@ pub struct ProxyConfig {
     /// Optional native Desktop backend listener. Omitted by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<ListenerConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_claude_desktop"
+    )]
     pub claude_desktop: Option<ClaudeDesktopConfig>,
     #[serde(default = "default_upstream")]
     pub upstream: String,
@@ -169,13 +173,13 @@ pub struct ListenerConfig {
 pub struct ClaudeDesktopConfig {
     pub address: SocketAddr,
     pub api_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mlx_serve: Option<SocketAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mlx_response_timeout_seconds: Option<NonZeroU32>,
+    /// An explicitly authorized Sign in with ChatGPT connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub codex: Option<ClaudeDesktopCodexConfig>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub acp: BTreeMap<String, ClaudeDesktopAcpConfig>,
+    pub chatgpt_plan: Option<String>,
 }
 
 impl ClaudeDesktopConfig {
@@ -188,30 +192,27 @@ impl ClaudeDesktopConfig {
     }
 }
 
-pub const CLAUDE_DESKTOP_CODEX_PREFIX: &str = "claude-sonnet-gpt-";
-pub const CLAUDE_DESKTOP_ACP_PREFIX: &str = "claude-sonnet-acp-";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClaudeDesktopCodexConfig {
-    pub pool: String,
-    /// Claude-visible aliases mapped to models available to this Codex pool.
-    pub models: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClaudeDesktopAcpConfig {
-    pub executable: PathBuf,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub args: Vec<String>,
-    pub cwd: PathBuf,
-    pub display_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// PATH for this agent and its tools. An unset value inherits the relay's PATH.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
+fn deserialize_claude_desktop<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<ClaudeDesktopConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut fields = toml::Table::deserialize(deserializer)?;
+    // Discard retired routes from older configurations. Keep an existing
+    // MLX-Serve gateway, or disable the listener if it only served retired routes.
+    let retired_codex = fields.remove("codex").is_some();
+    let retired_acp = fields.remove("acp").is_some();
+    if (retired_codex || retired_acp)
+        && !fields.contains_key("mlx_serve")
+        && !fields.contains_key("chatgpt_plan")
+    {
+        return Ok(None);
+    }
+    toml::Value::Table(fields)
+        .try_into()
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -556,63 +557,15 @@ impl Config {
                     bail!("proxy.claude_desktop.mlx_serve points to a Comradex listener");
                 }
             }
-            if let Some(codex) = &desktop.codex {
-                let pool = self
-                    .pools
-                    .get(&codex.pool)
-                    .context("proxy.claude_desktop.codex references a missing pool")?;
-                if pool.members.is_empty()
-                    || pool.members.iter().any(|member| {
-                        !matches!(
-                            self.accounts.get(member),
-                            Some(AccountConfig::CodexHome { .. })
-                        )
-                    })
-                {
-                    bail!(
-                        "proxy.claude_desktop.codex pool must contain only managed Codex accounts"
-                    );
-                }
-                if codex.models.is_empty()
-                    || codex.models.iter().any(|(alias, model)| {
-                        !valid_desktop_alias(alias, CLAUDE_DESKTOP_CODEX_PREFIX)
-                            || model.trim().is_empty()
-                            || model.len() > 512
-                    })
-                {
-                    bail!(
-                        "proxy.claude_desktop.codex.models requires {CLAUDE_DESKTOP_CODEX_PREFIX}… aliases and valid model IDs"
-                    );
-                }
+            if desktop
+                .chatgpt_plan
+                .as_deref()
+                .is_some_and(|name| !crate::chatgpt_plan::valid_profile(name))
+            {
+                bail!("proxy.claude_desktop.chatgpt_plan must name a valid ChatGPT plan profile");
             }
-            for (alias, agent) in &desktop.acp {
-                if !valid_desktop_alias(alias, CLAUDE_DESKTOP_ACP_PREFIX) {
-                    bail!("proxy.claude_desktop.acp requires {CLAUDE_DESKTOP_ACP_PREFIX}… aliases");
-                }
-                if !agent.executable.is_absolute() || !agent.cwd.is_absolute() {
-                    bail!(
-                        "Claude Desktop ACP agent {alias} requires absolute executable and cwd paths"
-                    );
-                }
-                if let Some(path) = &agent.path
-                    && (path.contains('\0')
-                        || std::env::split_paths(path).any(|dir| !dir.is_absolute()))
-                {
-                    bail!("Claude Desktop ACP agent {alias} requires absolute directories in path");
-                }
-                if agent.display_name.trim().is_empty()
-                    || agent
-                        .model
-                        .as_ref()
-                        .is_some_and(|model| model.trim().is_empty() || model.len() > 512)
-                {
-                    bail!(
-                        "Claude Desktop ACP agent {alias} requires a display name and a valid optional model ID"
-                    );
-                }
-            }
-            if desktop.mlx_serve.is_none() && desktop.codex.is_none() && desktop.acp.is_empty() {
-                bail!("proxy.claude_desktop requires mlx_serve, codex, or acp");
+            if desktop.mlx_serve.is_none() && desktop.chatgpt_plan.is_none() {
+                bail!("proxy.claude_desktop requires mlx_serve or chatgpt_plan");
             }
         }
         Ok(())
@@ -629,16 +582,6 @@ impl Config {
             .and_then(|member| self.accounts.get(member))
             .is_some_and(AccountConfig::is_claude)
     }
-}
-
-fn valid_desktop_alias(alias: &str, prefix: &str) -> bool {
-    alias.len() <= 128
-        && alias.strip_prefix(prefix).is_some_and(|suffix| {
-            !suffix.is_empty()
-                && suffix
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-        })
 }
 
 fn addresses_conflict(left: SocketAddr, right: SocketAddr) -> bool {
@@ -718,40 +661,41 @@ kind = "inbound"
     }
 
     #[test]
-    fn claude_desktop_codex_requires_an_opt_in_pool_of_managed_accounts() {
-        let mut config: Config = toml::from_str(&config_text(None)).unwrap();
-        assert!(config.proxy.claude_desktop.is_none());
-        config.proxy.claude_desktop = Some(
-            toml::from_str(
-                r#"
-            address = "127.0.0.1:10550"
-            api_key = "fixture-secret-for-claude-desktop-only"
-            [codex]
-            pool = "default"
-            [codex.models]
-            claude-sonnet-gpt-example = "gpt-example"
-        "#,
-            )
-            .unwrap(),
-        );
+    fn retired_claude_desktop_routes_preserve_mlx_and_account_relay() {
+        let base = config_text(None);
+        let gateway = r#"
+[proxy.claude_desktop]
+address = "127.0.0.1:10550"
+api_key = "fixture-secret-for-claude-desktop-only"
+"#;
+        let mlx = "mlx_serve = \"127.0.0.1:11234\"\n";
+        let retired_routes = r#"
+[proxy.claude_desktop.codex]
+pool = "old-pool"
+
+[proxy.claude_desktop.codex.models]
+claude-sonnet-gpt-example = "gpt-example"
+
+[proxy.claude_desktop.acp.claude-sonnet-acp-example]
+executable = "/example/agent"
+"#;
+        let without_mlx: Config =
+            toml::from_str(&format!("{base}{gateway}{retired_routes}")).unwrap();
+        assert!(without_mlx.proxy.claude_desktop.is_none());
+        assert!(without_mlx.validate().is_ok());
+
+        let mut with_mlx: Config =
+            toml::from_str(&format!("{base}{gateway}{mlx}{retired_routes}")).unwrap();
+        assert!(with_mlx.validate().is_ok());
+        let serialized = toml::to_string(&with_mlx).unwrap();
+        assert!(serialized.contains("mlx_serve"));
+        assert!(!serialized.contains("old-pool"));
+        assert!(!serialized.contains("/example/agent"));
+
+        with_mlx.proxy.claude_desktop.as_mut().unwrap().address =
+            "127.0.0.1:10100".parse().unwrap();
         assert!(
-            config
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("managed Codex accounts")
-        );
-        let directory = tempfile::tempdir().unwrap();
-        config.accounts.insert(
-            "caller".into(),
-            AccountConfig::CodexHome {
-                path: directory.path().join("codex"),
-            },
-        );
-        assert!(config.validate().is_ok());
-        config.proxy.claude_desktop.as_mut().unwrap().address = "127.0.0.1:10100".parse().unwrap();
-        assert!(
-            config
+            with_mlx
                 .validate()
                 .unwrap_err()
                 .to_string()

@@ -815,7 +815,7 @@ fn refresh_error_code(value: &Value) -> Option<&str> {
         .or_else(|| value.get("code").and_then(Value::as_str))
 }
 
-fn atomic_write_auth(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write_auth(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;

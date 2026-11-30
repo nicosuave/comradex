@@ -38,7 +38,7 @@ pub(crate) fn codex_http_connector() -> Result<HttpsConnector<HttpConnector>> {
 /// public upstream uses Mozilla's bundled roots so service startup never blocks
 /// while macOS enumerates Security.framework trust settings.
 pub(crate) fn codex_websocket_connector() -> Result<RustlsHttpsConnector<HttpConnector>> {
-    let config = codex_websocket_tls_config()?;
+    let config = public_rustls_tls_config()?;
     Ok(hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(config)
         .https_or_http()
@@ -46,11 +46,22 @@ pub(crate) fn codex_websocket_connector() -> Result<RustlsHttpsConnector<HttpCon
         .build())
 }
 
-fn codex_websocket_tls_config() -> Result<ClientConfig> {
+/// Ordinary HTTP for OpenAI's public OAuth and API endpoints.
+pub(crate) fn public_https_connector() -> Result<RustlsHttpsConnector<HttpConnector>> {
+    let builder =
+        hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(public_rustls_tls_config()?);
+    #[cfg(not(test))]
+    let builder = builder.https_only();
+    #[cfg(test)]
+    let builder = builder.https_or_http();
+    Ok(builder.enable_http1().enable_http2().build())
+}
+
+fn public_rustls_tls_config() -> Result<ClientConfig> {
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let builder = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
-        .context("select Codex Rustls protocol versions")?;
+        .context("select public HTTPS protocol versions")?;
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     Ok(builder.with_root_certificates(roots).with_no_client_auth())
 }

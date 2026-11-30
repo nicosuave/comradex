@@ -1,15 +1,12 @@
 # Claude Desktop gateway
 
-Comradex can serve Claude Desktop on 3P through a loopback Anthropic Messages
-gateway. The picker can offer local MLX-Serve models, GPT models from the
-existing ChatGPT subscription pool, and configured local ACP agents. Claude
-Desktop owns the chat history. Claude's tool loop runs on the MLX and GPT
-routes. A selected ACP agent runs its own turn and streams its reply to
-Claude Desktop.
+Comradex can serve local MLX-Serve chat models and eligible OpenAI models from
+an authorized ChatGPT plan to Claude Desktop on 3P. Claude Desktop owns the chat
+history and runs client tools through the loopback Anthropic Messages gateway.
 
 ## Configure Comradex
 
-Add these sections to the existing Comradex configuration. Generate a dedicated
+Add this section to the existing Comradex configuration. Generate a dedicated
 gateway key with `openssl rand -hex 32` and substitute it for the placeholder.
 Use the port of your running MLX-Serve instance.
 
@@ -18,54 +15,46 @@ Use the port of your running MLX-Serve instance.
 address = "127.0.0.1:4598"
 api_key = "replace-me"
 mlx_serve = "127.0.0.1:11234"
-
-[proxy.claude_desktop.codex]
-pool = "codex-subscriptions"
-
-[proxy.claude_desktop.codex.models]
-claude-sonnet-gpt-astra = "gpt-6-astra"
 ```
 
-The `codex` sections are optional. Their pool must contain only existing
-managed `codex_home` accounts. Set each alias to a model available to that
-pool. Alias names start with `claude-sonnet-gpt-`. Remove `mlx_serve` for a
-GPT-only gateway, or omit the Codex sections for a local-only gateway.
-A request goes to the backend of its selected model. GPT requests use the
-pool's regular account selection, session affinity, and quota handling.
+### Connect a ChatGPT plan
 
-### Add an ACP agent
+Run `comradex account plan-login personal` on the machine running Comradex and
+authorize ChatGPT plan usage in the browser. Each name identifies its own
+registration. Use another name to connect another account or workspace.
+`comradex account plan-status personal` shows the account and its permission.
+If you granted identity only, run `comradex account plan-login personal --consent`
+to request plan usage.
 
-Add a picker entry to the same profile. Sign in through the agent's own CLI
-before using it here. Use absolute paths for the executable and working
-directory. Add an optional `model` field to select a model that the agent
-advertises through ACP.
+Set `chatgpt_plan = "personal"` in `[proxy.claude_desktop]` to use that
+connection. You can configure either backend or both. Catalog entries from
+the account's OpenAI model list carry the **ChatGPT plan** label.
+Usage is selectable and managed in [ChatGPT Settings → Usage](https://chatgpt.com/settings/usage).
+To disconnect the profile, run `comradex account plan-logout personal`.
 
-```toml
-[proxy.claude_desktop.acp.claude-sonnet-acp-antigravity]
-display_name = "Antigravity (ACP)"
-executable = "/opt/homebrew/bin/agy"
-args = ["acp"]
-cwd = "/path/to/workspace"
-path = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-```
-
-Add more agents with distinct `claude-sonnet-acp-` aliases. For an ACP-only
-gateway, omit both `mlx_serve` and the Codex sections. The gateway runs the
-configured program as the service user in the specified working directory.
-Set `path` to the agent's executable search path if it uses tools or
-interpreters outside the service's PATH. Use absolute directories separated
-by colons. The setting applies only to the selected agent and its children.
-Use an agent and workspace whose native tool policy you trust.
+Comradex authenticates to OpenAI's public Responses API with its own delegated
+OAuth grant. Claude Desktop's tool loop sends text, supported images, and
+client-side tools with inline schemas through the gateway. The ChatGPT plan
+preview has its own model and tool limits, including deferred tool discovery,
+hosted tools and request-level output limits. See
+[Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
+and [plan usage limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations).
 
 Run `comradex check` against the updated configuration. On macOS with the
 managed service, apply the change with `comradex service restart`.
+
 The gateway accepts its key as a Bearer token or in `x-api-key`. Its
-`GET /v1/models` response lists configured GPT and ACP aliases and local
-MLX-Serve chat models. The gateway checks the local catalog before dispatch
-and again before releasing a successful response. MLX entries advertise 1M context
-when upstream metadata reports support. The gateway waits up to 300 seconds
-for MLX-Serve to send response headers. Set `mlx_response_timeout_seconds`
-in `[proxy.claude_desktop]` to adjust that timeout.
+`GET /v1/models` response lists chat models for the configured backends. The
+gateway checks the MLX-Serve catalog before dispatch and again before releasing a
+successful response. Entries advertise 1M context when upstream metadata
+reports support. The gateway waits up to 300 seconds for MLX-Serve to send
+response headers. Set `mlx_response_timeout_seconds` in
+`[proxy.claude_desktop]` to adjust that timeout.
+
+Older `[proxy.claude_desktop.codex]` and `[proxy.claude_desktop.acp]`
+sections are ignored and can be deleted. A gateway configured with only
+retired routes is disabled. Remove any retired aliases from an explicit
+Claude Desktop model list.
 
 ## Configure Claude Desktop
 
@@ -77,21 +66,7 @@ regular claude.ai sign-in available through the deployment mode chooser.
 
 Set `inferenceGatewayAutoModeServerChecks` to `false` in the third-party
 configuration to use Claude's built-in Auto mode review. The gateway returns an
-error for provider-side review requests. Use standard client-executed tools
-with inline schemas on the GPT route.
-
-The GPT route supports streaming and non-streaming Messages, text and image
-inputs, client tool calls and results, and token usage. GPT output limits are
-set by the Codex backend. The route skips Claude-specific thinking blocks on
-replay. The MLX route forwards Messages to MLX-Serve's native API. Both routes
-return usage on Messages responses.
-
-For ACP, select the agent by its display name. Each Messages request starts
-a fresh ACP session and supplies the Claude chat transcript as context. ACP
-agent replies stream as text. Agent tools follow the agent's native policy.
-The gateway declines new ACP permission requests because Claude Desktop's
-Messages interface has no ACP approval channel. This route has no shared
-native session IDs with [ACP chats in Codex Desktop](../claudex/DESKTOP.md#acp-models-in-the-local-picker).
+error for provider-side review requests.
 
 For context windows below Claude Desktop's assumed size, set
 `CLAUDE_CODE_MAX_CONTEXT_TOKENS` for that deployment. Verify Code and Cowork
@@ -99,5 +74,4 @@ with the chosen models before switching a regular workflow to this profile.
 
 [Claude Desktop gateway setup](https://claude.com/docs/third-party/claude-desktop/gateway) ·
 [Claude Desktop deployment modes](https://support.claude.com/en/articles/18466091-plan-identity-and-sign-in) ·
-[MLX-Serve Messages API](https://github.com/ddalcu/mlx-serve/blob/main/docs/api.md#post-v1messages-anthropic) ·
-[Codex Responses request](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/common.rs)
+[MLX-Serve Messages API](https://github.com/ddalcu/mlx-serve/blob/main/docs/api.md#post-v1messages-anthropic)
