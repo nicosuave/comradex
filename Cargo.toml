@@ -3,7 +3,7 @@ members = ["claudex"]
 resolver = "3"
 
 [workspace.package]
-version = "0.20.0"
+version = "0.20.1"
 
 [workspace.dependencies]
 rustls = { version = "=0.23.36", default-features = false, features = ["aws_lc_rs", "std"] }
