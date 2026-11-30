@@ -1,8 +1,14 @@
 # Claude Desktop gateway
 
-Comradex can serve local MLX-Serve chat models and eligible OpenAI models from
-an authorized ChatGPT plan to Claude Desktop on 3P. Claude Desktop owns the chat
-history and runs client tools through the loopback Anthropic Messages gateway.
+This gateway supplies local MLX-Serve models and eligible OpenAI models from an
+authorized ChatGPT plan to Claude Desktop's third-party inference mode.
+Claude Desktop owns the chat history and runs client tools.
+
+For [Claude subscription pooling](clients.md#pool-claude-subscriptions), sign
+in each account with `comradex account add <name> --claude` and run
+`comradex install --listener claude` to point Claude Code at the pool. The
+`claude` listener and the Claude Desktop gateway have separate addresses in
+the same `comradex.toml` and can run in one Comradex service.
 
 ## Configure Comradex
 

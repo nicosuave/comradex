@@ -50,13 +50,24 @@ This sends SIGTERM only to matching processes owned by the current user: a Codex
 
 ## Claude Code
 
-Claude Code accounts use a separate pool and loopback listener. Add accounts through the official Claude Code login:
+### Pool Claude subscriptions
+
+Install [Comradex](installation.md#prebuilt-binaries) and Claude Code. Run
+`comradex init` if you need to create `comradex.toml`. Then add each subscription
+through Claude Code's sign-in flow. On macOS, start the Comradex service and
+point Claude Code at the `claude` listener.
 
 ```sh
 comradex account add grace --claude
 comradex account add ada --claude
+comradex service install
 comradex install --listener claude
 ```
+
+On Linux, [run the relay in the foreground](installation.md#run-in-the-foreground)
+in place of `comradex service install`. This setup also applies to Claude Code
+sessions launched from the Codex Desktop model picker. For Claude Desktop's
+third-party inference settings, see the [Claude Desktop gateway](claude-desktop.md).
 
 `--claude` uses the `claude` pool unless `--pool` names another. The first add creates the pool and its listener at `127.0.0.1:10101`; change the address in `comradex.toml` if needed. A running macOS service reloads after accounts are added; restart a manually launched daemon yourself. Restart Claude Code after installation.
 
