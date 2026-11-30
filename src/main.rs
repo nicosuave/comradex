@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use comradex::{
     auth_lock::HomeAuthLock,
     chatgpt_plan::ChatGptPlan,
@@ -24,7 +24,11 @@ use comradex::{
 };
 use rand::RngCore;
 use tokio::signal;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+
+#[cfg(unix)]
+mod desktop_service;
 
 #[derive(Parser)]
 #[command(name = "comradex", version, about)]
@@ -41,8 +45,9 @@ enum CommandName {
     Init,
     Check,
     Serve,
-    /// Manage Codex Desktop routing, native Claude and ACP sessions, and local models.
-    Desktop,
+    /// Run the Codex-compatible app-server over stdio or a socket.
+    AppServer,
+    /// Point Codex or Claude Code at a configured account relay listener.
     Install {
         /// Claude settings.json to update (only for a Claude listener)
         #[arg(long, conflicts_with_all = ["codex_config", "desktop", "restart_codex"])]
@@ -57,16 +62,91 @@ enum CommandName {
         /// openai_base_url (active turns may be interrupted)
         #[arg(long)]
         restart_codex: bool,
-        /// Also wire native Desktop backend calls through configured proxy.desktop (macOS).
+        /// Also route Codex Desktop backend traffic through the configured desktop relay (macOS).
         /// Fully quit and reopen Desktop afterwards to pick up its launch environment.
-        #[arg(long)]
+        #[arg(long = "desktop-relay", alias = "desktop")]
         desktop: bool,
+        /// Install the combined model picker in Codex Desktop.
+        #[cfg(unix)]
+        #[arg(long, hide = true, conflicts_with_all = ["claude_settings", "codex_config", "desktop", "listener", "restart_codex"])]
+        model_picker: bool,
+        /// Also make the model picker available through the managed SSH connection.
+        #[cfg(unix)]
+        #[arg(long, hide = true, requires = "model_picker")]
+        ssh: bool,
+        /// Native Claude Code executable for the combined model picker.
+        #[cfg(unix)]
+        #[arg(long, hide = true, requires = "model_picker", default_value = "claude")]
+        claude_executable: PathBuf,
     },
+    /// Restore client settings changed by install.
     Uninstall {
         /// SIGTERM running Codex app-server processes so they pick up the
         /// restored openai_base_url (active turns may be interrupted)
         #[arg(long)]
         restart_codex: bool,
+        /// Disconnect the combined model picker, keeping its conversations.
+        #[cfg(unix)]
+        #[arg(long, hide = true, conflicts_with = "restart_codex")]
+        model_picker: bool,
+    },
+    /// Add Claude Code and other runtimes to Codex Desktop's model picker (macOS).
+    #[cfg(unix)]
+    EnableModelPicker {
+        /// Also configure SSH access for Codex Desktop.
+        #[arg(long)]
+        ssh: bool,
+        /// Native Claude Code executable to use for Claude chats.
+        #[arg(long, default_value = "claude")]
+        claude_executable: PathBuf,
+    },
+    /// Return Codex Desktop to its ordinary picker, keeping its conversations (macOS).
+    #[cfg(unix)]
+    DisableModelPicker,
+    /// Set the local ACP agent in the model picker.
+    #[cfg(unix)]
+    #[command(alias = "add-agent")]
+    SetAgent {
+        /// ACP agent executable, resolved from PATH or given as a path.
+        executable: PathBuf,
+        /// Argument to pass to the agent. Repeat for each argument.
+        #[arg(long = "agent-arg", allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// Default ACP model identifier for the agent.
+        #[arg(long)]
+        model: String,
+        /// Expose another model from this agent. Repeat to select several.
+        #[arg(long = "include-model")]
+        include_models: Vec<String>,
+        #[arg(long)]
+        provider_id: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Set the self-hosted inference provider in the model picker.
+    #[cfg(unix)]
+    #[command(alias = "add-provider")]
+    SetProvider {
+        /// OpenAI-compatible base URL serving /models and /responses.
+        #[arg(long, required_unless_present = "mlx")]
+        url: Option<String>,
+        /// Use the MLX-Serve preset.
+        #[arg(long)]
+        mlx: bool,
+        #[arg(long)]
+        name: Option<String>,
+        /// Fallback context window when the endpoint does not advertise one.
+        #[arg(long)]
+        context_window: Option<u64>,
+        /// Environment variable containing the endpoint's API key.
+        #[arg(long)]
+        env_key: Option<String>,
+        #[arg(long)]
+        codex_tools: bool,
+        #[arg(long)]
+        reasoning: bool,
+        #[arg(long)]
+        model: Option<String>,
     },
     /// SIGTERM running Codex app-server processes (the desktop app respawns
     /// its app-server); needed after openai_base_url changes on disk
@@ -261,18 +341,61 @@ fn main() -> Result<()> {
     let mut arguments = std::env::args_os();
     let executable = arguments.next().context("Missing executable name")?;
     let mut arguments = arguments.peekable();
+    if arguments.peek().is_some_and(|arg| arg == "help") {
+        let mut rest = std::env::args_os().skip(2);
+        if rest.next().is_some_and(|arg| arg == "app-server") {
+            return claude_codex_server::cli::run_cli(
+                [executable, "app-server".into(), "help".into()]
+                    .into_iter()
+                    .chain(rest),
+                #[cfg(unix)]
+                legacy_desktop_management,
+            );
+        }
+    }
+    let legacy_executable = Path::new(&executable).file_name().is_some_and(|name| {
+        name == OsStr::new("claude-codex-server") || name == OsStr::new("claudex")
+    });
     // The local desktop launch has to fork before Tokio starts worker threads.
     if arguments
         .peek()
         .is_some_and(|arg| arg == claude_codex_server::cli::DESKTOP_COMMAND)
     {
         arguments.next();
-    } else if !Path::new(&executable).file_name().is_some_and(|name| {
-        name == OsStr::new("claude-codex-server") || name == OsStr::new("claudex")
-    }) {
+        if arguments
+            .peek()
+            .is_none_or(|arg| arg == "--help" || arg == "-h" || arg == "help")
+        {
+            Cli::command().print_help()?;
+            println!();
+            return Ok(());
+        }
+    } else if !arguments
+        .peek()
+        .and_then(|arg| arg.to_str())
+        .is_some_and(|arg| {
+            matches!(
+                arg,
+                "--hosted" | "app-server" | "route" | "mcp-bridge" | "sandbox-proxy-connect"
+            )
+        })
+        && !legacy_executable
+    {
         return relay_main();
     }
-    claude_codex_server::cli::run_cli(std::iter::once(executable).chain(arguments))
+    claude_codex_server::cli::run_cli(
+        std::iter::once(executable).chain(arguments),
+        #[cfg(unix)]
+        legacy_desktop_management,
+    )
+}
+
+#[cfg(unix)]
+#[tokio::main]
+async fn legacy_desktop_management(
+    command: claude_codex_server::cli::LegacyManagement,
+) -> Result<()> {
+    desktop_service::legacy_management(command).await
 }
 
 #[tokio::main]
@@ -286,10 +409,28 @@ async fn relay_main() -> Result<()> {
     let cli = Cli::parse();
     let config_path = match cli.config {
         Some(path) => path,
-        None => default_config_path(std::env::var_os("HOME"))?,
+        None => {
+            #[cfg(unix)]
+            let installed = match cli.command {
+                CommandName::EnableModelPicker { .. }
+                | CommandName::DisableModelPicker
+                | CommandName::Install {
+                    model_picker: true, ..
+                }
+                | CommandName::Uninstall {
+                    model_picker: true, ..
+                } => service::installed_config_path()?,
+                _ => None,
+            };
+            #[cfg(not(unix))]
+            let installed: Option<PathBuf> = None;
+            match installed {
+                Some(path) => path,
+                None => default_config_path(std::env::var_os("HOME"))?,
+            }
+        }
     };
     match cli.command {
-        CommandName::Desktop => bail!("Use comradex desktop before any desktop options"),
         CommandName::Init => init(&config_path),
         CommandName::Check => {
             let c = load_config(&config_path)?;
@@ -312,13 +453,39 @@ async fn relay_main() -> Result<()> {
             Ok(())
         }
         CommandName::Serve => serve(&config_path).await,
+        CommandName::AppServer => bail!("Pass app-server before its options"),
+        #[cfg(unix)]
+        CommandName::EnableModelPicker {
+            ssh,
+            claude_executable,
+        } => desktop_service::install_picker(&config_path, &claude_executable, ssh, None).await,
+        #[cfg(unix)]
+        CommandName::DisableModelPicker => {
+            desktop_service::uninstall_picker(&config_path, false).await
+        }
         CommandName::Install {
             claude_settings,
             codex_config,
             listener,
             restart_codex,
             desktop,
+            #[cfg(unix)]
+            model_picker,
+            #[cfg(unix)]
+            ssh,
+            #[cfg(unix)]
+            claude_executable,
         } => {
+            #[cfg(unix)]
+            if model_picker {
+                return desktop_service::install_picker(
+                    &config_path,
+                    &claude_executable,
+                    ssh,
+                    None,
+                )
+                .await;
+            }
             let config = load_config(&config_path)?;
             let listener_config = config
                 .listeners
@@ -360,7 +527,7 @@ async fn relay_main() -> Result<()> {
             let desktop_install = if desktop {
                 let config = load_config(&config_path)?;
                 let listener = config.proxy.desktop.as_ref().context(
-                    "configure [proxy.desktop] address = '127.0.0.1:8000' and pool before install --desktop",
+                    "configure [proxy.desktop] address = '127.0.0.1:8000' and pool before install --desktop-relay",
                 )?;
                 Some((
                     state_dir(&config).join("desktop-install.json"),
@@ -392,7 +559,15 @@ async fn relay_main() -> Result<()> {
             }
             handle_running_codex(restart_codex)
         }
-        CommandName::Uninstall { restart_codex } => {
+        CommandName::Uninstall {
+            restart_codex,
+            #[cfg(unix)]
+            model_picker,
+        } => {
+            #[cfg(unix)]
+            if model_picker {
+                return desktop_service::uninstall_picker(&config_path, false).await;
+            }
             let config = load_config(&config_path)?;
             install::uninstall_claude(&state_dir(&config).join("claude-install.json"))?;
             let desktop_record = state_dir(&config).join("desktop-install.json");
@@ -404,6 +579,49 @@ async fn relay_main() -> Result<()> {
             install::uninstall(&state_dir(&config).join("install.json"))?;
             handle_running_codex(restart_codex)
         }
+        #[cfg(unix)]
+        CommandName::SetAgent {
+            executable,
+            args,
+            model,
+            include_models,
+            provider_id,
+            name,
+        } => {
+            let agent = claude_codex_server::acp::AcpAgent::new(
+                executable,
+                args,
+                provider_id,
+                name,
+                Some(model),
+                60,
+            )?;
+            desktop_service::set_agent(&config_path, agent, include_models).await
+        }
+        #[cfg(unix)]
+        CommandName::SetProvider {
+            url,
+            mlx,
+            name,
+            context_window,
+            env_key,
+            codex_tools,
+            reasoning,
+            model,
+        } => {
+            use claude_codex_server::local_provider::{Config, MLX_URL};
+            let mut provider = Config::new(
+                &url.unwrap_or_else(|| MLX_URL.into()),
+                name.as_deref()
+                    .unwrap_or(if mlx { "MLX-Serve" } else { "Self-hosted" }),
+            );
+            provider.context_window = context_window;
+            provider.env_key = env_key;
+            provider.codex_tools = codex_tools;
+            provider.reasoning = mlx || reasoning;
+            provider.selected_models = model.into_iter().collect();
+            desktop_service::set_provider(&config_path, provider).await
+        }
         CommandName::RestartCodex => handle_running_codex(true),
         CommandName::Account { command } => account_command(&config_path, command).await,
         CommandName::Session { command } => session_command(&config_path, command),
@@ -412,7 +630,7 @@ async fn relay_main() -> Result<()> {
             profile,
             url,
         } => comradex::browser::open(&executable, &profile, &url),
-        CommandName::Service { command } => service_command(&config_path, command),
+        CommandName::Service { command } => service_command(&config_path, command).await,
         CommandName::Status { json } => status(&config_path, json),
     }
 }
@@ -565,11 +783,52 @@ kind = "inbound"
 }
 
 async fn serve(path: &Path) -> Result<()> {
-    while serve_once(path).await? {}
-    Ok(())
+    let shutdown = CancellationToken::new();
+    let mut desktop_tasks = tokio::task::JoinSet::<Result<()>>::new();
+    #[cfg(unix)]
+    let desktop_config = load_config(path)?
+        .proxy
+        .codex_app_server
+        .filter(|config| !config.paused);
+    #[cfg(unix)]
+    if let Some(desktop) = desktop_config.clone() {
+        desktop_tasks.spawn(desktop_service::serve(desktop, shutdown.child_token()));
+    }
+    let relay = async {
+        #[cfg(unix)]
+        if let Some(config) = &desktop_config {
+            tokio::select! {
+                _ = shutdown.cancelled() => return Ok(()),
+                result = desktop_service::wait_ready(config) => result?,
+            }
+        }
+        while serve_once(path, &shutdown).await? {}
+        Ok(())
+    };
+    tokio::pin!(relay);
+    let result = tokio::select! {
+        signal = shutdown_signal() => {
+            shutdown.cancel();
+            let stopped = relay.await;
+            signal.and(stopped)
+        }
+        result = &mut relay => result,
+        desktop = desktop_tasks.join_next(), if !desktop_tasks.is_empty() => {
+            shutdown.cancel();
+            relay.await?;
+            match desktop.expect("desktop service was started") {
+                Ok(Ok(())) => Err(anyhow::anyhow!("Codex app-server exited unexpectedly")),
+                Ok(Err(error)) => Err(error),
+                Err(error) => Err(error.into()),
+            }
+        }
+    };
+    shutdown.cancel();
+    while desktop_tasks.join_next().await.is_some() {}
+    result
 }
 
-async fn serve_once(path: &Path) -> Result<bool> {
+async fn serve_once(path: &Path, shutdown: &CancellationToken) -> Result<bool> {
     let startup = std::time::Instant::now();
     info!(
         pid = std::process::id(),
@@ -665,12 +924,9 @@ async fn serve_once(path: &Path) -> Result<bool> {
     });
     let mut reload_requested = false;
     let listener_error = tokio::select! {
+        _ = shutdown.cancelled() => None,
         _ = reload.notified() => {
             reload_requested = true;
-            None
-        },
-        signal = shutdown_signal() => {
-            signal?;
             None
         },
         listener = tasks.join_next() => {
@@ -739,7 +995,7 @@ async fn shutdown_signal() -> Result<()> {
     }
 }
 
-fn service_command(config_path: &Path, command: ServiceCommand) -> Result<()> {
+async fn service_command(config_path: &Path, command: ServiceCommand) -> Result<()> {
     match command {
         ServiceCommand::Install => {
             let config = load_config(config_path)?;
@@ -750,10 +1006,14 @@ fn service_command(config_path: &Path, command: ServiceCommand) -> Result<()> {
             service::start()?;
             println!("service is running");
         }
-        ServiceCommand::Uninstall => match service::uninstall()? {
-            Some(path) => println!("stopped service and removed {}", path.display()),
-            None => println!("service is not installed"),
-        },
+        ServiceCommand::Uninstall => {
+            #[cfg(unix)]
+            desktop_service::disconnect_installed_picker().await?;
+            match service::uninstall()? {
+                Some(path) => println!("stopped service and removed {}", path.display()),
+                None => println!("service is not installed"),
+            }
+        }
         ServiceCommand::Status => {
             println!("{}", service::status_description()?);
         }
@@ -1808,6 +2068,61 @@ fn state_dir(config: &Config) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn picker_options_preserve_existing_install_and_uninstall_forms() {
+        for args in [
+            &["comradex", "install"][..],
+            &["comradex", "install", "--desktop", "--restart-codex"],
+            &["comradex", "install", "--desktop-relay"],
+            &["comradex", "enable-model-picker"],
+            &[
+                "comradex",
+                "enable-model-picker",
+                "--ssh",
+                "--claude-executable",
+                "/bin/claude",
+            ],
+            &["comradex", "disable-model-picker"],
+            &[
+                "comradex",
+                "install",
+                "--listener",
+                "claude",
+                "--claude-settings",
+                "settings.json",
+            ],
+            &["comradex", "uninstall", "--restart-codex"],
+            &["comradex", "install", "--model-picker", "--ssh"],
+            &["comradex", "uninstall", "--model-picker"],
+            &["comradex", "add-provider", "--mlx"],
+            &["comradex", "add-agent", "agy", "--model", "gemini"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+        }
+        assert!(
+            Cli::try_parse_from(["comradex", "install", "--model-picker", "--desktop"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "comradex",
+                "install",
+                "--model-picker",
+                "--listener",
+                "default"
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["comradex", "help", "desktop"]).is_err());
+        let help = Cli::command()
+            .find_subcommand_mut("install")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("--desktop-relay"));
+        assert!(!help.contains("--model-picker"));
+    }
+
     #[test]
     fn session_cli_parses_actions_and_optional_pool_and_json() {
         for verb in ["show", "reset"] {
@@ -1928,6 +2243,7 @@ mod tests {
         let connected = directory.path().join("connected.toml");
         init_with_codex_home(&connected, Some(&home)).unwrap();
         let config = load_config(&connected).unwrap();
+        assert!(config.proxy.codex_app_server.is_none());
         assert!(
             matches!(&config.accounts["app"], comradex::config::AccountConfig::CodexHome { path } if path == &fs::canonicalize(&home).unwrap())
         );
@@ -1947,8 +2263,10 @@ mod tests {
         {
             let fallback = directory.path().join(format!("fallback-{index}.toml"));
             init_with_codex_home(&fallback, home).unwrap();
+            let config = load_config(&fallback).unwrap();
+            assert!(config.proxy.codex_app_server.is_none());
             assert!(matches!(
-                load_config(&fallback).unwrap().accounts["app"],
+                config.accounts["app"],
                 comradex::config::AccountConfig::Inbound
             ));
         }

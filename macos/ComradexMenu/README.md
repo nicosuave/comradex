@@ -11,7 +11,7 @@ brew install nicosuave/tap/comradex
 brew install --cask nicosuave/tap/comradex-menu
 ```
 
-Follow the [quick start](../../README.md#quick-start) to configure and start the relay, then open the app:
+Follow the [quick start](../../README.md#quick-start-for-account-pooling) to configure and start the relay, then open the app:
 
 ```sh
 open -a ComradexMenu

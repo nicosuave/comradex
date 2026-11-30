@@ -1,50 +1,43 @@
-# Codex desktop through a dedicated localhost SSH connection
+# Combined model picker in Codex Desktop
 
-The macOS installer creates a launcher for Comradex, a login-session LaunchAgent, a dedicated localhost SSH identity, and the
-`claude-codex-local` SSH alias. Claude runs in the GUI login session, where its
-normal authentication is available. SSH transports the desktop connection.
+Comradex hosts the model picker, the Codex app-server router, and the account
+relay in one login-session service. Claude Code and ACP agents keep their native
+authentication and conversation state.
 
 ## Install
 
-You need macOS, Codex desktop, and an authenticated
-Claude Code CLI supporting `--system-prompt-snapshot` (tested with 2.1.294).
-Run `claude auth login` in a local terminal if necessary. Enable **Remote Login**
-for your user in **System Settings > General > Sharing**. The installer does not
-enable Remote Login or change system settings. Run these commands as your normal
-login user, without `sudo`:
+You need macOS, Codex Desktop, and an authenticated Claude Code CLI supporting
+`--system-prompt-snapshot`. Sign in with `claude auth login` if needed. Run:
 
 ```sh
 brew install nicosuave/tap/comradex
-comradex desktop install
+comradex enable-model-picker
 ```
 
-Homebrew installs the signed, notarized release binary; Rust is not required.
-`comradex desktop install` sets up the desktop service and connection and checks readiness.
-For optional diagnostics afterward, run `comradex desktop doctor`; it does not install or
-upgrade anything.
-You can also unpack the matching archive from
-[GitHub Releases](https://github.com/nicosuave/comradex/releases), verify its
-`.sha256` checksum, and run `./comradex desktop install`.
+The command reuses the installed service's config or creates a default config
+on a fresh setup. Pass `--config` to choose a file explicitly.
 
-To build from source instead, install Rust with edition 2024 support and run:
+The command adopts an existing Claudex installation's standard state and
+launcher paths. Quit and reopen Codex Desktop after connecting the picker.
+Dedicated ACP installations also join the picker. Comradex opens their existing
+chat stores and sockets, then retires their separate jobs. Their chat IDs,
+native sessions, and already configured SSH connections carry over.
+For an optional dedicated local SSH connection, enable Remote Login and use
+`comradex enable-model-picker --ssh`.
 
-```sh
-cargo build --locked --release --bin comradex
-./target/release/comradex desktop install
-```
-
-Use `mbx build` in place of `cargo build` when Boxington is installed.
-For a source installation, place the executable at a stable path before running
-the installer. The service launcher uses that path.
+Source builds must reside at a durable path before you install the picker.
 
 The installer resolves `claude` and genuine `codex` from PATH, with a fallback to
-`/Applications/Codex.app/Contents/Resources/codex` for Codex. Use `--claude
+`/Applications/Codex.app/Contents/Resources/codex` for Codex. Use `--claude-executable
 /absolute/path/to/claude` when needed. `CLAUDE_CODEX_PLUGIN_EXECUTABLE` selects a
 particular genuine Codex binary; `CLAUDE_CODEX_PLUGIN_HOME` selects its existing
-home, normally `~/.codex`. These paths are recorded in the dedicated launchers.
+home, normally `~/.codex`. These paths are recorded in the Comradex configuration.
 The facade does not copy credentials or replace either CLI.
 
-In **Codex Settings > Connections**, add or select **claude-codex-local**. Refresh
+### Optional dedicated SSH connection
+
+After enabling with `--ssh`, open **Codex Settings > Connections** and add or
+select **claude-codex-local**. Refresh
 the picker if it was already open. Choose identity-file authentication and select
 `~/Library/Application Support/claude-codex/id_ed25519` (the installer prints the
 expanded path). Port is **22**; the display name can be **Claude**. Select this
@@ -53,31 +46,16 @@ Do not substitute plain `localhost`, which can select your ordinary SSH identity
 
 ### One local window without SSH
 
-The desktop can instead run Claude and Codex side by side on its local
-connection: Claude models appear in the same model picker and Claude chats in
-the same sidebar. The desktop app is not modified. It honors `CODEX_CLI_PATH`
-for its local Codex CLI, and the installer writes a stand-in at
-`~/Library/Application Support/claude-codex/router/codex`. Use
-`comradex desktop install --no-ssh` if you don't want the SSH connection; Remote Login is
-then not required.
-
-Install sets `CODEX_CLI_PATH` to the stand-in for your login session with
-`launchctl setenv`, and adds LaunchAgent `com.claude-codex.desktop-env` to set it
-again at each login. The desktop then uses the stand-in however it is opened:
-Dock, Spotlight, login item, or its own relaunch after an update. A desktop that
-was already running keeps its old environment, so quit and reopen it once after
-the first install. The Codex CLI doesn't read the variable, so terminals that
-inherit it are unaffected. `comradex desktop uninstall` removes the LaunchAgent and the
-variable. ACP instances don't set it; launch the desktop with their stand-in
-explicitly:
-
-```sh
-open -a ChatGPT --env CODEX_CLI_PATH="$HOME/Library/Application Support/claude-codex-<provider-id>/router/codex"
-```
+Use the ordinary local Codex Desktop connection. The installer sets
+`CODEX_CLI_PATH` to the managed launcher at
+`~/Library/Application Support/claude-codex/router/codex`. A launcher job
+restores this variable at each login. Quit and reopen an already-running
+desktop app once so it picks up the setting. `comradex disable-model-picker`
+removes the managed environment and SSH connection.
 
 The stand-in runs the Codex CLI bundled with the desktop app,
 unchanged, for every command except the desktop's own app-server launch. That
-launch gets a router (`comradex desktop route`) which:
+launch connects to the router in the Comradex service:
 
 - sends everything to genuine Codex, with your normal `~/.codex` home and login,
   except Claude models and Claude chats, which go to the Claude service;
@@ -86,19 +64,16 @@ launch gets a router (`comradex desktop route`) which:
 - moves a new, still-empty chat to Claude when its first message uses a Claude
   model (the desktop starts chats before you pick a model).
 
-On macOS, the launcher replaces itself with genuine Codex and runs the router
-alongside it over a private socket. Codex remains the desktop's direct child,
+On macOS, the launcher hands the desktop connection to the running Comradex
+daemon over a private socket and replaces itself with genuine Codex. Codex remains the desktop's direct child,
 so native browser and app-tool services can validate its signed process ancestry.
 The desktop, Codex executable, and browser authorization checks remain unchanged.
 
 A chat stays on the backend it started with. Choosing a GPT model in a Claude
 chat, or a Claude model in a Codex chat that already has messages, is refused
-with a message asking you to start a new chat. If the Claude service restarts,
-the router reconnects while keeping Codex running. Claude requests receive a
-temporary reconnect error until it is ready; they are never sent to Codex or
-automatically replayed. Existing threads with unknown ownership also wait for
-the service so the router can identify their backend. New and already-known
-Codex chats continue to work. Set `CLAUDE_CODEX_ROUTER_CODEX` to use a different
+with a message asking you to start a new chat. If a backend disconnects, the router reports a temporary error and retains
+the chat's owner. Restarting the Comradex daemon disconnects the router and
+its facades. Set `CLAUDE_CODEX_ROUTER_CODEX` to use a different
 genuine Codex executable. See [the desktop router contract](docs/router-desktop-flow.md)
 for creation, metadata, model-selection and reconnection behavior.
 
@@ -108,45 +83,42 @@ contract and verification. No desktop app patch is needed.
 
 ### ACP models in the local picker
 
-With the local Claudex router already installed, sign in to the agent in its
+With the combined picker installed, sign in to the agent in its
 own CLI and run:
 
 ```sh
-comradex desktop local-acp --acp-agent agy --acp-arg=acp \
-  --provider-name Antigravity --model gemini-4-argon \
+comradex set-agent agy --agent-arg=acp \
+  --name Antigravity --model gemini-4-argon \
   --include-model gemini-4-neon --include-model gemini-4-hydrogen \
   --include-model gemini-pro-orchestrator-neon \
   --include-model gemini-pro-orchestrator-g1-pro
 ```
 
-This points the installed facade launcher at `comradex` and restarts the
-existing login service. That service supervises the ACP facade on a private
-local Unix socket.
-The command uses the existing desktop launcher and needs neither SSH nor another
-LaunchAgent. The ACP provider has its own saved threads.
+Run `comradex service restart` to load the new ACP agent in the same daemon.
+The ACP provider has its own saved threads.
 
 Reopen Codex Desktop, start a new local chat, and select **Gemini 4 Argon**.
-Choose **Full access** for the ACP chat. ACP agents execute their own tools and
-Claudex cannot apply Codex's workspace sandbox to them. Codex stays the default in
+Choose **Full access** for the ACP chat. ACP agents execute their own tools
+outside Codex's workspace sandbox. Codex stays the default in
 the combined picker, and existing chats keep their backend. The picker exposes
 the models selected through `--model` and repeated `--include-model` arguments
 when the agent advertises them in its ACP catalog. Use ACP model identifiers.
 
-To change the selection, rerun `comradex desktop local-acp` with the desired models. To
+To change the selection, rerun `comradex set-agent` with the desired models. To
 disable local ACP, remove the installer's `local-acp.json` from
 `~/Library/Application Support/claude-codex`, restart the idle service, and reopen
 Codex Desktop. The ACP chat store remains under `state/local-acp`.
 
 ### Self-hosted models in the local picker
 
-With the local Claudex router already installed and MLX-Serve running:
+With the combined picker installed and MLX-Serve running:
 
 ```sh
-comradex desktop mlx
+comradex set-provider --mlx
 # A different MLX-Serve endpoint:
-comradex desktop mlx --url http://127.0.0.1:11234/v1
+comradex set-provider --mlx --url http://127.0.0.1:11234/v1
 # A generic Responses-compatible server (context is a fallback when not advertised):
-comradex desktop local-provider --url http://server:8080/v1 --name vLLM \
+comradex set-provider --url http://server:8080/v1 --name vLLM \
   --model local/qwen --context-window 32768
 ```
 
@@ -187,7 +159,7 @@ messages, start a new chat to switch between self-hosted and another provider.
 
 ### Connect from another computer
 
-On the remote Mac, run `comradex desktop install`, then reconnect that Mac's
+On the remote Mac, run `comradex enable-model-picker --ssh`, then reconnect that Mac's
 existing SSH connection in the client desktop. This enables the combined
 Codex/Claude model picker over ordinary desktop SSH, using your existing SSH
 authentication and normal Codex home. Local desktop routing alone does not
@@ -198,8 +170,8 @@ login profile. It selects the router only when the desktop launches its SSH
 login-shell payload, preserves an existing `CODEX_INSTALL_DIR` override, and
 skips the ordinary Codex daemon bootstrap. `codex app-server proxy` then opens
 a stdio router connection to genuine Codex and the running Claude service.
-Ordinary SSH shells and CLI commands keep their existing behavior. Remote routing
-is included by default; `comradex desktop uninstall` removes the managed shell block.
+Ordinary SSH shells and CLI commands keep their existing behavior.
+`comradex disable-model-picker` removes the managed shell block.
 Remote installation currently supports zsh and bash login shells.
 
 Use **Workspace write** and **Approve for me** for native Claude auto review.
@@ -282,56 +254,30 @@ recover one action; explicit deny rules and managed restrictions still apply.
 
 ### Other agents
 
-An [ACP](https://agentclientprotocol.com) agent installs as a separate connection, next to the Claude one. Sign in with the agent's own CLI first:
-
-```sh
-comradex desktop install --acp-agent opencode --acp-arg=acp --provider-name OpenCode
-```
-
-This creates `~/Library/Application Support/claude-codex-<provider-id>`, LaunchAgent `com.claude-codex.desktop.<provider-id>` and SSH host `claude-codex-<provider-id>` (here `claude-codex-opencode`), each independent of the Claude installation. Pass the same `--acp-agent` (or `--provider-id`) to `doctor`, `service` and `uninstall` to select that instance. `--provider-id` defaults to the executable name. Use `--initialize-timeout-seconds` for agents that start slowly. Automatic review for the agent uses the installed, signed-in Claude Code CLI as its reviewer; without it, every automatically reviewed request is denied (fail closed) and can be approved from the desktop.
+Sign in through an ACP agent's own CLI, then use
+[`comradex set-agent`](#acp-models-in-the-local-picker) to include it in the same
+model picker. Automatic permission review uses the installed Claude Code CLI.
 
 ## Manage the service
 
 ```sh
-comradex desktop doctor
-comradex desktop service status
-comradex desktop service stop
-comradex desktop service start
-comradex desktop service restart
+comradex status
+comradex service status
+comradex service logs
+comradex service restart
 ```
 
-`doctor` checks native executable compatibility, the private WebSocket handshake,
-the dedicated SSH route, and Claude's authentication status. It does not make a
-model request. `service status` prints installed, loaded, and ready separately.
-The service label is `com.claude-codex.desktop`; logs are in
-`~/Library/Application Support/claude-codex/logs/server.log`.
+The service label is `com.nicosuave.comradex`. The relay, router, and facades use
+the same service logs. Restarting the service disconnects active clients.
 
-Native Claude authentication can differ between the macOS login security session
-and a separate service security session. New installations use the login session;
-upgrades preserve the existing service's choice. To change it, run
-`comradex desktop install --auth-session login` or `comradex desktop install --auth-session isolated`.
-The choice is saved for later reinstalls and shown by `service status`. This does
-not copy credentials or change Claude's login. If a native request works in your
-terminal but the service reports expired OAuth, try the other session and retry
-the chat. `doctor` checks native auth status in its caller's context; it does not
-prove that a service model request can authenticate.
-
-Stop, restart, and uninstall refuse active saved turns unless you explicitly
-pass `--force`. Restarting the facade interrupts its active turns.
-
-```sh
-comradex desktop service uninstall  # Remove only the service LaunchAgent; keep the SSH connection and desktop routing.
-comradex desktop uninstall          # Also remove managed SSH entries and desktop launch routing.
-```
-
-Both retain conversations, binaries, logs, and identity files. Full uninstall
-removes only the exact dedicated key authorization, not other authorized keys.
-Existing SSH config symlinks and file permissions are preserved.
+`comradex disable-model-picker` disconnects the model picker and keeps its
+conversations and SSH identity files. The relay continues to use the same
+service and configuration file.
 
 ## Installation boundary
 
-All instance files are under `~/Library/Application Support/claude-codex`, except
-its LaunchAgent in `~/Library/LaunchAgents` and the managed SSH entries in
+Picker state stays under `~/Library/Application Support/claude-codex`.
+The Comradex daemon uses its normal configuration and LaunchAgent. Managed SSH entries remain in
 `~/.ssh/config` and `~/.ssh/authorized_keys`. The alias is prepended as a literal
 Host block so desktop discovery can find it. It restricts identity selection to
 the dedicated key and pins the localhost SSH host key. The authorized key accepts
@@ -355,12 +301,9 @@ shell profiles remain unchanged. `CODEX_SSH_SKIP_APP_SERVER_BOOT=true` makes SSH
 use the already-running login-session service via `app-server proxy`. These
 variables configure the service only; Claude sessions do not inherit them.
 
-The launcher passes `--login-shell-path`: at startup the service replaces the
-LaunchAgent's minimal PATH with the one your interactive login shell configures
-(`$SHELL -l -i`), so Claude sessions, desktop commands and plugin servers find the
-same tools as your terminal. Only PATH is imported. Restart the service after
-changing PATH in your shell profile. If the shell does not report PATH within 10
-seconds, the service logs a warning and keeps the minimal PATH.
+Picker setup records the login shell's PATH for native agent tools. Rerun
+`comradex enable-model-picker` to refresh it. The daemon keeps the existing
+authentication session choice when it adopts a previous installation.
 
 ## Verification and limitations
 

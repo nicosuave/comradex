@@ -27,6 +27,11 @@ const UNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const UNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 
+struct AppServerIdentity {
+    fingerprint: blake3::Hash,
+    isolated_auth: bool,
+}
+
 fn configured_listener_addresses(config: &crate::config::Config) -> Vec<SocketAddr> {
     config
         .listeners
@@ -44,10 +49,37 @@ fn configured_listener_addresses(config: &crate::config::Config) -> Vec<SocketAd
 }
 
 pub fn install(config_path: &Path, state_dir: &Path) -> Result<PathBuf> {
+    install_inner(config_path, state_dir, None)
+}
+
+pub fn install_with_config_rollback(
+    config_path: &Path,
+    state_dir: &Path,
+    restore: &dyn Fn() -> Result<()>,
+) -> Result<PathBuf> {
+    install_inner(config_path, state_dir, Some(restore))
+}
+
+fn install_inner(
+    config_path: &Path,
+    state_dir: &Path,
+    restore_config: Option<&dyn Fn() -> Result<()>>,
+) -> Result<PathBuf> {
     platform_check()?;
     let config_path = fs::canonicalize(config_path)
         .with_context(|| format!("resolve {}", config_path.display()))?;
     let config = crate::config::Config::load(&config_path)?;
+    let app_server = config
+        .proxy
+        .codex_app_server
+        .as_ref()
+        .map(|host| {
+            serde_json::to_vec(host).map(|json| AppServerIdentity {
+                fingerprint: blake3::hash(&json),
+                isolated_auth: host.isolated_auth,
+            })
+        })
+        .transpose()?;
     let listener_addresses: Vec<_> = configured_listener_addresses(&config);
     if listener_addresses.iter().any(|address| address.port() == 0) {
         bail!("service installation requires fixed non-zero listener ports")
@@ -72,6 +104,13 @@ pub fn install(config_path: &Path, state_dir: &Path) -> Result<PathBuf> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).with_context(|| format!("read {}", plist_path.display())),
     };
+    if restore_config.is_some()
+        && let Some(previous) = &previous
+    {
+        let installed = plist_program_config(std::str::from_utf8(previous)?)
+            .context("No config path recorded in the Comradex service")?;
+        require_same_config(installed, &config_path)?;
+    }
     // Retain the readiness identity when comparing an existing installation.
     // Reinstalling the same service must not kill a launch still in progress.
     let service_nonce = previous
@@ -86,6 +125,7 @@ pub fn install(config_path: &Path, state_dir: &Path) -> Result<PathBuf> {
         &stdout,
         &stderr,
         &service_nonce,
+        app_server.as_ref(),
     );
     if previous.as_deref() == Some(plist.as_bytes()) {
         start()?;
@@ -101,6 +141,7 @@ pub fn install(config_path: &Path, state_dir: &Path) -> Result<PathBuf> {
         &stdout,
         &stderr,
         &service_nonce,
+        app_server.as_ref(),
     );
     let mut candidate = tempfile::NamedTempFile::new_in(parent)?;
     candidate.write_all(plist.as_bytes())?;
@@ -123,15 +164,26 @@ pub fn install(config_path: &Path, state_dir: &Path) -> Result<PathBuf> {
         || stop_if_loaded(&domain),
         |path| {
             bootstrap(&domain, path)?;
-            wait_until_ready(
+            let result = wait_until_ready(
                 &domain,
                 &listener_addresses,
                 Some(&service_nonce),
                 None,
                 READY_TIMEOUT,
-            )
+            );
+            match result {
+                // Picker setup updates launchers only after readiness. Roll
+                // back the config and job together if it cannot finish setup.
+                Err(error) if restore_config.is_some() && error.is::<ReadinessTimeout>() => {
+                    bail!("Could not activate the model picker: {error:#}");
+                }
+                result => result,
+            }
         },
         |path| {
+            if let Some(restore) = restore_config {
+                restore()?;
+            }
             bootstrap(&domain, path)?;
             wait_until_ready(&domain, &[], None, None, READY_TIMEOUT)
         },
@@ -146,7 +198,17 @@ fn render_plist(
     stdout: &Path,
     stderr: &Path,
     service_nonce: &str,
+    app_server: Option<&AppServerIdentity>,
 ) -> String {
+    let desktop_environment = app_server.map_or_else(String::new, |identity| {
+        format!(
+            "<key>COMRADEX_APP_SERVER</key><string>{}</string>",
+            identity.fingerprint.to_hex()
+        )
+    });
+    let authentication_session = app_server
+        .filter(|identity| identity.isolated_auth)
+        .map_or("", |_| "  <key>SessionCreate</key><true/>\n");
     // Codex responsiveness depends on this relay. Background throttles CPU and
     // I/O under load; Adaptive promotion requires XPC activity we do not use.
     format!(
@@ -168,8 +230,8 @@ fn render_plist(
   <key>SoftResourceLimits</key>
   <dict><key>NumberOfFiles</key><integer>{nofile_soft_limit}</integer></dict>
   <key>EnvironmentVariables</key>
-  <dict><key>COMRADEX_SERVICE_NONCE</key><string>{service_nonce}</string></dict>
-  <key>StandardOutPath</key><string>{stdout}</string>
+  <dict><key>COMRADEX_SERVICE_NONCE</key><string>{service_nonce}</string>{desktop_environment}</dict>
+{authentication_session}  <key>StandardOutPath</key><string>{stdout}</string>
   <key>StandardErrorPath</key><string>{stderr}</string>
 </dict>
 </plist>
@@ -601,7 +663,14 @@ fn readiness_probe<'a>(
 }
 
 fn plist_program_config(plist: &str) -> Option<PathBuf> {
-    plist_string_after(plist, "<string>--config</string><string>").map(PathBuf::from)
+    let (_, arguments) = plist.split_once("<key>ProgramArguments</key>")?;
+    let (arguments, _) = arguments.split_once("</array>")?;
+    let (_, config) = arguments.split_once("<string>--config</string>")?;
+    let (path, _) = config
+        .trim_start()
+        .strip_prefix("<string>")?
+        .split_once("</string>")?;
+    Some(PathBuf::from(xml_unescape(path)))
 }
 
 fn plist_executable(plist: &str) -> Option<PathBuf> {
@@ -963,6 +1032,39 @@ fn plist_path() -> Result<PathBuf> {
         .join(format!("{LABEL}.plist")))
 }
 
+pub fn installed_config_path() -> Result<Option<PathBuf>> {
+    if !cfg!(target_os = "macos") {
+        return Ok(None);
+    }
+    let plist = match fs::read_to_string(plist_path()?) {
+        Ok(plist) => plist,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(Some(plist_program_config(&plist).context(
+        "No config path recorded in the Comradex service",
+    )?))
+}
+
+pub fn require_config(config_path: &Path) -> Result<bool> {
+    let Some(installed) = installed_config_path()? else {
+        return Ok(false);
+    };
+    let requested = fs::canonicalize(config_path)?;
+    require_same_config(installed, &requested)?;
+    Ok(true)
+}
+
+fn require_same_config(installed: PathBuf, requested: &Path) -> Result<()> {
+    if fs::canonicalize(&installed).unwrap_or_else(|_| installed.clone()) != requested {
+        bail!(
+            "The Comradex service uses {}. Use that config for the model picker, or explicitly change it with `comradex --config <path> service install`.",
+            installed.display()
+        );
+    }
+    Ok(())
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
@@ -1168,6 +1270,7 @@ mod tests {
             Path::new("/tmp/out.log"),
             Path::new("/tmp/err.log"),
             "nonce123",
+            None,
         );
         assert_eq!(
             plist_executable(&plist).unwrap(),
@@ -1185,6 +1288,7 @@ mod tests {
             Path::new("/tmp/out.log"),
             Path::new("/tmp/err.log"),
             "nonce123",
+            None,
         );
         assert_eq!(plist_program_config(&plist).unwrap(), config);
         assert_eq!(
@@ -1683,6 +1787,7 @@ mod tests {
             Path::new("/tmp/stdout.log"),
             Path::new("/tmp/stderr.log"),
             "test-nonce",
+            None,
         );
         let mut file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         file.write_all(plist.as_bytes()).unwrap();

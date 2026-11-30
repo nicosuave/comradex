@@ -53,8 +53,8 @@ workspace-write and automatic-review payload, rather than substituting full acce
 
 ## Native self-hosted providers
 
-The opt-in `comradex desktop local-provider` configuration adds a Responses-compatible
-endpoint to the merged picker; `comradex desktop mlx` supplies the MLX-Serve preset.
+The opt-in `comradex add-provider` command adds a Responses-compatible endpoint
+to the merged picker. Its `--mlx` flag supplies the MLX-Serve preset.
 These models stay on genuine Codex. Only their start/resume/fork
 requests receive the local provider and generated model catalog; GPT's global
 provider, catalog and inference URL are retained. The catalog uses the server's
@@ -85,7 +85,7 @@ the native GPT/Claude/ACP routes or silently replay a request on another model.
 
 ## Service lifecycle
 
-A Claude service restart must not turn a Claude model into a Codex model. The
+A facade disconnect must preserve its Claude model ownership. The
 router retains learned model/thread ownership, reports a temporary reconnect
 error for Claude requests, and reconnects the private socket while keeping the
 Codex child alive. It restores the handshake/catalog and resumes a thread's
@@ -95,6 +95,10 @@ connection stays up, so when the facade goes away the router ends the Claude
 turns the desktop saw start (`turn/completed` as interrupted, then an idle
 status) and resolves their outstanding server requests; the restarted facade
 records the same turns as interrupted.
+
+The managed model picker and account relay run in a single Comradex daemon.
+Restarting the daemon ends its client connections. An in-process account
+configuration reload keeps the app-server and its router connections running.
 
 Routing facts are scoped. While the router waits on the facade for one thread
 (its ownership probe, subscription before a turn, or adoption), only that

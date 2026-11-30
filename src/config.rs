@@ -82,6 +82,8 @@ pub struct ProxyConfig {
         deserialize_with = "deserialize_claude_desktop"
     )]
     pub claude_desktop: Option<ClaudeDesktopConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_app_server: Option<CodexAppServerConfig>,
     #[serde(default = "default_upstream")]
     pub upstream: String,
     #[serde(default = "default_switch")]
@@ -137,6 +139,7 @@ impl Default for ProxyConfig {
         Self {
             desktop: None,
             claude_desktop: None,
+            codex_app_server: None,
             upstream: default_upstream(),
             switch_at: default_switch(),
             max_inflight: default_inflight(),
@@ -213,6 +216,25 @@ where
         .try_into()
         .map(Some)
         .map_err(serde::de::Error::custom)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexAppServerConfig {
+    pub root: PathBuf,
+    pub claude: PathBuf,
+    pub codex: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_executable: Option<PathBuf>,
+    pub plugin_home: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub isolated_auth: bool,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dedicated_acp: Vec<claude_codex_server::local_acp::HostedAcp>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -340,6 +362,43 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(host) = &self.proxy.codex_app_server {
+            if !cfg!(unix) {
+                bail!("The hosted Codex app-server requires Unix sockets");
+            }
+            if [&host.root, &host.claude, &host.codex, &host.plugin_home]
+                .into_iter()
+                .chain(host.plugin_executable.iter())
+                .any(|path| !path.is_absolute())
+            {
+                bail!("proxy.codex_app_server requires absolute paths");
+            }
+            if host
+                .path
+                .as_ref()
+                .is_some_and(|path| path.is_empty() || path.contains('\0'))
+            {
+                bail!("proxy.codex_app_server.path must be a usable search path");
+            }
+            let mut providers = std::collections::HashSet::new();
+            let mut roots = std::collections::HashSet::new();
+            for acp in &host.dedicated_acp {
+                acp.validate()?;
+                let root = acp
+                    .dedicated_root
+                    .as_ref()
+                    .context("Dedicated ACP is missing its state directory")?;
+                if root == &host.root
+                    || !roots.insert(root)
+                    || !providers.insert(&acp.agent.provider_id)
+                {
+                    bail!(
+                        "Duplicate dedicated ACP root or provider: {}",
+                        acp.agent.provider_id
+                    );
+                }
+            }
+        }
         if self.proxy.upstream != CANONICAL_UPSTREAM {
             bail!(
                 "proxy.upstream must be exactly {CANONICAL_UPSTREAM}; custom upstreams cannot safely receive account credentials"

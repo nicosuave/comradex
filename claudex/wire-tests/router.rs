@@ -125,6 +125,7 @@ impl Facade {
             model: "fake-b".into(),
             include_models: vec!["fake-a".into()],
             initialize_timeout_seconds: 3,
+            paused: false,
         };
         std::fs::write(
             claude_codex_server::local_acp::LocalAcp::config_path(root),
@@ -244,15 +245,27 @@ impl Desktop {
         codex: &str,
         deadline: Duration,
     ) -> Self {
+        Self::connect_router(socket, seeded_codex_threads, codex, deadline, false).await
+    }
+
+    async fn connect_router(
+        socket: &Path,
+        seeded_codex_threads: usize,
+        codex: &str,
+        deadline: Duration,
+        hosted: bool,
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_comradex"));
-        command.arg("desktop");
+        command.arg(if hosted { "--hosted" } else { "desktop" });
         for name in DEPLOYMENT_ENV {
             command.env_remove(name);
         }
-        let mut child = command
+        command
             .arg("--sock")
             .arg(socket)
-            .args(["route", "--codex", codex, "--"])
+            .args(["route", "--codex", codex]);
+        let child = command
+            .arg("--")
             .args(DESKTOP_ARGS)
             .env("FAKE_CODEX_THREADS", seeded_codex_threads.to_string())
             .stdin(Stdio::piped())
@@ -261,6 +274,10 @@ impl Desktop {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
+        Self::initialize(child, deadline).await
+    }
+
+    async fn initialize(mut child: Child, deadline: Duration) -> Self {
         let mut desktop = Self {
             input: child.stdin.take().unwrap(),
             output: BufReader::new(child.stdout.take().unwrap()).lines(),
@@ -390,6 +407,339 @@ impl Desktop {
         #[cfg(not(target_os = "macos"))]
         self._child.kill().await.unwrap();
     }
+}
+
+async fn seed_dedicated_acp(
+    root: &Path,
+    id: &str,
+) -> (claude_codex_server::local_acp::HostedAcp, String) {
+    use claude_codex_server::local_acp::{HostedAcp, LocalAcp};
+    use std::os::unix::fs::DirBuilderExt;
+    let root = root.join(id);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let executable = env!("CARGO_BIN_EXE_fake-acp");
+    let agent_arg = format!("--store={}", root.join("native").display());
+    let mut command = Command::new(env!("CARGO_BIN_EXE_comradex"));
+    for name in DEPLOYMENT_ENV {
+        command.env_remove(name);
+    }
+    let child = command
+        .args([
+            "app-server",
+            "--stdio",
+            "--acp-agent",
+            executable,
+            "--provider-id",
+            id,
+            "--model",
+            "fake-a",
+        ])
+        .arg(format!("--acp-arg={agent_arg}"))
+        .arg("--state-dir")
+        .arg(root.join("state"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut legacy = Desktop::initialize(child, DEADLINE).await;
+    let thread = legacy
+        .thread(json!({"model":"fake-a", "cwd":root, "sandbox":"danger-full-access"}))
+        .await;
+    let turn = legacy.turn(&thread, "fake-a", "legacy prompt").await;
+    assert!(turn.get("error").is_none(), "{turn}");
+    let completed = legacy.completed(&thread).await;
+    assert_eq!(
+        completed["params"]["turn"]["status"], "completed",
+        "{completed}"
+    );
+    drop(legacy.input);
+    assert!(
+        tokio::time::timeout(DEADLINE, legacy._child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    (
+        HostedAcp {
+            agent: LocalAcp {
+                executable: executable.into(),
+                args: vec![agent_arg],
+                provider_id: id.into(),
+                provider_name: id.into(),
+                model: "fake-a".into(),
+                include_models: Vec::new(),
+                initialize_timeout_seconds: 3,
+                paused: false,
+            },
+            dedicated_root: Some(root),
+        },
+        thread,
+    )
+}
+
+#[tokio::test]
+async fn one_daemon_serves_the_relay_facades_and_desktop_router() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let path = root.path();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = relay.local_addr().unwrap();
+    let config = path.join("comradex.toml");
+    let codex = env!("CARGO_BIN_EXE_fake-codex");
+    let claude = env!("CARGO_BIN_EXE_fake-claude");
+    let legacy_socket = path.join("legacy.sock");
+    let mut legacy = Facade::launch_with_model(&root, &legacy_socket, claude, "opus").await;
+    let mut old_desktop = Desktop::connect(&legacy_socket, 0).await;
+    let old_thread = old_desktop
+        .thread(json!({"model":"opus", "cwd":path}))
+        .await;
+    old_desktop
+        .turn(&old_thread, "opus", "before migration")
+        .await;
+    let completed = old_desktop.completed(&old_thread).await;
+    assert_eq!(
+        completed["params"]["turn"]["status"], "completed",
+        "{completed}"
+    );
+    drop(old_desktop);
+    assert_eq!(
+        unsafe { libc::kill(legacy.id().unwrap() as _, libc::SIGTERM) },
+        0
+    );
+    assert!(
+        tokio::time::timeout(DEADLINE, legacy.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    let (previous_a, old_a) = seed_dedicated_acp(path, "legacy-a").await;
+    let (previous_b, old_b) = seed_dedicated_acp(path, "legacy-b").await;
+    let legacy_sockets = [previous_a.socket(path), previous_b.socket(path)];
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+            [proxy]
+            installation_secret = "unified-fixture-installation"
+            affinity_key = "unified-fixture-affinity-at-least-32"
+            [proxy.codex_app_server]
+            root = {}
+            claude = {}
+            codex = {}
+            plugin_home = {}
+            [listeners.default]
+            address = "{address}"
+            pool = "default"
+            [pools.default]
+            members = ["caller"]
+            [accounts.caller]
+            kind = "inbound"
+        "#,
+            json!(path),
+            json!(claude),
+            json!(codex),
+            json!(path.join("codex-home"))
+        ),
+    )
+    .unwrap();
+    let mut document: toml::Value =
+        toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    document["proxy"]["codex_app_server"]
+        .as_table_mut()
+        .unwrap()
+        .insert(
+            "dedicated_acp".into(),
+            toml::Value::try_from(vec![previous_a, previous_b]).unwrap(),
+        );
+    std::fs::write(&config, toml::to_string(&document).unwrap()).unwrap();
+    std::fs::write(
+        path.join("local-acp.json"),
+        json!({
+            "executable":env!("CARGO_BIN_EXE_fake-acp"),
+            "args":[format!("--store={}",path.join("native-acp").display())],
+            "provider_id":"fake-provider","provider_name":"Fake Provider",
+            "model":"fake-a","initialize_timeout_seconds":3
+        })
+        .to_string(),
+    )
+    .unwrap();
+    drop(relay);
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_comradex"))
+        .arg("--config")
+        .arg(config)
+        .arg("serve")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let facade = path.join("sockets/app-server-control.sock");
+    let acp = claude_codex_server::local_acp::LocalAcp::socket(path);
+    let host = claude_codex_server::router_host::socket(path);
+    tokio::time::timeout(DEADLINE, async {
+        for socket in [&facade, &acp].into_iter().chain(legacy_sockets.iter()) {
+            loop {
+                if let Ok(stream) = tokio::net::UnixStream::connect(socket).await {
+                    assert_eq!(
+                        stream.peer_cred().unwrap().pid(),
+                        daemon.id().map(|id| id as _)
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    })
+    .await
+    .expect("daemon should bind all desktop sockets");
+    tokio::time::timeout(DEADLINE, async {
+        while tokio::net::TcpStream::connect(address).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("daemon should bind the account relay");
+    assert_eq!(
+        tokio::net::UnixStream::connect(&host)
+            .await
+            .unwrap()
+            .peer_cred()
+            .unwrap()
+            .pid(),
+        daemon.id().map(|id| id as _)
+    );
+    let mut desktop = Desktop::connect_router(&facade, 0, codex, DEADLINE, true).await;
+    let pid = desktop._child.id().unwrap();
+    let process = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&process.stdout)
+            .trim()
+            .ends_with("fake-codex")
+    );
+    let catalog = desktop.ok("model/list", json!({})).await;
+    let models = catalog["data"].as_array().unwrap();
+    for model in [
+        "gpt-fake",
+        "opus",
+        "fake-a",
+        "acp:legacy-a/fake-a",
+        "acp:legacy-b/fake-a",
+    ] {
+        assert!(
+            models.iter().any(|entry| entry["id"] == model),
+            "{model}: {catalog}"
+        );
+    }
+    let page = desktop.ok("thread/list", json!({"limit":100})).await;
+    assert!(ids(&page).contains(&old_a));
+    assert!(ids(&page).contains(&old_b));
+    for (provider, original) in [("legacy-a", old_a), ("legacy-b", old_b)] {
+        let resumed = desktop
+            .ok("thread/resume", json!({"threadId":original}))
+            .await;
+        assert_eq!(resumed["thread"]["modelProvider"], provider);
+        assert!(
+            resumed["thread"].to_string().contains("legacy prompt"),
+            "{resumed}"
+        );
+        let turn = desktop.turn(&original, "fake-a", "history").await;
+        assert!(turn.get("error").is_none(), "{turn}");
+        let completed = desktop.completed(&original).await;
+        assert_eq!(
+            completed["params"]["turn"]["status"], "completed",
+            "{completed}"
+        );
+        assert!(completed.to_string().contains("turns=2"), "{completed}");
+        let new = desktop.ok("thread/start", json!({
+            "model":format!("acp:{provider}/fake-a"), "cwd":path, "sandbox":"danger-full-access"
+        })).await;
+        assert_eq!(new["thread"]["modelProvider"], provider);
+        assert_eq!(new["thread"]["model"], "fake-a");
+    }
+    let resumed = desktop
+        .ok("thread/resume", json!({"threadId":old_thread}))
+        .await;
+    assert_eq!(resumed["thread"]["id"], old_thread);
+    assert!(
+        resumed["thread"].to_string().contains("before migration"),
+        "{resumed}"
+    );
+    let thread = old_thread;
+    desktop
+        .ok(
+            "turn/start",
+            json!({
+                "threadId":thread,
+                "input":[
+                    {"type":"text","text":"look","text_elements":[]},
+                    {"type":"localImage","path":path.join("desktop-private.png")}
+                ],
+            }),
+        )
+        .await;
+    let completed = desktop.completed(&thread).await;
+    assert_eq!(
+        completed["params"]["turn"]["status"], "completed",
+        "{completed}"
+    );
+    let record = desktop
+        .ok(
+            "thread/read",
+            json!({"threadId":thread,"includeTurns":true}),
+        )
+        .await;
+    assert!(
+        record
+            .to_string()
+            .contains("data:image/png;base64,iVBORw0KGgpzY3JlZW5zaG90")
+    );
+    let acp_thread = desktop
+        .thread(json!({"model":"fake-a", "cwd":path, "sandbox":"danger-full-access"}))
+        .await;
+    let turn = desktop.turn(&acp_thread, "fake-a", "hosted ACP").await;
+    assert!(turn.get("error").is_none(), "{turn}");
+    let completed = desktop.completed(&acp_thread).await;
+    assert_eq!(
+        completed["params"]["turn"]["status"], "completed",
+        "{completed}"
+    );
+    #[cfg(target_os = "macos")]
+    check_ssh_proxy(&facade, "--hosted").await;
+    drop(desktop);
+    assert_eq!(
+        unsafe { libc::kill(daemon.id().unwrap() as _, libc::SIGTERM) },
+        0
+    );
+    assert!(
+        tokio::time::timeout(DEADLINE, daemon.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    assert!(!facade.exists() && !acp.exists() && !host.exists());
+    assert!(legacy_sockets.into_iter().all(|socket| !socket.exists()));
+    let mut fallback = Desktop::connect_router(&facade, 0, codex, DEADLINE, true).await;
+    let models = fallback.ok("model/list", json!({})).await;
+    assert!(
+        models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|model| model["id"].as_str().unwrap().starts_with("gpt-"))
+    );
 }
 
 fn ids(page: &Value) -> Vec<String> {
@@ -1543,16 +1893,20 @@ async fn nested_delegation_keeps_one_tree_across_both_harnesses() {
 
 #[tokio::test]
 async fn ssh_proxy_lists_both_backends_and_runs_claude_over_websocket() {
-    use tokio_tungstenite::tungstenite::Message;
     let facade = Facade::start(env!("CARGO_BIN_EXE_fake-claude")).await;
+    check_ssh_proxy(&facade.socket, "desktop").await;
+}
+
+async fn check_ssh_proxy(facade: &Path, entrypoint: &str) {
+    use tokio_tungstenite::tungstenite::Message;
     let mut command = Command::new(env!("CARGO_BIN_EXE_comradex"));
-    command.arg("desktop");
+    command.arg(entrypoint);
     for name in DEPLOYMENT_ENV {
         command.env_remove(name);
     }
     let mut child = command
         .arg("--sock")
-        .arg(&facade.socket)
+        .arg(facade)
         .args([
             "route",
             "--codex",
