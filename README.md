@@ -6,8 +6,9 @@ Comradex is a small Rust relay that gives native Codex and Claude Code sticky, q
 
 The Comradex service can also host the Codex Desktop model picker. Run
 `comradex enable-model-picker` to add native Claude Code and ACP chats
-alongside GPT and self-hosted models such as MLX-Serve. Each chat stays with
-its original runtime. See [Codex Desktop routing](claudex/README.md) for setup.
+alongside GPT. The picker also supports self-hosted
+Responses models such as MLX-Serve. Each chat stays with its original runtime.
+See [Codex Desktop routing](claudex/README.md) for setup and migration.
 The [Claude Desktop gateway](docs/claude-desktop.md) exposes local ACP agents,
 MLX-Serve models, and GPT models from managed ChatGPT subscriptions.
 
