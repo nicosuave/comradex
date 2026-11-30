@@ -2,7 +2,6 @@ pub mod accounts;
 pub mod auth;
 pub mod auth_lock;
 pub mod browser;
-pub mod chatgpt_plan;
 pub mod claude;
 pub mod codex_process;
 pub mod config;

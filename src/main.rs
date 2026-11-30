@@ -13,7 +13,6 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::{CommandFactory, Parser, Subcommand};
 use comradex::{
     auth_lock::HomeAuthLock,
-    chatgpt_plan::ChatGptPlan,
     codex_process::{self, ProcessControl, SystemProcesses},
     config::Config,
     control, install,
@@ -296,17 +295,6 @@ enum AccountCommand {
         #[arg(long)]
         no_browser: bool,
     },
-    /// Authorize Comradex to use a ChatGPT plan
-    PlanLogin {
-        name: String,
-        /// Ask for plan usage again if permission was previously declined
-        #[arg(long)]
-        consent: bool,
-    },
-    /// Show the selected ChatGPT plan connection and its permission
-    PlanStatus { name: String },
-    /// Revoke the selected Comradex ChatGPT plan connection
-    PlanLogout { name: String },
     /// Connect an inbound account to your existing Codex login
     Connect {
         name: String,
@@ -881,9 +869,6 @@ async fn serve_once(path: &Path, shutdown: &CancellationToken) -> Result<bool> {
     if let Some(listener) = config.proxy.desktop.clone() {
         tasks.spawn(app.clone().run_desktop_listener(listener));
     }
-    if let Some(listener) = config.proxy.claude_desktop.clone() {
-        tasks.spawn(app.clone().run_claude_desktop_listener(listener));
-    }
     let background_config = config.clone();
     let background_router = router.clone();
     let background_stats = stats.clone();
@@ -1453,68 +1438,6 @@ fn print_reset_credits(snapshot: &comradex::reset_credits::ResetCreditsSnapshot)
 
 async fn account_command(config_path: &Path, command: AccountCommand) -> Result<()> {
     match command {
-        AccountCommand::PlanLogin { name, consent } => {
-            let plan = ChatGptPlan::new(&state_dir(&load_config(config_path)?), &name)?;
-            println!("Continue with ChatGPT in your browser to authorize Comradex.");
-            let status = plan
-                .login(consent, |url| {
-                    let opener = if cfg!(target_os = "macos") {
-                        "open"
-                    } else {
-                        "xdg-open"
-                    };
-                    let result = Command::new(opener)
-                        .arg(url.as_str())
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status()
-                        .context("open the system browser for ChatGPT sign-in")?;
-                    anyhow::ensure!(result.success(), "could not open the system browser");
-                    Ok(())
-                })
-                .await?;
-            println!("Signed in to {name} as {}", status.email);
-            if status.plan_enabled {
-                println!("Using ChatGPT plan. Manage usage at https://chatgpt.com/settings/usage");
-            } else {
-                println!(
-                    "Plan usage was declined. Run `comradex account plan-login {name} --consent` to enable it."
-                );
-            }
-            Ok(())
-        }
-        AccountCommand::PlanStatus { name } => {
-            let plan = ChatGptPlan::new(&state_dir(&load_config(config_path)?), &name)?;
-            if let Some(status) = plan.status()? {
-                println!("{name} ({})", status.email);
-                println!(
-                    "{}",
-                    if status.plan_enabled {
-                        "Using ChatGPT plan"
-                    } else if status.signed_in {
-                        "Signed in, plan usage disabled"
-                    } else {
-                        "Signed out"
-                    }
-                );
-                println!("Manage usage at https://chatgpt.com/settings/usage");
-            } else {
-                println!("{name} is not signed in");
-            }
-            Ok(())
-        }
-        AccountCommand::PlanLogout { name } => {
-            let plan = ChatGptPlan::new(&state_dir(&load_config(config_path)?), &name)?;
-            if plan.logout().await? {
-                println!("Signed out of {name}");
-            } else {
-                println!(
-                    "Signed out locally. Remote revocation was not confirmed. Disconnect Comradex in ChatGPT Settings."
-                );
-            }
-            Ok(())
-        }
         AccountCommand::Add {
             name,
             pool,

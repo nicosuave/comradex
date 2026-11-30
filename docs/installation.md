@@ -45,6 +45,10 @@ Every command reads `~/.config/comradex/comradex.toml` by default; `init` create
 
 The daemon reads the configuration once at startup. Restart it after adding an account or changing pools or listeners. With a manually started daemon, stop and rerun `comradex serve`. With the macOS service, run `comradex service restart`.
 
+Comradex ignores the retired `[proxy.claude_desktop]` table. You can remove
+it when upgrading. For Claude Code subscription pooling, use
+[`comradex install --listener claude`](clients.md#pool-claude-subscriptions).
+
 ## Run in the foreground
 
 On macOS or Linux, you can run the relay in a terminal. Create the configuration

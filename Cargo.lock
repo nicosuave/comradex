@@ -381,7 +381,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "thiserror",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
@@ -390,7 +389,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
- "uuid",
  "webpki-roots",
  "xxhash-rust",
 ]

@@ -66,8 +66,7 @@ comradex install --listener claude
 
 On Linux, [run the relay in the foreground](installation.md#run-in-the-foreground)
 in place of `comradex service install`. This setup also applies to Claude Code
-sessions launched from the Codex Desktop model picker. For Claude Desktop's
-third-party inference settings, see the [Claude Desktop gateway](claude-desktop.md).
+sessions launched from the Codex Desktop model picker.
 
 `--claude` uses the `claude` pool unless `--pool` names another. The first add creates the pool and its listener at `127.0.0.1:10101`; change the address in `comradex.toml` if needed. A running macOS service reloads after accounts are added; restart a manually launched daemon yourself. Restart Claude Code after installation.
 
