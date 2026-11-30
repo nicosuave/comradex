@@ -195,5 +195,5 @@ See the [0.170 conformance notes](codex-0.170-conformance.md) for changes since
 0.166.0.
 
 CI runs formatting, Clippy, and deterministic tests on Linux and macOS. See
-[releasing](../../README.md#releasing) for the tagged Linux workflow, local macOS signing,
+[releasing](../../docs/relay-reference.md#releasing) for the tagged Linux workflow, local macOS signing,
 and Homebrew update process.

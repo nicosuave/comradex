@@ -218,4 +218,4 @@ state storage, a JSON-RPC client exchange, and verification commands.
 | [Native loading and permissions](docs/native-skill-settings-boundary.md) | Claude skills, settings, file guards, and sandbox boundaries |
 | [App-server development](docs/app-server.md) | Source builds, protocol examples, transports, tests, and implementation references |
 | [Desktop integration audit](docs/desktop-integration-audit.md) | Recorded transport and live-model evidence, with validation limits |
-| [Releasing](../README.md#releasing) | CI, release artifacts, macOS signing, and Homebrew delivery |
+| [Releasing](../docs/relay-reference.md#releasing) | CI, release artifacts, macOS signing, and Homebrew delivery |
