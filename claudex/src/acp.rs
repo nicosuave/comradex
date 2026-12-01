@@ -1172,7 +1172,9 @@ impl Driver {
             })
         };
         let choice = if allowed {
-            pick(&["allow_once", "allow_always"])
+            // The facade owns session grants. A per-call approval must never
+            // install a persistent rule in the provider.
+            pick(&["allow_once"])
         } else if data["interrupt"] == true {
             None
         } else {

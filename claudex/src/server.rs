@@ -4969,14 +4969,22 @@ impl Server {
         self.owner_events(id, agent.as_deref(), events);
         self.link_spawns(id, agent.as_deref());
         let record = &self.records[id];
-        if record.session_grants.iter().any(|grant| {
-            grant.permits(
-                tool,
-                input,
-                &record.settings.cwd.to_string_lossy(),
-                &record.settings.approval_policy,
-            )
-        }) {
+        // Claude implements Full Access in its runtime. ACP sends the same
+        // action back to this facade for a per-invocation decision.
+        let full_access = self.acp()
+            && record.settings.native_permission_mode() == "bypassPermissions"
+            && tool != "AskUserQuestion"
+            && !tool.starts_with("mcp__codex_desktop__");
+        if full_access
+            || record.session_grants.iter().any(|grant| {
+                grant.permits(
+                    tool,
+                    input,
+                    &record.settings.cwd.to_string_lossy(),
+                    &record.settings.approval_policy,
+                )
+            })
+        {
             let _ = self.active[id]
                 .control
                 .try_send(Control::Reply(control_reply(

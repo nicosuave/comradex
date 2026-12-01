@@ -665,12 +665,12 @@ async fn agent_permission_requests_use_codex_approvals() {
     assert_eq!(fetch["tool"], "Fetch example");
     assert_eq!(fetch["contentItems"][0]["text"], "page");
 
-    // approvalPolicy=never denies without prompting, as for Claude.
+    // Full Access honors the action without prompting or storing a grant.
     let turn = client
         .start_with(&thread, "tool-edit", json!({"approvalPolicy":"never"}))
         .await;
     let completed = client.completed(&turn).await;
-    assert_eq!(Client::reply(&completed), "edit no");
+    assert_eq!(Client::reply(&completed), "edit yes");
     assert!(
         client
             .turn_events(&turn, "item/fileChange/requestApproval")
