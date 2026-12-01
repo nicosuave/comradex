@@ -746,6 +746,20 @@ fn run_prompt(
             );
             format!("fs error {}", response["error"]["code"])
         }
+        "empty-report" => return ("end_turn", String::new(), None),
+        "persistent-permission" => {
+            let response = agent.request(
+                "session/request_permission",
+                json!({"sessionId":session_id, "toolCall":{"toolCallId":"persistent", "kind":"execute",
+                    "title":"Run command","rawInput":{"command":"echo hi"}}, "options":[
+                    {"optionId":"always","kind":"allow_always","name":"Always allow"}]}),
+            );
+            response["result"]["outcome"]["outcome"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+        "provider-error-report" => "⚠ NOT_FOUND (code 404): Requested entity was not found.".into(),
         "refuse" => return ("refusal", String::new(), None),
         "max-tokens" => return ("max_tokens", String::new(), None),
         "error" => return ("error", "scripted failure".into(), None),

@@ -904,6 +904,7 @@ impl Router {
         };
         agent.status = status.into();
         agent.report = report;
+        agent.check_acp_report();
         if !agent.running() {
             agent.thread["status"] = json!({"type":"idle"});
         }

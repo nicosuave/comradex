@@ -109,24 +109,34 @@ impl Facade {
     }
 
     async fn start_with_local_acp() -> Self {
-        let state = tempfile::tempdir_in("/tmp").unwrap();
-        let root = state.path();
-        let sockets = root.join("sockets");
-        let socket = sockets.join("app-server-control.sock");
-        std::fs::create_dir(&sockets).unwrap();
-        let config = claude_codex_server::local_acp::LocalAcp {
+        Self::start_with_acp(|root| Self::fake_acp(root, "fake-provider")).await
+    }
+
+    fn fake_acp(root: &Path, provider: &str) -> claude_codex_server::local_acp::LocalAcp {
+        claude_codex_server::local_acp::LocalAcp {
             executable: env!("CARGO_BIN_EXE_fake-acp").into(),
             args: vec![
                 format!("--store={}", root.join("native-acp").display()),
                 "--extra-model".into(),
             ],
-            provider_id: "fake-provider".into(),
+            provider_id: provider.into(),
             provider_name: "Fake Provider".into(),
             model: "fake-b".into(),
             include_models: vec!["fake-a".into()],
             initialize_timeout_seconds: 3,
             paused: false,
-        };
+        }
+    }
+
+    async fn start_with_acp(
+        config: impl FnOnce(&Path) -> claude_codex_server::local_acp::LocalAcp,
+    ) -> Self {
+        let state = tempfile::tempdir_in("/tmp").unwrap();
+        let root = state.path();
+        let sockets = root.join("sockets");
+        let socket = sockets.join("app-server-control.sock");
+        std::fs::create_dir(&sockets).unwrap();
+        let config = config(root);
         std::fs::write(
             claude_codex_server::local_acp::LocalAcp::config_path(root),
             serde_json::to_vec(&config).unwrap(),
@@ -1072,6 +1082,127 @@ async fn codex_delegates_only_configured_acp_models_with_inherited_full_access()
         assert_eq!(opened["approvalsReviewer"], "user");
         assert_eq!(opened["sandbox"]["type"], "dangerFullAccess");
     }
+}
+
+#[tokio::test]
+async fn delegated_acp_reports_tool_results_and_missing_replies() {
+    let facade = Facade::start_with_acp(|root| Facade::fake_acp(root, "agy")).await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    let parent = desktop
+        .thread(json!({"model":"gpt-fake","cwd":facade._state.path(),
+        "sandbox":"danger-full-access","approvalPolicy":"never","approvalsReviewer":"user"}))
+        .await;
+    for (prompt, status, report) in [
+        ("tool-exec", "completed", "ran"),
+        ("persistent-permission", "completed", "cancelled"),
+        (
+            "empty-report",
+            "errored",
+            "ACP agent ended the turn without returning a report",
+        ),
+        (
+            "provider-error-report",
+            "errored",
+            "⚠ NOT_FOUND (code 404): Requested entity was not found.",
+        ),
+    ] {
+        let actions = script(json!([
+            {"tool":"spawn_agent","arguments":{"harness":"acp","model":"fake-b","message":prompt}},
+            {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10000}}
+        ]));
+        desktop.turn(&parent, "gpt-fake", &actions).await;
+        let replies = reports(&desktop.completed(&parent).await);
+        let agent = result(&replies[1]);
+        assert_eq!(agent["status"], status, "{agent}");
+        assert_eq!(agent["report"], report, "{agent}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires CLAUDEX_NATIVE_AGY pointing to a signed-in Antigravity CLI and uses a Neon turn"]
+async fn live_neon_delegation_reads_git_head() {
+    let facade = Facade::start_with_acp(|_| claude_codex_server::local_acp::LocalAcp {
+        executable: std::env::var_os("CLAUDEX_NATIVE_AGY")
+            .expect("absolute agy path")
+            .into(),
+        args: vec!["acp".into()],
+        provider_id: "agy".into(),
+        provider_name: "Antigravity".into(),
+        model: "gemini-4-neon".into(),
+        include_models: vec![],
+        initialize_timeout_seconds: 30,
+        paused: false,
+    })
+    .await;
+    let workspace = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let result = std::process::Command::new("git")
+            .current_dir(workspace.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "-c",
+        "user.name=ACP test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgSign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "-qm",
+        "fixture",
+        "--allow-empty",
+    ]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let mut desktop = Desktop::connect_with_codex(
+        &facade.socket,
+        0,
+        env!("CARGO_BIN_EXE_fake-codex"),
+        Duration::from_secs(120),
+    )
+    .await;
+    let parent = desktop
+        .thread(json!({"model":"gpt-fake","cwd":workspace.path(),
+        "sandbox":"danger-full-access","approvalPolicy":"never","approvalsReviewer":"user"}))
+        .await;
+    let actions = script(json!([
+        {"tool":"spawn_agent","arguments":{"harness":"acp","model":"gemini-4-neon","effort":"high",
+            "message":"Execute the shell command `git status --short && git rev-parse HEAD` in the current workspace. Return only the full commit hash printed by git."}},
+        {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":60000}}
+    ]));
+    desktop.turn(&parent, "gpt-fake", &actions).await;
+    let replies = reports(&desktop.completed(&parent).await);
+    let agent = result(&replies[1]);
+    assert_eq!(agent["status"], "completed", "{agent}");
+    assert!(
+        agent["report"].as_str().unwrap().contains(head.trim()),
+        "{agent}"
+    );
+    let read = desktop
+        .ok(
+            "thread/read",
+            json!({"threadId":agent["agent_id"],"includeTurns":true}),
+        )
+        .await;
+    let items = read["thread"]["turns"][0]["items"].as_array().unwrap();
+    assert!(
+        items.iter().any(|item| item["type"] == "commandExecution"
+            && item["status"] == "completed"
+            && item["command"]
+                .as_str()
+                .is_some_and(|cmd| cmd.contains("rev-parse"))),
+        "{items:?}"
+    );
 }
 
 #[tokio::test]

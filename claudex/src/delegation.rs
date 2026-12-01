@@ -256,6 +256,23 @@ pub struct Agent {
 }
 
 impl Agent {
+    pub fn check_acp_report(&mut self) {
+        if self.harness != Harness::Acp || self.status != "completed" {
+            return;
+        }
+        let report = self.report.as_deref().unwrap_or_default().trim();
+        if report.is_empty() {
+            self.status = "errored".into();
+            self.report = Some("ACP agent ended the turn without returning a report".into());
+        } else if self.thread["modelProvider"] == "agy"
+            && report == "⚠ NOT_FOUND (code 404): Requested entity was not found."
+        {
+            // agy 1.5.12 emits this executor failure as the entire assistant
+            // reply and ends the prompt normally. Preserve the provider text.
+            self.status = "errored".into();
+        }
+    }
+
     fn filename(&self) -> String {
         // Older routers parse every .json record and reject unknown harnesses.
         // They can continue opening the native registry alongside ACP children.
@@ -315,7 +332,8 @@ impl Registry {
             ) {
                 continue;
             }
-            let agent: Agent = serde_json::from_slice(&fs::read(&path)?)?;
+            let mut agent: Agent = serde_json::from_slice(&fs::read(&path)?)?;
+            agent.check_acp_report();
             if uuid::Uuid::parse_str(&agent.id).is_err()
                 || path.file_stem().and_then(|v| v.to_str()) != Some(&agent.id)
             {
