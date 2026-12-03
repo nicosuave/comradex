@@ -178,6 +178,14 @@ fn config_flags_only(args: &[String], app_server: bool) -> bool {
                 }
             }
             "--analytics-default-enabled" if app_server => {}
+            "--plugin-mcp-launch-cwd" | "--mcp-launch-cwd" if app_server => {
+                // Desktop supplies the plugin or server, its entry point, and the launch cwd.
+                for _ in 0..3 {
+                    if args.next().is_none_or(|value| value.starts_with('-')) {
+                        return false;
+                    }
+                }
+            }
             flag if flag.starts_with("--config=")
                 || flag.starts_with("--enable=")
                 || flag.starts_with("--disable=") => {}
@@ -2861,6 +2869,14 @@ mod tests {
             "--analytics-default-enabled",
             "-c",
             "chatgpt_base_url=\"x\"",
+            "--plugin-mcp-launch-cwd",
+            "unified-computer-use@openai-bundled",
+            "cua_repl",
+            "/home/test/.codex",
+            "--mcp-launch-cwd",
+            "node_repl",
+            "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl",
+            "/home/test/.codex",
         ])));
         assert!(is_app_server_launch(&strings(&["app-server"])));
         assert!(is_app_server_launch(&strings(&["app-server", "proxy"])));
@@ -2869,6 +2885,14 @@ mod tests {
             vec!["exec", "hi"],
             vec!["app-server", "proxy", "--sock", "/custom.sock"],
             vec!["app-server", "--listen", "ws://127.0.0.1:1"],
+            vec!["app-server", "--mcp-launch-cwd", "node_repl", "/bin/node"],
+            vec![
+                "app-server",
+                "--plugin-mcp-launch-cwd",
+                "plugin",
+                "server",
+                "--listen",
+            ],
             vec!["app-server", "generate-json-schema", "--out", "x"],
             vec!["-c"],
         ] {
