@@ -91,7 +91,8 @@ impl Drop for Mcp {
 type Histories = Arc<Mutex<HashMap<String, Vec<Value>>>>;
 
 fn complete(thread: &str, turn: &str, text: &str, status: &str, histories: &Histories) {
-    let turn = json!({"id":turn,"status":status,"items":[{"type":"agentMessage","id":uuid::Uuid::new_v4().to_string(),"text":text,"phase":"final_answer"}],"error":null});
+    let item = json!({"type":"agentMessage","id":uuid::Uuid::new_v4().to_string(),"text":text,"phase":"final_answer"});
+    let turn = json!({"id":turn,"status":status,"items":[item],"error":null});
     let mut history = histories.lock().unwrap();
     let turns = history.entry(thread.into()).or_default();
     if let Some(entry) = turns.iter_mut().find(|entry| entry["id"] == turn["id"]) {
@@ -100,6 +101,9 @@ fn complete(thread: &str, turn: &str, text: &str, status: &str, histories: &Hist
         turns.push(turn.clone());
     }
     drop(history);
+    emit(
+        json!({"method":"item/completed","params":{"threadId":thread,"turnId":turn["id"],"item":item}}),
+    );
     emit(json!({"method":"turn/completed","params":{"threadId":thread,"turn":turn}}));
 }
 
@@ -192,6 +196,12 @@ fn update_settings(thread: &str, params: &Value, effective: &mut HashMap<String,
         return;
     };
     let previous = settings.clone();
+    if let Some(model) = params["collaborationMode"]["settings"]["model"]
+        .as_str()
+        .or_else(|| params["model"].as_str())
+    {
+        settings["model"] = json!(model);
+    }
     for field in [
         "cwd",
         "approvalPolicy",
@@ -433,9 +443,14 @@ fn main() {
                     );
                 }
                 threads
-                    .iter()
+                    .iter_mut()
                     .find(|t| t["id"] == thread_id)
                     .map(|t| {
+                        if method == "thread/resume" && t["modelProvider"] == "claudex-local" {
+                            // Genuine Codex uses its current config default when
+                            // resuming a local-provider thread without a model.
+                            t["model"] = p["model"].as_str().unwrap_or(&default_model).into();
+                        }
                         let mut thread = t.clone();
                         thread["turns"] = json!(
                             histories
@@ -452,9 +467,38 @@ fn main() {
                         result["thread"] = thread;
                         result["model"] = t["model"].clone();
                         result["modelProvider"] = t["modelProvider"].clone();
+                        if p["initialTurnsPage"].is_object() {
+                            result["initialTurnsPage"] = json!({"data":result["thread"]["turns"]});
+                        }
                         result
                     })
                     .ok_or("thread not found")
+            }
+            "thread/turns/list" | "thread/items/list" | "thread/items/read" => {
+                let histories = histories.lock().unwrap();
+                let turns = histories.get(p["threadId"].as_str().unwrap());
+                if method == "thread/turns/list" {
+                    Ok(json!({"data":turns.cloned().unwrap_or_default()}))
+                } else {
+                    let entries: Vec<_> = turns
+                        .into_iter()
+                        .flatten()
+                        .filter(|turn| p["turnId"].is_null() || p["turnId"] == turn["id"])
+                        .flat_map(|turn| {
+                            turn["items"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .map(|item| json!({"turnId":turn["id"],"item":item}))
+                        })
+                        .filter(|entry| {
+                            p["itemIds"]
+                                .as_array()
+                                .is_none_or(|ids| ids.contains(&entry["item"]["id"]))
+                        })
+                        .collect();
+                    Ok(json!({"data":entries}))
+                }
             }
             "turn/interrupt" => match active.get(p["threadId"].as_str().unwrap()) {
                 Some((turn, cancel)) if *turn == p["turnId"] => {
