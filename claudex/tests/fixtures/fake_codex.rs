@@ -196,6 +196,12 @@ fn update_settings(thread: &str, params: &Value, effective: &mut HashMap<String,
         return;
     };
     let previous = settings.clone();
+    if let Some(model) = params["collaborationMode"]["settings"]["model"]
+        .as_str()
+        .or_else(|| params["model"].as_str())
+    {
+        settings["model"] = json!(model);
+    }
     for field in [
         "cwd",
         "approvalPolicy",
@@ -437,9 +443,14 @@ fn main() {
                     );
                 }
                 threads
-                    .iter()
+                    .iter_mut()
                     .find(|t| t["id"] == thread_id)
                     .map(|t| {
+                        if method == "thread/resume" && t["modelProvider"] == "claudex-local" {
+                            // Genuine Codex uses its current config default when
+                            // resuming a local-provider thread without a model.
+                            t["model"] = p["model"].as_str().unwrap_or(&default_model).into();
+                        }
                         let mut thread = t.clone();
                         thread["turns"] = json!(
                             histories

@@ -2,6 +2,8 @@
 use super::*;
 use crate::local_provider::{Config, PROVIDER};
 use crate::translate::normalize_visualization;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::OpenOptionsExt;
 
 pub(super) struct Replacement {
     public_id: String,
@@ -25,6 +27,15 @@ impl Router {
             .is_some_and(|local_provider| local_provider.config.model(id).is_some())
             && !self.local_provider_conflicts.contains(id)
             && self.acp_model_side(id).is_none()
+    }
+
+    fn saved_local_provider_model(&self, thread: &str) -> Option<&str> {
+        self.local_provider
+            .as_ref()?
+            .threads
+            .get(thread)
+            .map(|route| route.model.as_str())
+            .filter(|model| self.local_provider_model(model))
     }
 
     pub(super) fn request_local_provider_models(&mut self) {
@@ -71,11 +82,19 @@ impl Router {
             return Ok(());
         };
         let params = &mut message["params"];
-        let owned = params["threadId"]
-            .as_str()
-            .is_some_and(|id| local_provider.owns(id));
-        let selected = selected_model(params).is_some_and(|model| self.local_provider_model(model));
+        let thread = params["threadId"].as_str();
+        let owned = thread.is_some_and(|id| local_provider.owns(id));
+        let requested = selected_model(params);
+        let selected = requested.is_some_and(|model| self.local_provider_model(model));
         if owned || selected || params["modelProvider"] == PROVIDER {
+            if owned
+                && requested.is_none()
+                && let Some(model) = thread.and_then(|id| self.saved_local_provider_model(id))
+            {
+                // Native Codex can pick its config's GPT default on resume
+                // even though the thread's provider stays local.
+                params["model"] = json!(model);
+            }
             local_provider.config.apply(&local_provider.root, params)?;
         }
         Ok(())
@@ -92,7 +111,7 @@ impl Router {
         if matches!(method, "thread/resume" | "thread/fork")
             && !self.local_provider_checked.contains(thread)
             && !self.fresh.contains_key(thread)
-            && !owned
+            && (!owned || self.saved_local_provider_model(thread).is_none())
         {
             self.block_thread(thread, Block::LocalProvider);
             self.internal_request(
@@ -331,6 +350,17 @@ impl Router {
                 Some("turn/completed") => {
                     normalize_turn_visualizations(&mut message["params"]["turn"])
                 }
+                Some("thread/settings/updated") => {
+                    let params = &message["params"];
+                    if let (Some(thread), Some(model)) = (
+                        params["threadId"].as_str(),
+                        params["threadSettings"]["model"].as_str(),
+                    ) && self.local_provider_model(model)
+                        && let Err(e) = self.remember_local_provider_model(thread, model)
+                    {
+                        note!("Could not save self-hosted model selection: {e:#}");
+                    }
+                }
                 _ => {}
             }
         }
@@ -402,19 +432,7 @@ impl Router {
         if let Ok(result) = &result
             && result["thread"]["modelProvider"] == PROVIDER
         {
-            let native = self
-                .local_provider
-                .as_ref()
-                .unwrap()
-                .native_id(&thread)
-                .to_owned();
-            let model = result["thread"]["model"].as_str().unwrap_or("");
-            if let Err(e) = self
-                .local_provider
-                .as_mut()
-                .unwrap()
-                .remember(&thread, &native, model, PROVIDER)
-            {
+            if let Err(e) = self.remember_local_provider_read(&thread, result) {
                 self.send_client(error(
                     request["id"].clone(),
                     format!("Could not remember self-hosted routing: {e:#}"),
@@ -435,9 +453,6 @@ impl Router {
         ) {
             return;
         }
-        let Some(local_provider) = &mut self.local_provider else {
-            return;
-        };
         let Some(public) = result["thread"]["id"].as_str() else {
             return;
         };
@@ -448,17 +463,95 @@ impl Router {
         if provider != PROVIDER {
             return;
         }
-        let native = local_provider.native_id(public).to_owned();
-        let model = result["model"]
-            .as_str()
-            .or_else(|| result["thread"]["model"].as_str())
-            .or_else(|| selected_model(&forwarded.params))
+        let saved = if forwarded.method == "thread/read" {
+            self.remember_local_provider_read(public, result)
+        } else {
+            let model = [
+                result["model"].as_str(),
+                result["thread"]["model"].as_str(),
+                selected_model(&forwarded.params),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|model| self.local_provider_model(model))
             .unwrap_or("");
-        if let Err(e) = local_provider.remember(public, &native, model, provider) {
+            self.remember_local_provider_model(public, model)
+        };
+        if let Err(e) = saved {
             note!("Could not remember self-hosted chat: {e:#}");
         }
         self.local_provider_checked.insert(public.into());
     }
+
+    fn remember_local_provider_read(&mut self, public: &str, result: &Value) -> Result<()> {
+        let thread = &result["thread"];
+        if let Some(model) = thread["model"]
+            .as_str()
+            .filter(|model| self.local_provider_model(model))
+        {
+            return self.remember_local_provider_model(public, model);
+        }
+        // A previous resume could write the GPT default into both stores.
+        // Turn contexts record the models that actually ran before that resume.
+        let recovered = if self.saved_local_provider_model(public).is_none() {
+            thread["path"].as_str().and_then(|path| {
+                recent_rollout_model(Path::new(path), |model| self.local_provider_model(model))
+            })
+        } else {
+            None
+        };
+        self.remember_local_provider_model(public, recovered.as_deref().unwrap_or(""))
+    }
+
+    fn remember_local_provider_model(&mut self, public: &str, model: &str) -> Result<()> {
+        let model = self.local_provider_model(model).then(|| model.to_owned());
+        if let Some(local_provider) = &mut self.local_provider {
+            let native = local_provider.native_id(public).to_owned();
+            let model = model
+                .as_deref()
+                .unwrap_or_else(|| {
+                    local_provider
+                        .threads
+                        .get(public)
+                        .map_or("", |route| &route.model)
+                })
+                .to_owned();
+            local_provider.remember(public, &native, &model, PROVIDER)?;
+        }
+        Ok(())
+    }
+}
+
+fn recent_rollout_model(path: &Path, accepts: impl Fn(&str) -> bool) -> Option<String> {
+    const MAX_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+    if !path.is_absolute() || path.extension().is_none_or(|ext| ext != "jsonl") {
+        return None;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let offset = metadata.len().saturating_sub(MAX_SCAN_BYTES);
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut data = Vec::new();
+    file.take(MAX_SCAN_BYTES).read_to_end(&mut data).ok()?;
+    for line in data.rsplit(|byte| *byte == b'\n') {
+        let Ok(context) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if context["type"] == "turn_context"
+            && let Some(model) = context["payload"]["model"].as_str()
+            && accepts(model)
+        {
+            return Some(model.to_owned());
+        }
+    }
+    None
 }
 
 fn normalize_turn_visualizations(turn: &mut Value) {
@@ -478,5 +571,30 @@ fn normalize_item_visualizations(item: &mut Value) {
         && text.contains("visualize")
     {
         item["text"] = json!(normalize_visualization(text));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollout_recovery_uses_the_last_self_hosted_turn_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"turn_context\",\"payload\":{\"model\":\"mlx-first\"}}\n",
+                "{\"type\":\"turn_context\",\"payload\":{\"model\":\"mlx-selected\"}}\n",
+                "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-default\"}}\n",
+                "{\"type\":\"event_msg\",\"payload\":{\"model\":\"mlx-never-ran\"}}\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            recent_rollout_model(&path, |model| model.starts_with("mlx-")).as_deref(),
+            Some("mlx-selected")
+        );
     }
 }

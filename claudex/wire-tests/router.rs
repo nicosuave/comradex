@@ -33,7 +33,7 @@ impl MlxFixture {
     async fn enable(facade: &Facade) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let models = ["mlx-test", "mlx-start-fails", "gpt-fake"].map(|id| {
+        let models = ["mlx-test", "mlx-other", "mlx-start-fails", "gpt-fake"].map(|id| {
             json!({
             "id":id,"context_length":32768,"capabilities":["chat","tool_use","streaming"],
             "input_modalities":["text"]})
@@ -3278,7 +3278,7 @@ async fn mlx_picker_and_native_threads_preserve_gpt_claude_and_acp_routes() {
         .map(|model| model["id"].as_str().unwrap())
         .collect();
     scoped_models.sort_unstable();
-    assert_eq!(scoped_models, ["mlx-start-fails", "mlx-test"]);
+    assert_eq!(scoped_models, ["mlx-other", "mlx-start-fails", "mlx-test"]);
     let mlx = desktop
         .thread(json!({"model":"mlx-test","sandbox":"workspace-write","approvalPolicy":"never"}))
         .await;
@@ -3327,6 +3327,51 @@ async fn mlx_picker_and_native_threads_preserve_gpt_claude_and_acp_routes() {
     }
     assert!(desktop.turn(&gpt, "mlx-test", "wrong provider").await["error"].is_object());
     assert!(desktop.turn(&mlx, "gpt-fake", "wrong provider").await["error"].is_object());
+}
+
+#[tokio::test]
+async fn mlx_resume_retains_the_model_across_a_desktop_reconnect() {
+    use claude_codex_server::local_provider::{Integration, PROVIDER};
+    let facade = Facade::start_with_local_acp().await;
+    let _mlx = MlxFixture::enable(&facade).await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    desktop.ok("model/list", json!({})).await;
+    let thread = desktop.thread(json!({"model":"mlx-test"})).await;
+    desktop.turn(&thread, "mlx-test", "first").await;
+    desktop.completed(&thread).await;
+
+    let resumed = desktop
+        .ok(
+            "thread/resume",
+            json!({"threadId":thread,"excludeTurns":true}),
+        )
+        .await;
+    assert_eq!(resumed["model"], "mlx-test");
+    assert_eq!(resumed["thread"]["modelProvider"], PROVIDER);
+    desktop
+        .ok(
+            "thread/settings/update",
+            json!({"threadId":thread,"model":"mlx-other"}),
+        )
+        .await;
+    let routing = Integration::read(facade._state.path()).unwrap().unwrap();
+    assert_eq!(routing.threads[&thread].model, "mlx-other");
+
+    let state_path = facade._state.path().join("local-provider-threads.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    state[&thread]["model"] = json!("gpt-fake-mini");
+    std::fs::write(&state_path, state.to_string()).unwrap();
+    desktop.ok("thread/read", json!({"threadId":thread})).await;
+    let resumed = desktop
+        .ok(
+            "thread/resume",
+            json!({"threadId":thread,"excludeTurns":true}),
+        )
+        .await;
+    assert_eq!(resumed["model"], "mlx-other");
+    let turn = desktop.turn(&thread, "mlx-other", "after resume").await;
+    assert!(turn.get("error").is_none(), "{turn}");
+    desktop.completed(&thread).await;
 }
 
 #[tokio::test]
