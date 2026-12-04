@@ -2372,6 +2372,7 @@ impl Router {
                 && let Ok(result) = &result
             {
                 self.remember_local_provider_result(forwarded, result);
+                self.normalize_local_provider_history(forwarded, &mut message["result"]);
                 if forwarded.method == "initialize" && self.local_provider.is_some() {
                     self.internal_request(
                         Side::Codex,

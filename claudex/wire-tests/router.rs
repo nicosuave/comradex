@@ -3330,6 +3330,88 @@ async fn mlx_picker_and_native_threads_preserve_gpt_claude_and_acp_routes() {
 }
 
 #[tokio::test]
+async fn mlx_visualize_references_render_on_completion_and_history_reads() {
+    let facade = Facade::start_with_local_acp().await;
+    let _mlx = MlxFixture::enable(&facade).await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    desktop.ok("model/list", json!({})).await;
+    let gpt = desktop.thread(json!({"model":"gpt-fake"})).await;
+    let mlx = desktop.thread(json!({"model":"gpt-fake"})).await;
+    desktop
+        .ok(
+            "thread/settings/update",
+            json!({"threadId":mlx,"model":"mlx-test"}),
+        )
+        .await;
+
+    let reference = r#"visualize{"path":"/tmp/pelican-ride.html","mode":"wide"}"#;
+    let example = r#"visualize{"path":"/tmp/example.html"}"#;
+    let payload = r#"{"path":"/tmp/pelican-ride.html","mode":"wide"}"#;
+    let marked = format!("\u{e200}visualize\u{e202}{payload}\u{e201}");
+    let answer = format!("Ready\n\n{reference}\n\n```text\n{example}\n```\n\n{marked}");
+    let expected = format!("Codex: Ready\n\n{marked}\n\n```text\n{example}\n```\n\n{marked}");
+
+    desktop.turn(&mlx, "mlx-test", &answer).await;
+    let turn = desktop.completed(&mlx).await["params"]["turn"].clone();
+    assert_eq!(turn["items"][0]["text"], expected);
+    let item = desktop
+        .until(|message| {
+            message["method"] == "item/completed" && message["params"]["threadId"] == mlx
+        })
+        .await;
+    assert_eq!(item["params"]["item"], turn["items"][0]);
+
+    for (method, params, text_pointer) in [
+        (
+            "thread/read",
+            json!({"threadId":mlx,"includeTurns":true}),
+            "/thread/turns/0/items/0/text",
+        ),
+        (
+            "thread/resume",
+            json!({"threadId":mlx,"initialTurnsPage":{}}),
+            "/initialTurnsPage/data/0/items/0/text",
+        ),
+        (
+            "thread/turns/list",
+            json!({"threadId":mlx}),
+            "/data/0/items/0/text",
+        ),
+        (
+            "thread/items/list",
+            json!({"threadId":mlx}),
+            "/data/0/item/text",
+        ),
+        (
+            "thread/items/read",
+            json!({"threadId":mlx,"turnId":turn["id"],"itemIds":[turn["items"][0]["id"]]}),
+            "/data/0/item/text",
+        ),
+    ] {
+        let reply = desktop.ok(method, params).await;
+        assert_eq!(
+            reply.pointer(text_pointer),
+            Some(&json!(expected)),
+            "{method}"
+        );
+    }
+
+    desktop.turn(&gpt, "gpt-fake", &answer).await;
+    let turn = desktop.completed(&gpt).await;
+    assert_eq!(
+        turn["params"]["turn"]["items"][0]["text"],
+        format!("Codex: {answer}")
+    );
+    let history = desktop
+        .ok("thread/items/list", json!({"threadId":gpt}))
+        .await;
+    assert_eq!(
+        history["data"][0]["item"]["text"],
+        format!("Codex: {answer}")
+    );
+}
+
+#[tokio::test]
 async fn mlx_prewarm_keeps_public_identity_metadata_permissions_and_notifications() {
     use claude_codex_server::local_provider::{Integration, PROVIDER};
     let facade = Facade::start_with_local_acp().await;

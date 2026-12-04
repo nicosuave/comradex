@@ -1,6 +1,7 @@
 //! Self-hosted model selection stays on genuine Codex; facade routing is unchanged.
 use super::*;
 use crate::local_provider::{Config, PROVIDER};
+use crate::translate::normalize_visualization;
 
 pub(super) struct Replacement {
     public_id: String,
@@ -313,8 +314,74 @@ impl Router {
             self.local_provider_notifications.push(message.clone());
             return false;
         }
-        self.local_provider.as_ref().unwrap().to_public(message);
+        let provider = self.local_provider.as_ref().unwrap();
+        provider.to_public(message);
+        if message["params"]["threadId"]
+            .as_str()
+            .is_some_and(|thread| provider.owns(thread))
+        {
+            // Match the facade's behavior: stream text as received, then
+            // repair the complete reference when the Desktop receives the item.
+            match message["method"].as_str() {
+                Some("item/completed") => {
+                    if let Some(item) = message.pointer_mut("/params/item") {
+                        normalize_item_visualizations(item);
+                    }
+                }
+                Some("turn/completed") => {
+                    normalize_turn_visualizations(&mut message["params"]["turn"])
+                }
+                _ => {}
+            }
+        }
         true
+    }
+
+    /// Codex persists the model's original answer. Repair the display copy on
+    /// historical reads too, including the Desktop's paginated history APIs.
+    pub(super) fn normalize_local_provider_history(
+        &self,
+        forwarded: &Forwarded,
+        result: &mut Value,
+    ) {
+        match forwarded.method.as_str() {
+            "thread/read" | "thread/resume" | "thread/fork"
+                if result["thread"]["modelProvider"] == PROVIDER
+                    || result["modelProvider"] == PROVIDER =>
+            {
+                for path in ["/thread/turns", "/initialTurnsPage/data"] {
+                    for turn in result
+                        .pointer_mut(path)
+                        .and_then(Value::as_array_mut)
+                        .into_iter()
+                        .flatten()
+                    {
+                        normalize_turn_visualizations(turn);
+                    }
+                }
+            }
+            "thread/turns/list" | "thread/items/list" | "thread/items/read"
+                if forwarded.params["threadId"].as_str().is_some_and(|thread| {
+                    self.local_provider
+                        .as_ref()
+                        .is_some_and(|provider| provider.owns(thread))
+                }) =>
+            {
+                for entry in result
+                    .get_mut("data")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
+                    if forwarded.method == "thread/turns/list" {
+                        normalize_turn_visualizations(entry);
+                    } else if let Some(item) = entry.get_mut("item") {
+                        normalize_item_visualizations(item);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn local_provider_flush_notifications(&mut self) {
@@ -391,5 +458,25 @@ impl Router {
             note!("Could not remember self-hosted chat: {e:#}");
         }
         self.local_provider_checked.insert(public.into());
+    }
+}
+
+fn normalize_turn_visualizations(turn: &mut Value) {
+    for item in turn
+        .get_mut("items")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        normalize_item_visualizations(item);
+    }
+}
+
+fn normalize_item_visualizations(item: &mut Value) {
+    if item["type"] == "agentMessage"
+        && let Some(text) = item["text"].as_str()
+        && text.contains("visualize")
+    {
+        item["text"] = json!(normalize_visualization(text));
     }
 }
