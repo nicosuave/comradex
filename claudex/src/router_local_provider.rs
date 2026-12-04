@@ -431,15 +431,14 @@ impl Router {
     ) {
         if let Ok(result) = &result
             && result["thread"]["modelProvider"] == PROVIDER
+            && let Err(e) = self.remember_local_provider_read(&thread, result)
         {
-            if let Err(e) = self.remember_local_provider_read(&thread, result) {
-                self.send_client(error(
-                    request["id"].clone(),
-                    format!("Could not remember self-hosted routing: {e:#}"),
-                ));
-                self.unblock_thread(&thread, Block::LocalProvider);
-                return;
-            }
+            self.send_client(error(
+                request["id"].clone(),
+                format!("Could not remember self-hosted routing: {e:#}"),
+            ));
+            self.unblock_thread(&thread, Block::LocalProvider);
+            return;
         }
         self.local_provider_checked.insert(thread.clone());
         self.dispatch(request);
