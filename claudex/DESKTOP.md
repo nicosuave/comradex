@@ -307,7 +307,7 @@ authentication session choice when it adopts a previous installation.
 
 ## Verification and limitations
 
-The protocol is pinned to Codex CLI 0.170.0. It is a supported subset, not complete
+The protocol is pinned to Codex CLI 0.174.0. It is a supported subset, not complete
 feature parity. See [COMPATIBILITY.md](COMPATIBILITY.md) and the
 [desktop integration audit](docs/desktop-integration-audit.md). Native desktop
 pixels/menu interaction have not been automatically verified. Transport/RPC

@@ -93,13 +93,50 @@ fn add(tools: &mut Vec<Tool>, spec: &Value, namespace: Option<&str>) -> RpcResul
     Ok(())
 }
 
-pub fn result_content(result: &Value) -> RpcResult<Value> {
-    if !result["success"].is_boolean() {
-        return Err(RpcError::invalid("Dynamic tool response needs success"));
-    }
-    let items = result["contentItems"]
-        .as_array()
-        .ok_or_else(|| RpcError::invalid("Dynamic tool response needs contentItems"))?;
+pub(crate) struct ToolResult {
+    pub success: bool,
+    pub items: Value,
+    pub mcp: Value,
+}
+
+pub(crate) fn tool_result(result: &Value) -> RpcResult<ToolResult> {
+    let success = result["success"]
+        .as_bool()
+        .ok_or_else(|| RpcError::invalid("Dynamic tool response needs success"))?;
+    let items = match (
+        result.get("contentItems"),
+        result.get("structuredContent"),
+        result.get("errorMessage"),
+    ) {
+        (Some(items), None, None) => items
+            .as_array()
+            .ok_or_else(|| RpcError::invalid("Dynamic tool contentItems must be an array"))?,
+        (None, Some(value), None) => {
+            let mut reply = text_result(value.to_string(), success);
+            // MCP structuredContent is an object. JSON text preserves scalars,
+            // arrays and null too, and gives older MCP consumers the same data.
+            if value.is_object() {
+                reply.mcp["structuredContent"] = value.clone();
+            }
+            return Ok(reply);
+        }
+        (None, None, Some(message)) if !success => {
+            let text = message
+                .as_str()
+                .ok_or_else(|| RpcError::invalid("Dynamic tool errorMessage must be a string"))?;
+            return Ok(text_result(text.to_owned(), false));
+        }
+        (None, None, Some(_)) => {
+            return Err(RpcError::invalid(
+                "Dynamic tool error requires success: false",
+            ));
+        }
+        _ => {
+            return Err(RpcError::invalid(
+                "Expected exactly one of contentItems, structuredContent or errorMessage",
+            ));
+        }
+    };
     let mut content = Vec::new();
     for item in items {
         match item["type"].as_str() {
@@ -137,7 +174,19 @@ pub fn result_content(result: &Value) -> RpcResult<Value> {
             }
         }
     }
-    Ok(json!({"content":content,"isError":result["success"] != true}))
+    Ok(ToolResult {
+        success,
+        items: result["contentItems"].clone(),
+        mcp: json!({"content":content,"isError":!success}),
+    })
+}
+
+pub(crate) fn text_result(text: String, success: bool) -> ToolResult {
+    ToolResult {
+        success,
+        items: json!([{"type":"inputText","text":text}]),
+        mcp: json!({"content":[{"type":"text","text":text}],"isError":!success}),
+    }
 }
 
 pub fn failure(message: &str) -> Value {

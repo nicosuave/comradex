@@ -20,8 +20,7 @@ const DEADLINE: Duration = Duration::from_secs(15);
 fn schemas() -> &'static HashMap<String, jsonschema::Validator> {
     static SCHEMAS: OnceLock<HashMap<String, jsonschema::Validator>> = OnceLock::new();
     SCHEMAS.get_or_init(|| {
-        let root: Value =
-            serde_json::from_str(include_str!("../protocol/codex-0.170.0.json")).unwrap();
+        let root: Value = serde_json::from_str(claude_codex_server::protocol::SCHEMA).unwrap();
         let mut validators = HashMap::new();
         for name in [
             "InitializeResponse",
@@ -1032,11 +1031,57 @@ async fn desktop_dynamic_tools_roundtrip_and_survive_restart() {
             json!({"threadId":thread,"personality":"none"}),
         )
         .await;
-    for reply in [
-        json!({"result":{"success":true,"contentItems":[{"type":"inputText","text":"desktop result"}]}}),
-        json!({"result":{"success":false,"contentItems":[{"type":"inputText","text":"declined"}]}}),
-        json!({"error":{"code":-32603,"message":"client unavailable"}}),
-        json!({"result":{"success":true,"contentItems":[{"type":"bogus"}]}}),
+    for (reply, success, display) in [
+        (
+            json!({"result":{"success":true,"contentItems":[{"type":"inputText","text":"desktop result"}]}}),
+            true,
+            "desktop result",
+        ),
+        (
+            json!({"result":{"success":false,"contentItems":[{"type":"inputText","text":"declined"}]}}),
+            false,
+            "declined",
+        ),
+        (
+            json!({"result":{"success":true,"structuredContent":{"count":3}}}),
+            true,
+            r#"{"count":3}"#,
+        ),
+        (
+            json!({"result":{"success":true,"structuredContent":null}}),
+            true,
+            "null",
+        ),
+        (
+            json!({"result":{"success":false,"structuredContent":[1,2]}}),
+            false,
+            "[1,2]",
+        ),
+        (
+            json!({"result":{"success":false,"errorMessage":"client cannot run the tool"}}),
+            false,
+            "client cannot run the tool",
+        ),
+        (
+            json!({"result":{"success":true,"errorMessage":"invalid success"}}),
+            false,
+            "Dynamic tool error requires success: false",
+        ),
+        (
+            json!({"result":{"success":false,"structuredContent":null,"contentItems":[]}}),
+            false,
+            "Expected exactly one of contentItems, structuredContent or errorMessage",
+        ),
+        (
+            json!({"error":{"code":-32603,"message":"client unavailable"}}),
+            false,
+            "client unavailable",
+        ),
+        (
+            json!({"result":{"success":true,"contentItems":[{"type":"bogus"}]}}),
+            false,
+            "Unsupported dynamic tool response content",
+        ),
     ] {
         let turn = client.start(&thread, "desktop-tool").await;
         let call = client
@@ -1045,6 +1090,7 @@ async fn desktop_dynamic_tools_roundtrip_and_survive_restart() {
         assert_eq!(call["params"]["namespace"], "desktop");
         assert_eq!(call["params"]["tool"], "echo");
         assert_eq!(call["params"]["arguments"], json!({"value":"from Claude"}));
+        assert_eq!(call["params"]["supportedResultFormat"], "structuredContent");
         let mut response = reply.clone();
         response["id"] = call["id"].clone();
         client.send(response).await;
@@ -1056,9 +1102,8 @@ async fn desktop_dynamic_tools_roundtrip_and_survive_restart() {
             .collect();
         assert_eq!(dynamic.len(), 1);
         assert_eq!(dynamic[0]["id"], call["params"]["callId"]);
-        let success = reply["result"]["success"] == true
-            && reply["result"]["contentItems"][0]["type"] == "inputText";
         assert_eq!(dynamic[0]["success"], success);
+        assert_eq!(dynamic[0]["contentItems"][0]["text"], display);
         assert_eq!(
             dynamic[0]["status"],
             if success { "completed" } else { "failed" }
@@ -1069,6 +1114,12 @@ async fn desktop_dynamic_tools_roundtrip_and_survive_restart() {
         let returned: Value = serde_json::from_str(text).unwrap();
         assert_eq!(returned["result"]["isError"], !success);
         assert_eq!(returned["result"]["content"][0]["type"], "text");
+        assert_eq!(returned["result"]["content"][0]["text"], display);
+        if let Some(object) = reply["result"]["structuredContent"].as_object() {
+            assert_eq!(returned["result"]["structuredContent"], json!(object));
+        } else {
+            assert!(returned["result"].get("structuredContent").is_none());
+        }
     }
     for prompt in ["desktop-invalid", "desktop-unknown"] {
         let turn = client.start(&thread, prompt).await;

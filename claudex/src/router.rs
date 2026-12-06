@@ -58,6 +58,8 @@ const CLAUDE_LIST_FILTERS: &[&str] = &[
     "ancestorThreadId",
     "attachedToThreadId",
     "includeAttachedThreads",
+    "includedThreadIds",
+    "excludedThreadIds",
 ];
 
 /// Codex app (connector) methods. A chat's `threadId` only selects Codex's
@@ -96,6 +98,8 @@ macro_rules! note {
 mod agents;
 #[path = "router_local_provider.rs"]
 mod local_provider;
+#[path = "router_search.rs"]
+mod search;
 
 /// Whether `args` (everything after the codex executable) is the desktop's
 /// stdio app-server launch. Anything else runs genuine Codex unchanged.
@@ -293,6 +297,7 @@ enum Continuation {
         merge: u64,
         side: Side,
     },
+    Search(u64),
     Delegation {
         side: Side,
         step: agents::Step,
@@ -402,6 +407,7 @@ pub struct Router {
     next_internal: u64,
     known_claude_models: HashSet<String>,
     merges: HashMap<u64, Merge>,
+    searches: HashMap<u64, search::Search>,
     next_merge: u64,
     /// Client requests waiting for a routing fact, in arrival order.
     queue: VecDeque<Value>,
@@ -1006,6 +1012,21 @@ fn claude_list_query(params: &Value, cursor: Option<Value>) -> Value {
     query
 }
 
+fn filter_thread_ids(params: &Value, rows: &mut Vec<Value>) {
+    let included = crate::protocol::thread_id_filter(params, "includedThreadIds")
+        .expect("validated thread list");
+    let excluded = crate::protocol::thread_id_filter(params, "excludedThreadIds")
+        .expect("validated thread list");
+    if included.is_some() || excluded.is_some() {
+        rows.retain(|row| {
+            list_thread(row)["id"].as_str().is_some_and(|id| {
+                included.as_ref().is_none_or(|ids| ids.contains(id))
+                    && excluded.as_ref().is_none_or(|ids| !ids.contains(id))
+            })
+        });
+    }
+}
+
 impl Router {
     fn new(
         client: mpsc::Sender<Value>,
@@ -1041,6 +1062,7 @@ impl Router {
             next_internal: 1,
             known_claude_models: HashSet::new(),
             merges: HashMap::new(),
+            searches: HashMap::new(),
             next_merge: 1,
             queue: VecDeque::new(),
             blocked: None,
@@ -1457,6 +1479,12 @@ impl Router {
             self.client_response(message);
             return;
         }
+        if message["method"] == "thread/search/stream/cancel"
+            && self.search_key(&message["params"]["requestId"]).is_some()
+        {
+            self.cancel_search(&message);
+            return;
+        }
         if self.must_wait(&message, &self.queue) {
             self.queue.push_back(message);
         } else {
@@ -1500,6 +1528,14 @@ impl Router {
             return;
         };
         let params = message["params"].clone();
+        if method == "thread/list" && !self.facades.is_empty() {
+            for field in ["includedThreadIds", "excludedThreadIds"] {
+                if let Err(error) = crate::protocol::thread_id_filter(&params, field) {
+                    self.send_client(error.response(id));
+                    return;
+                }
+            }
+        }
         if matches!(method.as_str(), "thread/list" | "thread/search")
             && self.local_provider.is_some()
             && params["modelProviders"].is_null()
@@ -1566,14 +1602,22 @@ impl Router {
             "thread/attachmentOwner/list" if !self.available_facades().is_empty() => {
                 self.start_merge(id, MergeKind::Owners, params);
             }
-            "thread/list" | "thread/search" if !self.available_facades().is_empty() => {
-                self.start_merge(
-                    id,
-                    MergeKind::Threads {
-                        search: method == "thread/search",
-                    },
-                    params,
-                );
+            "thread/search/stream"
+                if !self.facades.is_empty() || search::is_merged_cursor(&params["cursor"]) =>
+            {
+                self.start_search(id, params);
+            }
+            "thread/search/stream/cancel" if !self.facades.is_empty() => {
+                self.cancel_search(&message);
+            }
+            "thread/list"
+                if !self.available_facades().is_empty()
+                    || (!self.facades.is_empty() && params["includedThreadIds"].is_array()) =>
+            {
+                self.start_merge(id, MergeKind::Threads { search: false }, params);
+            }
+            "thread/search" if !self.available_facades().is_empty() => {
+                self.start_merge(id, MergeKind::Threads { search: true }, params);
             }
             "thread/sample/cancel" => {
                 // A cancel names only the sample's request id, which tells
@@ -2232,6 +2276,14 @@ impl Router {
                 }
                 result["data"] = json!(merged);
                 self.decorate_agent_listing(&state.params, &mut result);
+                if !search {
+                    filter_thread_ids(&state.params, result["data"].as_array_mut().unwrap());
+                    if agents::shared_listing(&state.params)
+                        && let Err(failure) = agents::paginate_listing(&state.params, &mut result)
+                    {
+                        return error(state.client_id, failure.to_string());
+                    }
+                }
                 if search {
                     for entry in result["data"].as_array_mut().unwrap() {
                         if !entry["thread"].is_object() {
@@ -2244,11 +2296,18 @@ impl Router {
                         }
                     }
                 }
-                if !search
-                    && agents::shared_listing(&state.params)
-                    && let Err(failure) = agents::paginate_listing(&state.params, &mut result)
-                {
-                    return error(state.client_id, failure.to_string());
+                if result["readStates"].is_object() {
+                    let visible: HashSet<_> = result["data"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|row| list_thread(row)["id"].as_str())
+                        .map(str::to_owned)
+                        .collect();
+                    result["readStates"]
+                        .as_object_mut()
+                        .unwrap()
+                        .retain(|id, _| visible.contains(id));
                 }
                 if !last_page {
                     let boundary = end.or(state.boundary);
@@ -2267,6 +2326,9 @@ impl Router {
             self.refresh_local_provider_routing();
         }
         if side == Side::Codex && !self.local_provider_incoming(&mut message) {
+            return;
+        }
+        if self.search_notification(side, &message) {
             return;
         }
         let method = message["method"].as_str().map(str::to_owned);
@@ -2758,6 +2820,7 @@ impl Router {
                 self.unblock(Block::DefaultModel);
             }
             Continuation::Merge { merge, side } => self.merge_part(merge, side, result),
+            Continuation::Search(key) => self.search_response(key, side, result),
             Continuation::Delegation { side, step } => self.agent_continue(side, step, result),
         }
     }

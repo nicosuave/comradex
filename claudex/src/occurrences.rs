@@ -186,24 +186,51 @@ fn occurrence(
     matched: Range<usize>,
     turn_cursor: String,
 ) -> Value {
-    let start = char_start_before(text, matched.start, SNIPPET_CONTEXT_BEFORE_CHARS);
-    let end = char_end_after(text, matched.end, SNIPPET_CONTEXT_AFTER_CHARS);
-    let leading_ellipsis = start > 0;
-    let mut snippet = String::new();
-    if leading_ellipsis {
-        snippet.push_str("... ");
-    }
-    snippet.push_str(&text[start..end]);
-    if end < text.len() {
-        snippet.push_str(" ...");
-    }
+    let (snippet, start) = snippet(text, &matched);
     // The match range counts UTF-16 code units, as the desktop indexes strings.
-    let ellipsis = if leading_ellipsis { "... ".len() } else { 0 };
+    let ellipsis = if start > 0 { "... ".len() } else { 0 };
     let match_start = ellipsis + utf16_len(&text[start..matched.start]);
     let match_end = match_start + utf16_len(&text[matched]);
     json!({"turnId": turn_id, "itemId": item_id, "snippet": snippet,
         "snippetMatchRange": {"start": match_start, "end": match_end},
         "turnCursor": turn_cursor})
+}
+
+fn snippet(text: &str, matched: &Range<usize>) -> (String, usize) {
+    let start = char_start_before(text, matched.start, SNIPPET_CONTEXT_BEFORE_CHARS);
+    let end = char_end_after(text, matched.end, SNIPPET_CONTEXT_AFTER_CHARS);
+    let mut excerpt = String::new();
+    if start > 0 {
+        excerpt.push_str("... ");
+    }
+    excerpt.push_str(&text[start..end]);
+    if end < text.len() {
+        excerpt.push_str(" ...");
+    }
+    (excerpt, start)
+}
+
+pub(crate) fn thread_snippet(thread: &Value, turns: &[Value], needle: &str) -> Option<String> {
+    let find = |text: &str| {
+        if !text.to_lowercase().contains(needle) {
+            return None;
+        }
+        find_ranges(text, needle)
+            .into_iter()
+            .next()
+            .map(|matched| snippet(text, &matched).0)
+    };
+    ["name", "preview"]
+        .into_iter()
+        .filter_map(|field| thread[field].as_str())
+        .find_map(find)
+        .or_else(|| {
+            turns
+                .iter()
+                .flat_map(candidates)
+                .filter_map(searchable_text)
+                .find_map(|text| find(&text))
+        })
 }
 
 fn utf16_len(text: &str) -> usize {

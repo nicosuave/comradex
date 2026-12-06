@@ -2021,7 +2021,13 @@ impl Server {
                 );
                 Ok(Some(json!({"readState": read_state})))
             }
-            "thread/list" => self.list_threads(p).map(Some),
+            "thread/list" => self.list_threads(p, false).map(Some),
+            "thread/search" => {
+                if !self.connections[&client].experimental {
+                    return Err(RpcError::invalid("thread/search requires experimentalApi"));
+                }
+                self.list_threads(p, true).map(Some)
+            }
             "thread/loaded/list" => {
                 supported_fields(p, &["cursor", "limit"])?;
                 let mut ids: Vec<Value> = self.loaded.iter().map(|id| json!(id)).collect();
@@ -2909,7 +2915,7 @@ impl Server {
         }
     }
 
-    fn list_threads(&self, p: &Value) -> RpcResult<Value> {
+    fn list_threads(&self, p: &Value, search_history: bool) -> RpcResult<Value> {
         supported_fields(
             p,
             &[
@@ -2927,23 +2933,24 @@ impl Server {
                 "ancestorThreadId",
                 "parentThreadId",
                 "sectionId",
+                "includedThreadIds",
                 "excludedThreadIds",
                 "attachedToThreadId",
                 "includeAttachedThreads",
                 "currentAccountOnly",
             ],
         )?;
-        let excluded = match &p["excludedThreadIds"] {
-            Value::Null => vec![],
-            Value::Array(ids) if ids.len() <= 100 && ids.iter().all(Value::is_string) => {
-                ids.clone()
-            }
-            _ => {
-                return Err(RpcError::invalid(
-                    "excludedThreadIds must list at most 100 thread ids",
-                ));
-            }
-        };
+        let included = protocol::thread_id_filter(p, "includedThreadIds")?;
+        let excluded = protocol::thread_id_filter(p, "excludedThreadIds")?.unwrap_or_default();
+        let search_term = p["searchTerm"].as_str();
+        let needle =
+            search_term.map(|term| if search_history { term.trim() } else { term }.to_lowercase());
+        if search_history && needle.as_ref().is_none_or(String::is_empty) {
+            return Err(RpcError::new(
+                -32600,
+                "thread/search requires a non-empty searchTerm",
+            ));
+        }
         let include_attached = p["includeAttachedThreads"] == true;
         if include_attached
             && p["searchTerm"]
@@ -3002,7 +3009,8 @@ impl Server {
                 related
                     && source
                     && attached
-                    && !excluded.contains(&r.thread["id"])
+                    && included.as_ref().is_none_or(|ids| ids.contains(r.id()))
+                    && !excluded.contains(r.id())
                     && r.archived == p["archived"].as_bool().unwrap_or(false)
                     && !r.ephemeral()
                     && p.get("projectId")
@@ -3018,13 +3026,13 @@ impl Server {
                         || p["cwd"]
                             .as_array()
                             .is_some_and(|v| v.contains(&r.thread["cwd"])))
-                    && p["searchTerm"].as_str().is_none_or(|s| {
+                    && (search_history || needle.as_deref().is_none_or(|needle| {
                         r.thread["name"]
                             .as_str()
                             .unwrap_or_else(|| r.thread["preview"].as_str().unwrap_or(""))
                             .to_lowercase()
-                            .contains(&s.to_lowercase())
-                    })
+                            .contains(needle)
+                    }))
             })
             .collect();
         records.sort_by_key(|r| {
@@ -3037,9 +3045,24 @@ impl Server {
             };
             (value, r.id().to_owned())
         });
+        if search_history {
+            let needle = needle.as_deref().expect("non-empty search term");
+            let results = records
+                .into_iter()
+                .filter_map(|record| {
+                    let snippet =
+                        crate::occurrences::thread_snippet(&record.thread, &record.turns, needle)?;
+                    let thread = record.view(false, self.loaded.contains(record.id()));
+                    Some(json!({"thread":thread,"snippet":snippet}))
+                })
+                .collect();
+            let mut params = p.clone();
+            params["limit"] = json!(p["limit"].as_u64().unwrap_or(25).clamp(1, 100));
+            return page(results, &params, true, "thread-search");
+        }
         let threads = records
             .into_iter()
-            .map(|r| r.view(false, self.loaded.contains(r.id())))
+            .map(|record| record.view(false, self.loaded.contains(record.id())))
             .collect();
         // Timestamps default to newest first; section positions to first placed.
         let mut result = page(threads, p, sort_key.is_some(), "threads")?;
@@ -4830,7 +4853,8 @@ impl Server {
         let pending_id = format!("tool-{}", protocol::id());
         let request = json!({"id":pending_id,"method":"item/tool/call",
             "params":{"threadId":id,"turnId":turn_id,"callId":call_id,
-                "namespace":tool.namespace,"tool":tool.name,"arguments":arguments}});
+                "namespace":tool.namespace,"tool":tool.name,"arguments":arguments,
+                "supportedResultFormat":"structuredContent"}});
         let pending = Pending {
             owner,
             request,
@@ -4856,14 +4880,8 @@ impl Server {
 
     fn complete_dynamic(&mut self, rpc_id: &str, mut pending: Pending, result: Value) {
         let dynamic = pending.dynamic.take().unwrap();
-        let (result, content) = match crate::dynamic_tools::result_content(&result) {
-            Ok(content) => (result, content),
-            Err(error) => {
-                let result = crate::dynamic_tools::failure(&error.to_string());
-                let content = crate::dynamic_tools::result_content(&result).unwrap();
-                (result, content)
-            }
-        };
+        let result = crate::dynamic_tools::tool_result(&result)
+            .unwrap_or_else(|error| crate::dynamic_tools::text_result(error.to_string(), false));
         if let Some(active) = self
             .active
             .get(&pending.thread_id)
@@ -4871,17 +4889,17 @@ impl Server {
         {
             let _ = active.control.try_send(Control::Reply(control_reply(
                 &pending.claude_request_id,
-                json!({"mcp_response":{"jsonrpc":"2.0","id":dynamic.message_id,"result":content}}),
+                json!({"mcp_response":{"jsonrpc":"2.0","id":dynamic.message_id,"result":result.mcp}}),
             )));
         }
         let mut item = dynamic.item;
-        item["status"] = json!(if result["success"] == true {
+        item["status"] = json!(if result.success {
             "completed"
         } else {
             "failed"
         });
-        item["success"] = result["success"].clone();
-        item["contentItems"] = result["contentItems"].clone();
+        item["success"] = json!(result.success);
+        item["contentItems"] = result.items;
         item["durationMs"] = json!(now_ms().saturating_sub(dynamic.started_ms));
         self.translated(&pending.thread_id, vec![notification("item/completed", json!({
             "threadId":pending.thread_id,"turnId":pending.turn_id,"item":item,"completedAtMs":now_ms()}))]);
@@ -5687,6 +5705,7 @@ fn page(mut items: Vec<Value>, p: &Value, default_desc: bool, scope: &str) -> Rp
     let key = |item: &Value| -> String {
         item.as_str()
             .or_else(|| item["id"].as_str())
+            .or_else(|| item["thread"]["id"].as_str())
             .or_else(|| item["item"]["id"].as_str())
             .unwrap_or("")
             .to_owned()
