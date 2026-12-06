@@ -255,7 +255,7 @@ impl Desktop {
         codex: &str,
         deadline: Duration,
     ) -> Self {
-        Self::connect_router(socket, seeded_codex_threads, codex, deadline, false).await
+        Self::connect_router(socket, seeded_codex_threads, codex, deadline, false, &[]).await
     }
 
     async fn connect_router(
@@ -264,6 +264,7 @@ impl Desktop {
         codex: &str,
         deadline: Duration,
         hosted: bool,
+        opt_out: &[&str],
     ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_comradex"));
         command.arg(if hosted { "--hosted" } else { "desktop" });
@@ -284,10 +285,10 @@ impl Desktop {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        Self::initialize(child, deadline).await
+        Self::initialize(child, deadline, opt_out).await
     }
 
-    async fn initialize(mut child: Child, deadline: Duration) -> Self {
+    async fn initialize(mut child: Child, deadline: Duration, opt_out: &[&str]) -> Self {
         let mut desktop = Self {
             input: child.stdin.take().unwrap(),
             output: BufReader::new(child.stdout.take().unwrap()).lines(),
@@ -300,7 +301,7 @@ impl Desktop {
             .ok(
                 "initialize",
                 json!({"clientInfo":{"name":"codex_desktop","version":"1"},
-                    "capabilities":{"experimentalApi":true}}),
+                    "capabilities":{"experimentalApi":true,"optOutNotificationMethods":opt_out}}),
             )
             .await;
         assert!(
@@ -455,7 +456,7 @@ async fn seed_dedicated_acp(
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let mut legacy = Desktop::initialize(child, DEADLINE).await;
+    let mut legacy = Desktop::initialize(child, DEADLINE, &[]).await;
     let thread = legacy
         .thread(json!({"model":"fake-a", "cwd":root, "sandbox":"danger-full-access"}))
         .await;
@@ -626,7 +627,7 @@ async fn one_daemon_serves_the_relay_facades_and_desktop_router() {
             .pid(),
         daemon.id().map(|id| id as _)
     );
-    let mut desktop = Desktop::connect_router(&facade, 0, codex, DEADLINE, true).await;
+    let mut desktop = Desktop::connect_router(&facade, 0, codex, DEADLINE, true, &[]).await;
     let pid = desktop._child.id().unwrap();
     let process = Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "comm="])
@@ -741,7 +742,7 @@ async fn one_daemon_serves_the_relay_facades_and_desktop_router() {
     );
     assert!(!facade.exists() && !acp.exists() && !host.exists());
     assert!(legacy_sockets.into_iter().all(|socket| !socket.exists()));
-    let mut fallback = Desktop::connect_router(&facade, 0, codex, DEADLINE, true).await;
+    let mut fallback = Desktop::connect_router(&facade, 0, codex, DEADLINE, true, &[]).await;
     let models = fallback.ok("model/list", json!({})).await;
     assert!(
         models["data"]
@@ -3375,6 +3376,52 @@ async fn mlx_resume_retains_the_model_across_a_desktop_reconnect() {
 }
 
 #[tokio::test]
+async fn mlx_settings_update_persists_model_with_notifications_disabled() {
+    use claude_codex_server::local_provider::Integration;
+    let facade = Facade::start_with_local_acp().await;
+    let _mlx = MlxFixture::enable(&facade).await;
+    let mut desktop = Desktop::connect_router(
+        &facade.socket,
+        0,
+        env!("CARGO_BIN_EXE_fake-codex"),
+        DEADLINE,
+        false,
+        &["thread/settings/updated"],
+    )
+    .await;
+    desktop.ok("model/list", json!({})).await;
+    let thread = desktop.thread(json!({"model":"mlx-test"})).await;
+    desktop.turn(&thread, "mlx-test", "first").await;
+    desktop.completed(&thread).await;
+
+    desktop
+        .ok(
+            "thread/settings/update",
+            json!({"threadId":thread,"model":"mlx-other"}),
+        )
+        .await;
+    let rejected = desktop
+        .call(
+            "thread/settings/update",
+            json!({"threadId":thread,"model":"mlx-start-fails"}),
+        )
+        .await;
+    assert_eq!(rejected["error"]["message"], "fixture refused MLX settings");
+    assert!(desktop.history.iter().all(|message| {
+        message["method"] != "thread/settings/updated" || message["params"]["threadId"] != thread
+    }));
+    let routing = Integration::read(facade._state.path()).unwrap().unwrap();
+    assert_eq!(routing.threads[&thread].model, "mlx-other");
+    let resumed = desktop
+        .ok(
+            "thread/resume",
+            json!({"threadId":thread,"excludeTurns":true}),
+        )
+        .await;
+    assert_eq!(resumed["model"], "mlx-other");
+}
+
+#[tokio::test]
 async fn mlx_visualize_references_render_on_completion_and_history_reads() {
     let facade = Facade::start_with_local_acp().await;
     let _mlx = MlxFixture::enable(&facade).await;
@@ -3432,6 +3479,11 @@ async fn mlx_visualize_references_render_on_completion_and_history_reads() {
             json!({"threadId":mlx,"turnId":turn["id"],"itemIds":[turn["items"][0]["id"]]}),
             "/data/0/item/text",
         ),
+        (
+            "thread/timeline/list",
+            json!({"threadId":mlx}),
+            "/data/1/item/text",
+        ),
     ] {
         let reply = desktop.ok(method, params).await;
         assert_eq!(
@@ -3454,6 +3506,15 @@ async fn mlx_visualize_references_render_on_completion_and_history_reads() {
         history["data"][0]["item"]["text"],
         format!("Codex: {answer}")
     );
+    let timeline = desktop
+        .ok("thread/timeline/list", json!({"threadId":gpt}))
+        .await;
+    assert_eq!(timeline["data"][0]["type"], "turnStarted");
+    assert_eq!(
+        timeline["data"][1]["item"]["text"],
+        format!("Codex: {answer}")
+    );
+    assert_eq!(timeline["data"][2]["type"], "turnCompleted");
 }
 
 #[tokio::test]

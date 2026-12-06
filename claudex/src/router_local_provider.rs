@@ -2,7 +2,8 @@
 use super::*;
 use crate::local_provider::{Config, PROVIDER};
 use crate::translate::normalize_visualization;
-use std::io::{Read, Seek, SeekFrom};
+use serde::Deserialize;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
 
 pub(super) struct Replacement {
@@ -390,7 +391,10 @@ impl Router {
                     }
                 }
             }
-            "thread/turns/list" | "thread/items/list" | "thread/items/read"
+            "thread/turns/list"
+            | "thread/items/list"
+            | "thread/items/read"
+            | "thread/timeline/list"
                 if forwarded.params["threadId"].as_str().is_some_and(|thread| {
                     self.local_provider
                         .as_ref()
@@ -403,10 +407,14 @@ impl Router {
                     .into_iter()
                     .flatten()
                 {
-                    if forwarded.method == "thread/turns/list" {
-                        normalize_turn_visualizations(entry);
-                    } else if let Some(item) = entry.get_mut("item") {
-                        normalize_item_visualizations(item);
+                    match forwarded.method.as_str() {
+                        "thread/turns/list" => normalize_turn_visualizations(entry),
+                        "thread/timeline/list" if entry["type"] != "item" => {}
+                        _ => {
+                            if let Some(item) = entry.get_mut("item") {
+                                normalize_item_visualizations(item);
+                            }
+                        }
                     }
                 }
             }
@@ -446,6 +454,23 @@ impl Router {
     }
 
     pub(super) fn remember_local_provider_result(&mut self, forwarded: &Forwarded, result: &Value) {
+        if forwarded.method == "thread/settings/update" {
+            // The success response is empty, and the client can opt out of the
+            // notification. Persist the model from the successful request.
+            if let (Some(thread), Some(model)) = (
+                forwarded.params["threadId"].as_str(),
+                selected_model(&forwarded.params),
+            ) && self
+                .local_provider
+                .as_ref()
+                .is_some_and(|provider| provider.owns(thread))
+                && self.local_provider_model(model)
+                && let Err(e) = self.remember_local_provider_model(thread, model)
+            {
+                note!("Could not save self-hosted model selection: {e:#}");
+            }
+            return;
+        }
         if !matches!(
             forwarded.method.as_str(),
             "thread/start" | "thread/resume" | "thread/fork" | "thread/read"
@@ -521,8 +546,20 @@ impl Router {
     }
 }
 
+#[derive(Deserialize)]
+struct RolloutContext {
+    #[serde(rename = "type")]
+    kind: String,
+    payload: RolloutContextPayload,
+}
+
+#[derive(Deserialize)]
+struct RolloutContextPayload {
+    model: String,
+}
+
 fn recent_rollout_model(path: &Path, accepts: impl Fn(&str) -> bool) -> Option<String> {
-    const MAX_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+    const BLOCK_SIZE: usize = 64 * 1024;
     if !path.is_absolute() || path.extension().is_none_or(|ext| ext != "jsonl") {
         return None;
     }
@@ -535,20 +572,47 @@ fn recent_rollout_model(path: &Path, accepts: impl Fn(&str) -> bool) -> Option<S
     if !metadata.is_file() {
         return None;
     }
-    let offset = metadata.len().saturating_sub(MAX_SCAN_BYTES);
-    file.seek(SeekFrom::Start(offset)).ok()?;
-    let mut data = Vec::new();
-    file.take(MAX_SCAN_BYTES).read_to_end(&mut data).ok()?;
-    for line in data.rsplit(|byte| *byte == b'\n') {
-        let Ok(context) = serde_json::from_slice::<Value>(line) else {
-            continue;
-        };
-        if context["type"] == "turn_context"
-            && let Some(model) = context["payload"]["model"].as_str()
-            && accepts(model)
-        {
-            return Some(model.to_owned());
+    let mut block = vec![0; BLOCK_SIZE];
+    let mut block_end = metadata.len();
+    let mut record_end = block_end;
+    while block_end > 0 {
+        let block_start = block_end.saturating_sub(BLOCK_SIZE as u64);
+        let bytes = &mut block[..(block_end - block_start) as usize];
+        file.seek(SeekFrom::Start(block_start)).ok()?;
+        file.read_exact(bytes).ok()?;
+        let starts = bytes
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, byte)| **byte == b'\n')
+            .map(|(index, _)| block_start + index as u64 + 1)
+            .chain((block_start == 0).then_some(0));
+        for record_start in starts {
+            if record_start < record_end {
+                let context = if record_end <= block_end {
+                    serde_json::from_slice::<RolloutContext>(
+                        &bytes[(record_start - block_start) as usize
+                            ..(record_end - block_start) as usize],
+                    )
+                } else {
+                    // Stream records that cross blocks. Deserialize only the
+                    // type and model so large tool output and instructions
+                    // can be skipped without buffering the whole record.
+                    file.seek(SeekFrom::Start(record_start)).ok()?;
+                    serde_json::from_reader(BufReader::new(
+                        (&mut file).take(record_end - record_start),
+                    ))
+                };
+                if let Ok(context) = context
+                    && context.kind == "turn_context"
+                    && accepts(&context.payload.model)
+                {
+                    return Some(context.payload.model);
+                }
+            }
+            record_end = record_start.saturating_sub(1);
         }
+        block_end = block_start;
     }
     None
 }
@@ -576,6 +640,7 @@ fn normalize_item_visualizations(item: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn rollout_recovery_uses_the_last_self_hosted_turn_context() {
@@ -591,6 +656,38 @@ mod tests {
             ),
         )
         .unwrap();
+        assert_eq!(
+            recent_rollout_model(&path, |model| model.starts_with("mlx-")).as_deref(),
+            Some("mlx-selected")
+        );
+    }
+
+    #[test]
+    fn rollout_recovery_reads_large_records_and_searches_past_the_recent_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let mut file = std::fs::File::create(&path).unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"turn_context","payload":{"model":"mlx-first"}})
+        )
+        .unwrap();
+        let large_field = [b'x'; 64 * 1024];
+        for (kind, model) in [
+            ("turn_context", "mlx-selected"),
+            ("event_msg", "mlx-ignored"),
+        ] {
+            write!(file, "{{\"type\":\"{kind}\",\"payload\":{{\"output\":\"").unwrap();
+            for _ in 0..129 {
+                file.write_all(&large_field).unwrap();
+            }
+            writeln!(file, "\",\"model\":\"{model}\"}}}}").unwrap();
+        }
+        // An incomplete last write should not obscure the accepted context.
+        write!(file, "{{\"type\":\"turn_context\",\"payload\":").unwrap();
+        drop(file);
+
         assert_eq!(
             recent_rollout_model(&path, |model| model.starts_with("mlx-")).as_deref(),
             Some("mlx-selected")
