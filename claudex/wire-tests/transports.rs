@@ -43,6 +43,85 @@ fn initialize() -> Value {
     json!({"id":"hello","method":"initialize","params":{"clientInfo":{"name":"transport-tests","version":"1"}}})
 }
 
+#[test]
+fn pending_history_search_leaves_the_facade_free_to_serve_requests() {
+    use claude_codex_server::{
+        backend::BackendConfig,
+        server::{Event, Server, ServerConfig},
+        store::{Record, Settings, Store},
+    };
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            let mut record = Record::new(
+                Settings::new(dir.path().into(), "opus".into()),
+                store.threads_dir(), &json!({}), "wire-test",
+            );
+            record.thread["name"] = json!("original title");
+            store.save(&record).unwrap();
+            let config = ServerConfig {
+                backend: BackendConfig {
+                    executable: env!("CARGO_BIN_EXE_fake-claude").into(),
+                    extra_args: vec![],
+                    initialize_timeout: Duration::from_secs(3),
+                    protocol: Default::default(),
+                },
+                default_cwd: dir.path().into(),
+                default_model: "opus".into(),
+                approval_timeout: Duration::from_secs(3),
+                idle_session_timeout: Duration::ZERO,
+                max_idle_sessions: 0, reviewer: None, path: None, codex_plugins: None,
+            };
+            let (events, rx) = mpsc::channel(16);
+            let server = Server::new(config, store, events.clone()).unwrap();
+            let actor = tokio::spawn(server.run(rx));
+            let (output, mut replies) = mpsc::channel(16);
+            events.send(Event::Connected { id: 1, output, cancel: CancellationToken::new() }).await.unwrap();
+            // With the only worker occupied, response order is deterministic
+            // regardless of how fast the machine can search this fixture.
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let worker = tokio::task::spawn_blocking(move || { let _ = wait.recv(); });
+            let mut init = initialize();
+            init["params"]["capabilities"] = json!({"experimentalApi":true});
+            for message in [
+                init,
+                json!({"method":"initialized"}),
+                json!({"id":"search","method":"thread/search","params":{"searchTerm":"original"}}),
+                json!({"id":"rename","method":"thread/name/set","params":{"threadId":record.id(),"name":"new title"}}),
+            ] {
+                events.send(Event::Input { id: 1, message }).await.unwrap();
+            }
+            async fn read_response(rx: &mut mpsc::Receiver<Value>) -> Value {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let frame = rx.recv().await.unwrap();
+                        if frame.get("id").is_some() { return frame; }
+                    }
+                }).await.unwrap()
+            }
+            let hello = read_response(&mut replies).await;
+            assert_eq!(hello["id"], "hello");
+            let renamed = read_response(&mut replies).await;
+            assert_eq!(renamed["id"], "rename", "{renamed}");
+            assert!(renamed["result"].is_object(), "{renamed}");
+            drop(release);
+            worker.await.unwrap();
+            let search = read_response(&mut replies).await;
+            assert_eq!(search["id"], "search");
+            assert_eq!(search["result"]["data"][0]["thread"]["name"], "original title");
+            events.send(Event::Shutdown).await.unwrap();
+            actor.await.unwrap();
+        });
+}
+
 #[tokio::test]
 async fn large_saved_histories_do_not_delay_service_readiness() {
     use claude_codex_server::store::{Record, Settings, Store};

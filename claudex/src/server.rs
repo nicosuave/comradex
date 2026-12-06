@@ -233,6 +233,41 @@ struct DynamicPending {
     started_ms: u64,
 }
 
+/// The actor owns all writes. A search worker keeps a snapshot of record handles,
+/// so starting a search never copies transcripts and later edits stay isolated.
+#[derive(Clone)]
+struct Records(BTreeMap<String, Arc<Record>>);
+
+impl Records {
+    fn get(&self, id: &str) -> Option<&Record> {
+        self.0.get(id).map(Arc::as_ref)
+    }
+
+    fn get_mut(&mut self, id: &str) -> Option<&mut Record> {
+        self.0.get_mut(id).map(Arc::make_mut)
+    }
+
+    fn insert(&mut self, id: String, record: Record) {
+        self.0.insert(id, Arc::new(record));
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.0.remove(id);
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Record> {
+        self.0.values().map(Arc::as_ref)
+    }
+}
+
+impl std::ops::Index<&str> for Records {
+    type Output = Record;
+
+    fn index(&self, id: &str) -> &Record {
+        &self.0[id]
+    }
+}
+
 pub struct Server {
     plugin_manager: Arc<crate::plugin_runtime::Manager>,
     config: ServerConfig,
@@ -242,7 +277,7 @@ pub struct Server {
     /// ACP agent info and capabilities from its most recent initialization.
     acp_agent: Option<Value>,
     store: Store,
-    records: BTreeMap<String, Record>,
+    records: Records,
     loaded: HashSet<String>,
     connections: HashMap<u64, Connection>,
     active: HashMap<String, ActiveTurn>,
@@ -282,7 +317,13 @@ impl Server {
         events: mpsc::Sender<Event>,
     ) -> Result<Self> {
         let write_failures = store.take_write_failures();
-        let records = store.load()?;
+        let records = Records(
+            store
+                .load()?
+                .into_iter()
+                .map(|(id, r)| (id, Arc::new(r)))
+                .collect(),
+        );
         let defaults = store.load_defaults(config.default_model.clone())?;
         let workspace_defaults = crate::sandbox::WorkspaceDefaults::load(store.root())?;
         // Compile the supported wire contracts once, before accepting connections.
@@ -843,7 +884,7 @@ impl Server {
     /// A deferred save failed. The turn continues; its completion is saved
     /// synchronously and fails the turn if the state still cannot be written.
     fn write_failed(&self, id: &str, error: &str) {
-        if self.records.contains_key(id) {
+        if self.records.get(id).is_some() {
             let message = format!("Thread state was not saved: {error}");
             self.emit(
                 id,
@@ -1327,7 +1368,7 @@ impl Server {
         if uuid::Uuid::parse_str(thread_id).is_err() {
             return Err(RpcError::invalid("threadId must be a UUID"));
         }
-        if self.records.contains_key(thread_id) {
+        if self.records.get(thread_id).is_some() {
             return Err(RpcError::invalid("Thread already exists"));
         }
         let params = p.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -2021,12 +2062,32 @@ impl Server {
                 );
                 Ok(Some(json!({"readState": read_state})))
             }
-            "thread/list" => self.list_threads(p, false).map(Some),
+            "thread/list" => self
+                .records
+                .list_threads(p, &self.loaded, &protocol::provider().id, None)
+                .map(Some),
             "thread/search" => {
                 if !self.connections[&client].experimental {
                     return Err(RpcError::invalid("thread/search requires experimentalApi"));
                 }
-                self.list_threads(p, true).map(Some)
+                let records = self.records.clone();
+                let loaded = self.loaded.clone();
+                let provider = protocol::provider();
+                let connection = &self.connections[&client];
+                let output = connection.output.clone();
+                let cancel = connection.cancel.clone();
+                let rpc_id = rpc_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    let reply =
+                        match records.list_threads(&params, &loaded, &provider.id, Some(&cancel)) {
+                            Ok(page) => response(rpc_id, page),
+                            Err(error) => error.response(rpc_id),
+                        };
+                    if !cancel.is_cancelled() && output.try_send(reply).is_err() {
+                        cancel.cancel();
+                    }
+                });
+                Ok(None)
             }
             "thread/loaded/list" => {
                 supported_fields(p, &["cursor", "limit"])?;
@@ -2914,8 +2975,17 @@ impl Server {
             _ => Err(RpcError::unsupported(method)),
         }
     }
+}
 
-    fn list_threads(&self, p: &Value, search_history: bool) -> RpcResult<Value> {
+impl Records {
+    fn list_threads(
+        &self,
+        p: &Value,
+        loaded: &HashSet<String>,
+        provider: &str,
+        search: Option<&CancellationToken>,
+    ) -> RpcResult<Value> {
+        let search_history = search.is_some();
         supported_fields(
             p,
             &[
@@ -2987,7 +3057,6 @@ impl Server {
             _ => return Err(RpcError::invalid("Unsupported thread sortKey")),
         };
         let mut records: Vec<&Record> = self
-            .records
             .values()
             .filter(|r| {
                 let related = relation
@@ -3019,7 +3088,7 @@ impl Server {
                     && p.get("sectionId")
                         .is_none_or(|v| *v == r.thread["section"]["id"])
                     && p["modelProviders"].as_array().is_none_or(|v| {
-                        v.is_empty() || v.iter().any(|p| *p == protocol::provider().id.as_str())
+                        v.is_empty() || v.iter().any(|p| *p == provider)
                     })
                     && (p["cwd"].is_null()
                         || p["cwd"] == r.thread["cwd"]
@@ -3045,24 +3114,34 @@ impl Server {
             };
             (value, r.id().to_owned())
         });
-        if search_history {
+        if let Some(cancel) = search {
             let needle = needle.as_deref().expect("non-empty search term");
-            let results = records
-                .into_iter()
-                .filter_map(|record| {
-                    let snippet =
-                        crate::occurrences::thread_snippet(&record.thread, &record.turns, needle)?;
-                    let thread = record.view(false, self.loaded.contains(record.id()));
-                    Some(json!({"thread":thread,"snippet":snippet}))
-                })
-                .collect();
             let mut params = p.clone();
             params["limit"] = json!(p["limit"].as_u64().unwrap_or(25).clamp(1, 100));
-            return page(results, &params, true, "thread-search");
+            return page_matching(
+                records,
+                &params,
+                true,
+                "thread-search",
+                |r| r.id(),
+                |r| {
+                    if cancel.is_cancelled() {
+                        return Err(RpcError::invalid("thread search cancelled"));
+                    }
+                    Ok(
+                        crate::occurrences::thread_snippet(&r.thread, &r.turns, needle).map(
+                            |snippet| {
+                                let thread = r.view(false, loaded.contains(r.id()));
+                                json!({"thread":thread,"snippet":snippet})
+                            },
+                        ),
+                    )
+                },
+            );
         }
         let threads = records
             .into_iter()
-            .map(|record| record.view(false, self.loaded.contains(record.id())))
+            .map(|record| record.view(false, loaded.contains(record.id())))
             .collect();
         // Timestamps default to newest first; section positions to first placed.
         let mut result = page(threads, p, sort_key.is_some(), "threads")?;
@@ -3073,7 +3152,7 @@ impl Server {
             .iter()
             .filter_map(|thread| {
                 let id = thread["id"].as_str()?;
-                Some((id.to_owned(), self.records.get(id)?.read_state()?))
+                Some((id.to_owned(), self.get(id)?.read_state()?))
             })
             .collect();
         result["readStates"] = json!(read_states);
@@ -3091,13 +3170,14 @@ impl Server {
                 return false;
             }
             parent = self
-                .records
                 .get(id)
                 .and_then(|r| r.thread["parentThreadId"].as_str());
         }
         false
     }
+}
 
+impl Server {
     /// Codex's `thread/delete`: the thread and its subagent descendants,
     /// deepest first, each announced to every client. Claude's own session
     /// transcripts under `~/.claude` are the user's data and are kept.
@@ -5694,7 +5774,30 @@ fn turns_page(record: &Record, options: &Value) -> RpcResult<Value> {
 }
 
 /// Cursors anchor to an item rather than an offset, so inserts ahead of a page do not shift it.
-fn page(mut items: Vec<Value>, p: &Value, default_desc: bool, scope: &str) -> RpcResult<Value> {
+fn page(items: Vec<Value>, p: &Value, default_desc: bool, scope: &str) -> RpcResult<Value> {
+    page_matching(items, p, default_desc, scope, page_key, |item| {
+        Ok(Some(item))
+    })
+}
+
+fn page_key(item: &Value) -> &str {
+    item.as_str()
+        .or_else(|| item["id"].as_str())
+        .or_else(|| item["thread"]["id"].as_str())
+        .or_else(|| item["item"]["id"].as_str())
+        .unwrap_or("")
+}
+
+/// Seek by metadata before inspecting any transcript. Only materialize matches
+/// through the first row of the following page, which establishes nextCursor.
+fn page_matching<T>(
+    mut items: Vec<T>,
+    p: &Value,
+    default_desc: bool,
+    scope: &str,
+    key: impl Fn(&T) -> &str,
+    project: impl Fn(T) -> RpcResult<Option<Value>>,
+) -> RpcResult<Value> {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let descending = p["sortDirection"]
         .as_str()
@@ -5702,19 +5805,12 @@ fn page(mut items: Vec<Value>, p: &Value, default_desc: bool, scope: &str) -> Rp
     if descending {
         items.reverse();
     }
-    let key = |item: &Value| -> String {
-        item.as_str()
-            .or_else(|| item["id"].as_str())
-            .or_else(|| item["thread"]["id"].as_str())
-            .or_else(|| item["item"]["id"].as_str())
-            .unwrap_or("")
-            .to_owned()
-    };
     let mut filters = p.as_object().cloned().unwrap_or_default();
     for ignored in ["cursor", "limit", "sortDirection", "itemsView"] {
         filters.remove(ignored);
     }
-    let mut start = 0;
+    let mut remaining = items.into_iter();
+    let mut first = None;
     if let Some(cursor) = p.get("cursor").filter(|v| !v.is_null()) {
         let cursor = cursor
             .as_str()
@@ -5735,36 +5831,35 @@ fn page(mut items: Vec<Value>, p: &Value, default_desc: bool, scope: &str) -> Rp
             ));
         }
         let anchor = required_str(&decoded, "anchor")?;
-        start = items
-            .iter()
-            .position(|v| key(v) == anchor)
+        let row = remaining
+            .find(|item| key(item) == anchor)
             .ok_or_else(|| RpcError::invalid("Cursor anchor is no longer in this list"))?;
-        if decoded["inclusive"] != true {
-            start += 1;
+        let row = project(row)?
+            .ok_or_else(|| RpcError::invalid("Cursor anchor is no longer in this list"))?;
+        if decoded["inclusive"] == true {
+            first = Some(Ok(row));
         }
     }
     let limit = p["limit"].as_u64().unwrap_or(50);
     if limit == 0 || limit > 1000 {
         return Err(RpcError::invalid("limit must be between 1 and 1000"));
     }
-    if start > items.len() {
-        return Err(RpcError::invalid("Cursor is past the end of this list"));
-    }
-    let end = start.saturating_add(limit as usize).min(items.len());
+    let mut data = first
+        .into_iter()
+        .chain(remaining.filter_map(|item| project(item).transpose()))
+        .take(limit as usize + 1)
+        .collect::<RpcResult<Vec<_>>>()?;
     let cursor = |item: &Value, descending, inclusive| {
-        URL_SAFE_NO_PAD.encode(json!({"scope": scope, "filters": filters, "descending": descending, "anchor": key(item), "inclusive": inclusive}).to_string())
+        URL_SAFE_NO_PAD.encode(json!({"scope": scope, "filters": filters, "descending": descending, "anchor": page_key(item), "inclusive": inclusive}).to_string())
     };
-    let next = if end < items.len() {
-        Some(cursor(&items[end - 1], descending, false))
+    let next = if data.len() > limit as usize {
+        data.pop();
+        Some(cursor(data.last().unwrap(), descending, false))
     } else {
         None
     };
-    let backwards = if start < end {
-        Some(cursor(&items[start], !descending, true))
-    } else {
-        None
-    };
-    Ok(json!({"data": &items[start..end], "nextCursor": next, "backwardsCursor": backwards}))
+    let backwards = data.first().map(|item| cursor(item, !descending, true));
+    Ok(json!({"data": data, "nextCursor": next, "backwardsCursor": backwards}))
 }
 
 fn append_additional_context(input: &mut Vec<Value>, context: &Value) {

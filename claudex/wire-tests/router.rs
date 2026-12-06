@@ -2550,38 +2550,31 @@ async fn merged_pages_keep_every_thread_exactly_once_in_order() {
     desktop.turn(&codex_new, "gpt-fake", "x").await;
     desktop.completed(&codex_new).await;
 
-    for method in ["thread/list", "thread/search"] {
-        let mut cursor = Value::Null;
-        let mut seen = vec![];
-        let mut created = vec![];
-        loop {
-            let mut params = json!({"limit": 3, "cursor": cursor, "sortKey": "created_at"});
-            if method == "thread/search" {
-                params["searchTerm"] = json!("");
-            }
-            let page = desktop.ok(method, params).await;
-            for item in page["data"].as_array().unwrap() {
-                let thread = if method == "thread/search" {
-                    assert!(item["snippet"].is_string(), "{item}");
-                    &item["thread"]
-                } else {
-                    item
-                };
-                created.push(thread["createdAt"].as_i64().unwrap());
-            }
-            seen.extend(ids(&page));
-            assert_eq!(page["backwardsCursor"], Value::Null);
-            cursor = page["nextCursor"].clone();
-            if cursor.is_null() {
-                break;
-            }
+    let mut cursor = Value::Null;
+    let mut seen = vec![];
+    let mut created = vec![];
+    loop {
+        let page = desktop
+            .ok(
+                "thread/list",
+                json!({"limit": 3, "cursor": cursor, "sortKey": "created_at"}),
+            )
+            .await;
+        for thread in page["data"].as_array().unwrap() {
+            created.push(thread["createdAt"].as_i64().unwrap());
         }
-        let unique: HashSet<_> = seen.iter().cloned().collect();
-        assert_eq!(unique.len(), seen.len(), "{method} duplicated: {seen:?}");
-        assert_eq!(seen.len(), 7 + 1 + 3, "{method}: {seen:?}");
-        assert!(claude.is_subset(&unique));
-        assert!(created.windows(2).all(|w| w[0] >= w[1]), "{created:?}");
+        seen.extend(ids(&page));
+        assert_eq!(page["backwardsCursor"], Value::Null);
+        cursor = page["nextCursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
     }
+    let unique: HashSet<_> = seen.iter().cloned().collect();
+    assert_eq!(unique.len(), seen.len(), "duplicated: {seen:?}");
+    assert_eq!(seen.len(), 7 + 1 + 3, "{seen:?}");
+    assert!(claude.is_subset(&unique));
+    assert!(created.windows(2).all(|w| w[0] >= w[1]), "{created:?}");
 }
 
 #[tokio::test]
@@ -2671,7 +2664,7 @@ async fn streaming_search_merges_all_backends_and_pages_both_directions() {
 }
 
 #[tokio::test]
-async fn streaming_search_finds_message_text_in_claude_and_acp_history() {
+async fn both_search_methods_find_message_text_in_claude_and_acp_history() {
     let facade = Facade::start_with_local_acp().await;
     let mut desktop = Desktop::connect(&facade.socket, 0).await;
     let mut expected = HashSet::new();
@@ -2689,16 +2682,68 @@ async fn streaming_search_finds_message_text_in_claude_and_acp_history() {
         }
         expected.insert(id);
     }
-    let result = desktop
+    let native = desktop.thread(json!({"model":"gpt-fake"})).await;
+    desktop
         .ok(
-            "thread/search/stream",
-            json!({"searchTerm":"INTERIOR PHRASE"}),
+            "thread/name/set",
+            json!({"threadId":native,"name":"native INTERIOR PHRASE"}),
         )
         .await;
-    assert_eq!(ids(&result).into_iter().collect::<HashSet<_>>(), expected);
-    for row in result["data"].as_array().unwrap() {
-        assert_eq!(row["snippet"], "the interior phrase is searchable");
-        assert_eq!(row["thread"]["preview"], "initial message");
+    expected.insert(native.clone());
+
+    for method in ["thread/search", "thread/search/stream"] {
+        let mut cursor = Value::Null;
+        let mut seen = HashSet::new();
+        let mut first = None;
+        for index in 0..expected.len() {
+            let page = desktop
+                .ok(
+                    method,
+                    json!({"searchTerm":"INTERIOR PHRASE","limit":1,"cursor":cursor}),
+                )
+                .await;
+            let rows = page["data"].as_array().unwrap();
+            assert_eq!(rows.len(), 1, "{page}");
+            let row = &rows[0];
+            let id = row["thread"]["id"].as_str().unwrap();
+            assert!(seen.insert(id.to_owned()), "{page}");
+            if id == native {
+                assert_eq!(row["snippet"], "native INTERIOR PHRASE");
+            } else {
+                assert_eq!(row["snippet"], "the interior phrase is searchable");
+                assert_eq!(row["thread"]["preview"], "initial message");
+            }
+            assert!(page["backwardsCursor"].is_string(), "{page}");
+            if index == 0 {
+                first = Some(id.to_owned());
+            } else if index == 1 {
+                let backwards = desktop
+                    .ok(
+                        method,
+                        json!({"searchTerm":"INTERIOR PHRASE","limit":2,"sortDirection":"asc",
+                            "cursor":page["backwardsCursor"]}),
+                    )
+                    .await;
+                assert_eq!(ids(&backwards), [id, first.as_deref().unwrap()]);
+            }
+            cursor = page["nextCursor"].clone();
+            assert_eq!(cursor.is_null(), index == expected.len() - 1, "{page}");
+        }
+        assert_eq!(seen, expected);
+        if method == "thread/search" {
+            let requests = desktop.ok("fake/state", json!({})).await;
+            let methods = requests["requests"].as_array().unwrap();
+            assert!(methods.contains(&json!("thread/search")));
+            assert!(!methods.contains(&json!("thread/search/stream")));
+            assert!(
+                desktop
+                    .history
+                    .iter()
+                    .all(|frame| frame["method"] != "thread/search/partial"),
+                "{:?}",
+                desktop.history
+            );
+        }
     }
 }
 
@@ -2734,7 +2779,7 @@ async fn streaming_search_advances_past_native_backend_pages() {
 }
 
 #[tokio::test]
-async fn cancelling_streaming_search_stops_its_native_request_only() {
+async fn cancelling_search_stops_only_the_targeted_search_mode() {
     let facade = Facade::start(env!("CARGO_BIN_EXE_fake-claude")).await;
     let mut desktop = Desktop::connect(&facade.socket, 1).await;
     desktop
@@ -2742,33 +2787,43 @@ async fn cancelling_streaming_search_stops_its_native_request_only() {
         "params":{"requestId":"already finished"}}))
         .await;
     assert_eq!(desktop.until(|v| v["id"] == 52).await["result"], json!({}));
-    desktop
-        .send(json!({"id":"held","method":"thread/search/stream",
-        "params":{"searchTerm":"hold streaming search"}}))
-        .await;
+    for (request_id, method) in [
+        ("regular", "thread/search"),
+        ("streaming", "thread/search/stream"),
+    ] {
+        desktop
+            .send(json!({"id":request_id,"method":method,"params":{"searchTerm":"hold search"}}))
+            .await;
+    }
     let other = desktop
         .ok("thread/search/stream", json!({"searchTerm":"codex-seed"}))
         .await;
     assert_eq!(ids(&other), ["codex-seed-000"]);
-    for _ in 0..2 {
+    for (request_id, method) in [
+        ("regular", "thread/search/stream/cancel"),
+        ("streaming", "thread/search/cancel"),
+        ("streaming", "thread/search/stream/cancel"),
+        ("streaming", "thread/search/stream/cancel"),
+        ("regular", "thread/search/cancel"),
+        ("regular", "thread/search/cancel"),
+    ] {
         assert_eq!(
-            desktop
-                .ok("thread/search/stream/cancel", json!({"requestId":"held"}))
-                .await,
+            desktop.ok(method, json!({"requestId":request_id})).await,
             json!({})
         );
     }
-    let end = desktop.until(|v| v["id"] == "held").await;
-    assert_eq!(end["error"]["message"], "thread search cancelled");
+    for request_id in ["regular", "streaming"] {
+        let end = desktop.until(|v| v["id"] == request_id).await;
+        assert_eq!(end["error"]["message"], "thread search cancelled");
+    }
     let native = desktop.ok("fake/state", json!({})).await;
     let requests = native["requests"].as_array().unwrap();
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|method| *method == "thread/search/stream/cancel")
-            .count(),
-        1
-    );
+    for cancel in ["thread/search/cancel", "thread/search/stream/cancel"] {
+        assert_eq!(
+            requests.iter().filter(|method| *method == cancel).count(),
+            1
+        );
+    }
     assert!(
         desktop
             .history
@@ -2922,24 +2977,23 @@ async fn codex_0174_mixed_history_conformance() {
             .await;
         facade_ids.insert(id);
     }
-    let first = desktop
-        .ok(
-            "thread/search/stream",
-            json!({"searchTerm":"protocol fixture","limit":2}),
-        )
-        .await;
-    assert_eq!(ids(&first).into_iter().collect::<HashSet<_>>(), facade_ids);
-    let second = desktop
-        .ok(
-            "thread/search/stream",
-            json!({
-                "searchTerm":"protocol fixture","limit":2,"cursor":first["nextCursor"]
-            }),
-        )
-        .await;
-    assert_eq!(ids(&second), [native]);
-    assert!(second["nextCursor"].is_null());
-    assert_eq!(second["data"][0]["snippet"], prompt);
+    for method in ["thread/search/stream", "thread/search"] {
+        let first = desktop
+            .ok(method, json!({"searchTerm":"protocol fixture","limit":2}))
+            .await;
+        assert_eq!(ids(&first).into_iter().collect::<HashSet<_>>(), facade_ids);
+        let second = desktop
+            .ok(
+                method,
+                json!({
+                    "searchTerm":"protocol fixture","limit":2,"cursor":first["nextCursor"]
+                }),
+            )
+            .await;
+        assert_eq!(ids(&second), [native]);
+        assert!(second["nextCursor"].is_null());
+        assert_eq!(second["data"][0]["snippet"], prompt);
+    }
 
     let remaining = desktop.ok("thread/list", json!({
         "includedThreadIds":facade_ids.iter().map(String::as_str).chain([native]).collect::<Vec<_>>(),

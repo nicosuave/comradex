@@ -253,7 +253,7 @@ fn main() {
     let histories: Histories = Arc::new(Mutex::new(HashMap::new()));
     let mut active = HashMap::<String, (String, Arc<AtomicBool>)>::new();
     let mut permissions = HashMap::<String, (String, String)>::new();
-    let mut held_searches = HashMap::<String, Value>::new();
+    let mut held_searches = HashMap::<(String, String), Value>::new();
     for line in io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let Some(method) = message["method"].as_str() else {
@@ -602,12 +602,15 @@ fn main() {
                     Ok(json!({}))
                 }
             }
-            "thread/search/stream" if p["searchTerm"] == "hold streaming search" => {
-                held_searches.insert(id.to_string(), id.clone());
+            "thread/search" | "thread/search/stream" if p["searchTerm"] == "hold search" => {
+                held_searches.insert((method.to_owned(), id.to_string()), id.clone());
                 continue;
             }
-            "thread/search/stream/cancel" => {
-                if let Some(search) = held_searches.remove(&p["requestId"].to_string()) {
+            "thread/search/cancel" | "thread/search/stream/cancel" => {
+                let search_method = method.strip_suffix("/cancel").unwrap().to_owned();
+                if let Some(search) =
+                    held_searches.remove(&(search_method, p["requestId"].to_string()))
+                {
                     emit(json!({"id":search,"error":{"code":-32600,
                         "message":"thread search cancelled"}}));
                     // The router must never pass a late private notification to the client.

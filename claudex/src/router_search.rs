@@ -1,10 +1,9 @@
-//! Connection-scoped streaming search across genuine Codex and the local facades.
+//! Connection-scoped search across genuine Codex and the local facades.
 use super::*;
 use crate::protocol::{RpcError, RpcResult};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-const STREAM: &str = "thread/search/stream";
-const CANCEL: &str = "thread/search/stream/cancel";
 const PARTIAL: &str = "thread/search/partial";
 const CURSOR: &str = "claudex-search:";
 const MAX_SEARCH_BYTES: usize = 65_536;
@@ -17,6 +16,35 @@ pub(super) fn is_merged_cursor(value: &Value) -> bool {
         .is_some_and(|cursor| cursor.starts_with(CURSOR))
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub(super) enum Mode {
+    Regular,
+    #[default]
+    Streaming,
+}
+
+impl Mode {
+    fn method(self) -> &'static str {
+        match self {
+            Self::Regular => "thread/search",
+            Self::Streaming => "thread/search/stream",
+        }
+    }
+
+    fn cancel_method(self) -> &'static str {
+        match self {
+            Self::Regular => "thread/search/cancel",
+            Self::Streaming => "thread/search/stream/cancel",
+        }
+    }
+
+    pub(super) fn from_cancel(method: &Value) -> Option<Self> {
+        [Self::Regular, Self::Streaming]
+            .into_iter()
+            .find(|mode| method == mode.cancel_method())
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct SearchKey {
     time: i64,
@@ -26,11 +54,15 @@ struct SearchKey {
 #[derive(Serialize, Deserialize)]
 struct Cursor {
     query: Value,
+    #[serde(default)]
+    mode: Mode,
     descending: bool,
     inclusive: bool,
     key: SearchKey,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     native: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    checkpoints: BTreeMap<String, String>,
 }
 
 struct Match {
@@ -40,14 +72,18 @@ struct Match {
 
 #[derive(Default)]
 struct Source {
+    identity: String,
     matches: Vec<Match>,
-    cursor: Option<Value>,
+    cursor: Option<String>,
+    start_cursor: Option<String>,
+    checkpoints: Vec<(i64, String)>,
     done: bool,
     legacy_list: bool,
 }
 
 pub(super) struct Search {
     id: Value,
+    mode: Mode,
     query: Value,
     descending: bool,
     field: &'static str,
@@ -55,12 +91,16 @@ pub(super) struct Search {
     boundary: Option<Cursor>,
     emitted: HashSet<String>,
     sources: HashMap<Side, Source>,
-    native_checkpoints: Vec<(i64, String)>,
     cancelled: bool,
 }
 
 impl Search {
-    fn new(id: Value, mut params: Value, facades: Vec<Side>) -> RpcResult<Self> {
+    fn new(
+        id: Value,
+        mode: Mode,
+        mut params: Value,
+        facades: Vec<(Side, String)>,
+    ) -> RpcResult<Self> {
         let term = params["searchTerm"]
             .as_str()
             .map(str::trim)
@@ -68,9 +108,10 @@ impl Search {
             .ok_or_else(|| {
                 RpcError::new(-32600, "thread/search requires a non-empty searchTerm")
             })?;
-        if term.len() > MAX_SEARCH_BYTES {
+        if mode == Mode::Streaming && term.len() > MAX_SEARCH_BYTES {
             return Err(RpcError::invalid(format!(
-                "{STREAM} searchTerm exceeds {MAX_SEARCH_BYTES} UTF-8 bytes"
+                "{} searchTerm exceeds {MAX_SEARCH_BYTES} UTF-8 bytes",
+                mode.method()
             )));
         }
         params["searchTerm"] = json!(term);
@@ -102,16 +143,34 @@ impl Search {
             }
             Some(decoded)
         };
-        let mut sources: HashMap<_, _> = std::iter::once(Side::Codex)
+        let sources = std::iter::once((Side::Codex, "codex".to_owned()))
             .chain(facades)
-            .map(|side| (side, Source::default()))
+            .map(|(side, identity)| {
+                let start_cursor = boundary
+                    .as_ref()
+                    .filter(|cursor| cursor.mode == mode)
+                    .and_then(|cursor| {
+                        cursor.checkpoints.get(&identity).or_else(|| {
+                            if side == Side::Codex {
+                                cursor.native.as_ref()
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .cloned();
+                let source = Source {
+                    identity,
+                    cursor: start_cursor.clone(),
+                    start_cursor,
+                    ..Source::default()
+                };
+                (side, source)
+            })
             .collect();
-        sources.get_mut(&Side::Codex).unwrap().cursor = boundary
-            .as_ref()
-            .and_then(|cursor| cursor.native.as_ref())
-            .map(|cursor| json!(cursor));
         Ok(Self {
             id,
+            mode,
             query: params,
             descending,
             field,
@@ -119,27 +178,22 @@ impl Search {
             boundary,
             emitted: HashSet::new(),
             sources,
-            native_checkpoints: Vec::new(),
             cancelled: false,
         })
     }
 
     fn request(&self, side: Side) -> (&'static str, Value) {
-        let cursor = self.sources[&side].cursor.clone();
-        let (method, mut params) = if self.sources[&side].legacy_list {
-            ("thread/list", claude_list_query(&self.query, cursor))
-        } else {
-            let mut params = self.query.clone();
-            params["cursor"] = json!(cursor);
-            (
-                if side == Side::Codex {
-                    STREAM
-                } else {
-                    "thread/search"
-                },
-                params,
-            )
+        let source = &self.sources[&side];
+        let (method, mut params) = match side {
+            Side::Codex => (self.mode.method(), self.query.clone()),
+            _ if source.legacy_list => ("thread/list", claude_list_query(&self.query, None)),
+            // Regular search can carry the router's Codex-only provider filter.
+            _ if self.mode == Mode::Regular => {
+                ("thread/search", claude_list_query(&self.query, None))
+            }
+            _ => ("thread/search", self.query.clone()),
         };
+        params["cursor"] = json!(source.cursor);
         params["sortDirection"] = json!(if self.descending { "desc" } else { "asc" });
         params["limit"] = json!(SOURCE_PAGE_SIZE);
         (method, params)
@@ -178,12 +232,7 @@ impl Search {
         });
     }
 
-    fn add_page(&mut self, side: Side, items: Vec<Value>, next: Value, end: Option<i64>) {
-        if side == Side::Codex
-            && let (Some(time), Some(cursor)) = (end, next.as_str())
-        {
-            self.native_checkpoints.push((time, cursor.to_owned()));
-        }
+    fn add_page(&mut self, side: Side, items: Vec<Value>, next: Option<&str>, end: Option<i64>) {
         let candidates = items
             .into_iter()
             .filter_map(|value| {
@@ -192,6 +241,11 @@ impl Search {
             })
             .collect::<Vec<_>>();
         let source = self.sources.get_mut(&side).unwrap();
+        if !source.legacy_list
+            && let (Some(time), Some(cursor)) = (end, next)
+        {
+            source.checkpoints.push((time, cursor.to_owned()));
+        }
         source.matches.extend(candidates);
         Self::sort(self.descending, &mut source.matches);
         let mut seen = HashSet::new();
@@ -212,12 +266,12 @@ impl Search {
                     end > extra.key.time
                 }
             });
-        source.done = past_window || next.is_null() || source.cursor.as_ref() == Some(&next);
-        source.cursor = Some(next);
+        source.done = past_window || next.is_none() || source.cursor.as_deref() == next;
+        source.cursor = next.map(str::to_owned);
     }
 
     fn partial(&mut self, items: &[Value]) -> Option<Value> {
-        if self.cancelled || self.emitted.len() >= self.limit {
+        if self.mode == Mode::Regular || self.cancelled || self.emitted.len() >= self.limit {
             return None;
         }
         let mut data = Vec::new();
@@ -238,34 +292,39 @@ impl Search {
     }
 
     fn cursor(&self, key: &SearchKey, backwards: bool) -> String {
-        // Reuse the closest native checkpoint strictly before the boundary
+        // Reuse each source's closest checkpoint strictly before the boundary
         // second. Cursors inside that second can skip tied rows on replay.
-        let native = if backwards {
-            None
+        let checkpoints = if backwards {
+            BTreeMap::new()
         } else {
-            self.native_checkpoints
-                .iter()
-                .rev()
-                .find(|(time, _)| {
-                    if self.descending {
-                        *time > key.time
-                    } else {
-                        *time < key.time
-                    }
+            self.sources
+                .values()
+                .filter_map(|source| {
+                    let checkpoint = source
+                        .checkpoints
+                        .iter()
+                        .rev()
+                        .find(|(time, _)| {
+                            if self.descending {
+                                *time > key.time
+                            } else {
+                                *time < key.time
+                            }
+                        })
+                        .map(|(_, cursor)| cursor)
+                        .or(source.start_cursor.as_ref())?;
+                    Some((source.identity.clone(), checkpoint.clone()))
                 })
-                .map(|(_, cursor)| cursor.clone())
-                .or_else(|| {
-                    self.boundary
-                        .as_ref()
-                        .and_then(|cursor| cursor.native.clone())
-                })
+                .collect()
         };
         let cursor = Cursor {
             query: self.query.clone(),
+            mode: self.mode,
             descending: self.descending != backwards,
             inclusive: backwards,
             key: key.clone(),
-            native,
+            native: None,
+            checkpoints,
         };
         format!(
             "{CURSOR}{}",
@@ -274,12 +333,15 @@ impl Search {
     }
 
     fn complete(mut self, owners: &HashMap<String, Side>) -> Value {
-        let mut matches: Vec<_> = std::mem::take(&mut self.sources)
-            .into_iter()
-            .flat_map(|(side, source)| {
-                source.matches.into_iter().filter(move |entry| {
-                    owners.get(&entry.key.id).is_none_or(|owner| *owner == side)
-                })
+        let mut matches: Vec<_> = self
+            .sources
+            .iter_mut()
+            .flat_map(|(&side, source)| {
+                std::mem::take(&mut source.matches)
+                    .into_iter()
+                    .filter(move |entry| {
+                        owners.get(&entry.key.id).is_none_or(|owner| *owner == side)
+                    })
             })
             .collect();
         Self::sort(self.descending, &mut matches);
@@ -299,18 +361,34 @@ impl Search {
 }
 
 impl Router {
-    pub(super) fn search_key(&self, id: &Value) -> Option<u64> {
-        self.searches
-            .iter()
-            .find_map(|(&key, search)| (search.id == *id).then_some(key))
+    fn search_key(&self, id: &Value, mode: Option<Mode>) -> Option<u64> {
+        self.searches.iter().find_map(|(&key, search)| {
+            (search.id == *id && mode.is_none_or(|mode| mode == search.mode)).then_some(key)
+        })
     }
 
-    pub(super) fn start_search(&mut self, id: Value, params: Value) {
-        if self.search_key(&id).is_some() {
+    pub(super) fn has_search(&self, id: &Value, mode: Mode) -> bool {
+        self.search_key(id, Some(mode)).is_some()
+    }
+
+    pub(super) fn start_search(&mut self, id: Value, mode: Mode, params: Value) {
+        if self.search_key(&id, None).is_some() {
             self.send_client(RpcError::invalid("Duplicate search request ID").response(id));
             return;
         }
-        let search = match Search::new(id.clone(), params, self.available_facades()) {
+        let facades = self
+            .available_facades()
+            .into_iter()
+            .filter_map(|side| {
+                let identity = match side {
+                    Side::Claude => "claude".to_owned(),
+                    Side::Acp(_) => format!("acp:{}", self.acp_backend(side)?.agent.provider_id),
+                    Side::Codex => return None,
+                };
+                Some((side, identity))
+            })
+            .collect();
+        let search = match Search::new(id.clone(), mode, params, facades) {
             Ok(search) => search,
             Err(error) => {
                 self.send_client(error.response(id));
@@ -335,7 +413,7 @@ impl Router {
         self.internal_request(side, method, query, Continuation::Search(key));
     }
 
-    pub(super) fn cancel_search(&mut self, message: &Value) {
+    pub(super) fn cancel_search(&mut self, message: &Value, mode: Mode) {
         let target = &message["params"]["requestId"];
         if !target.is_string() && !target.is_i64() {
             self.send_client(
@@ -344,7 +422,7 @@ impl Router {
             return;
         }
         self.send_client(crate::protocol::response(message["id"].clone(), json!({})));
-        let Some(key) = self.search_key(target) else {
+        let Some(key) = self.search_key(target, Some(mode)) else {
             return;
         };
         let search = self.searches.get_mut(&key).unwrap();
@@ -357,7 +435,7 @@ impl Router {
         }) {
             self.internal_request(
                 Side::Codex,
-                CANCEL,
+                mode.cancel_method(),
                 json!({"requestId":id}),
                 Continuation::Ignore,
             );
@@ -376,11 +454,23 @@ impl Router {
         let Some(search) = self.searches.get(&key).filter(|search| !search.cancelled) else {
             return Vec::new();
         };
-        let include_delegated = search.query["sourceKinds"].as_array().is_some_and(|kinds| {
-            kinds
-                .iter()
-                .any(|kind| kind == "subAgent" || kind == "subAgentThreadSpawn")
-        });
+        let include_delegated = search.query["sourceKinds"]
+            .as_array()
+            .filter(|kinds| !kinds.is_empty())
+            .map_or_else(
+                || {
+                    search.query["parentThreadId"].is_string()
+                        || search.query["ancestorThreadId"].is_string()
+                },
+                |kinds| {
+                    kinds
+                        .iter()
+                        .any(|kind| kind == "subAgent" || kind == "subAgentThreadSpawn")
+                },
+            );
+        let originators = search.query["originators"]
+            .as_array()
+            .filter(|list| !list.is_empty());
         data.as_array()
             .into_iter()
             .flatten()
@@ -395,7 +485,12 @@ impl Router {
                     return None;
                 }
                 if side != Side::Codex {
+                    if originators.is_some_and(|list| !list.contains(&thread["originator"])) {
+                        return None;
+                    }
                     self.threads.insert(id.to_owned(), side);
+                } else {
+                    self.threads.entry(id.to_owned()).or_insert(side);
                 }
                 let mut row = if item["thread"].is_object() {
                     item.clone()
@@ -423,6 +518,13 @@ impl Router {
             return id.starts_with(INTERNAL_ID);
         };
         let key = *key;
+        if !self
+            .searches
+            .get(&key)
+            .is_some_and(|search| search.mode == Mode::Streaming)
+        {
+            return true;
+        }
         let items = self.search_items(key, side, &message["params"]["data"]);
         self.emit_search_partial(key, &items);
         true
@@ -467,7 +569,7 @@ impl Router {
                 self.searches.get_mut(&key).unwrap().add_page(
                     side,
                     items,
-                    page["nextCursor"].clone(),
+                    page["nextCursor"].as_str(),
                     end,
                 );
             }
@@ -476,24 +578,29 @@ impl Router {
                 self.send_client(json!({"id":search.id,"error":error}));
                 return;
             }
-            Err(error) if error["code"] == -32601 && !search.sources[&side].legacy_list => {
-                self.searches
-                    .get_mut(&key)
-                    .unwrap()
-                    .sources
-                    .get_mut(&side)
-                    .unwrap()
-                    .legacy_list = true;
-            }
             Err(error) => {
-                note!("{} search failed: {error}", side.name());
-                self.searches
+                let source = self
+                    .searches
                     .get_mut(&key)
                     .unwrap()
                     .sources
                     .get_mut(&side)
-                    .unwrap()
-                    .done = true;
+                    .unwrap();
+                let fallback_to_list = error["code"] == -32601 && !source.legacy_list;
+                // A facade anchor can disappear between client pages. The
+                // merged boundary still excludes results already delivered.
+                let stale_checkpoint = error["code"] == -32602
+                    && source.start_cursor.is_some()
+                    && source.cursor == source.start_cursor;
+                if fallback_to_list || stale_checkpoint {
+                    source.legacy_list |= fallback_to_list;
+                    source.cursor = None;
+                    source.start_cursor = None;
+                    source.checkpoints.clear();
+                } else {
+                    note!("{} search failed: {error}", side.name());
+                    source.done = true;
+                }
             }
         }
         let search = &self.searches[&key];
@@ -504,5 +611,152 @@ impl Router {
             let reply = search.complete(&self.threads);
             self.send_client(reply);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facades() -> Vec<(Side, String)> {
+        vec![
+            (Side::Claude, "claude".to_owned()),
+            (Side::Acp(0), "acp:fake".to_owned()),
+        ]
+    }
+
+    #[test]
+    fn completed_page_reuses_source_checkpoints_before_the_boundary_second() {
+        let query = json!({"searchTerm":"needle","limit":1});
+        let search = Search::new(json!(1), Mode::Regular, query.clone(), facades()).unwrap();
+        let cursor = search.cursor(
+            &SearchKey {
+                time: 110,
+                id: "previous".to_owned(),
+            },
+            false,
+        );
+        let mut params = query.clone();
+        params["cursor"] = json!(cursor);
+        let mut search = Search::new(json!(2), Mode::Regular, params, facades()).unwrap();
+        let sources = [
+            (Side::Codex, "codex"),
+            (Side::Claude, "claude"),
+            (Side::Acp(0), "acp"),
+        ];
+        for (side, name) in sources {
+            let row = |time| json!({"thread":{"id":format!("{name}-{time}"),"createdAt":time}});
+            search.add_page(side, vec![row(120)], Some(name), Some(120));
+            search.add_page(side, vec![row(100)], Some("same-second"), Some(100));
+            search.add_page(side, vec![row(90)], None, Some(90));
+        }
+        let reply = search.complete(&HashMap::new());
+        let result = &reply["result"];
+        assert_eq!(result["data"][0]["thread"]["id"], "codex-100");
+
+        let mut next_params = query.clone();
+        next_params["cursor"] = result["nextCursor"].clone();
+        let next = Search::new(json!(3), Mode::Regular, next_params.clone(), facades()).unwrap();
+        for (side, name) in sources {
+            assert_eq!(next.request(side).1["cursor"], name);
+        }
+
+        let other_mode =
+            Search::new(json!(4), Mode::Streaming, next_params.clone(), facades()).unwrap();
+        next_params["searchTerm"] = json!("different");
+        assert!(Search::new(json!(5), Mode::Regular, next_params, facades()).is_err());
+
+        let mut reverse_params = query;
+        reverse_params["sortDirection"] = json!("asc");
+        reverse_params["cursor"] = result["backwardsCursor"].clone();
+        let reverse = Search::new(json!(6), Mode::Regular, reverse_params, facades()).unwrap();
+        for (side, _) in sources {
+            assert!(reverse.request(side).1["cursor"].is_null());
+            assert!(other_mode.request(side).1["cursor"].is_null());
+        }
+    }
+
+    #[test]
+    fn old_streaming_cursor_retains_its_native_checkpoint() {
+        let cursor = json!({
+            "query":{"searchTerm":"needle"},
+            "descending":true,
+            "inclusive":false,
+            "key":{"time":100,"id":"previous"},
+            "native":"native-checkpoint"
+        });
+        let cursor = format!("{CURSOR}{}", URL_SAFE_NO_PAD.encode(cursor.to_string()));
+        let search = Search::new(
+            json!(1),
+            Mode::Streaming,
+            json!({"searchTerm":"needle","cursor":cursor}),
+            facades(),
+        )
+        .unwrap();
+        assert_eq!(search.request(Side::Codex).1["cursor"], "native-checkpoint");
+        assert!(search.request(Side::Claude).1["cursor"].is_null());
+    }
+
+    #[test]
+    fn stale_facade_checkpoint_retries_with_the_merged_boundary() {
+        let (client, mut replies) = mpsc::channel(4);
+        let (codex, mut codex_requests) = mpsc::channel(4);
+        let (claude, mut claude_requests) = mpsc::channel(4);
+        let mut router = Router::new(
+            client,
+            codex,
+            HashMap::from([(
+                Side::Claude,
+                Facade {
+                    sender: Some(claude),
+                    initialized: true,
+                    ..Facade::default()
+                },
+            )]),
+            Vec::new(),
+        );
+        let cursor = json!({
+            "query":{"searchTerm":"needle"},
+            "mode":"Regular",
+            "descending":true,
+            "inclusive":false,
+            "key":{"time":100,"id":"previous"},
+            "checkpoints":{"claude":"removed-anchor","codex":"native-checkpoint"}
+        });
+        let cursor = format!("{CURSOR}{}", URL_SAFE_NO_PAD.encode(cursor.to_string()));
+        router.start_search(
+            json!(1),
+            Mode::Regular,
+            json!({"searchTerm":"needle","cursor":cursor}),
+        );
+        let native = codex_requests.try_recv().unwrap();
+        assert_eq!(native["params"]["cursor"], "native-checkpoint");
+        let facade = claude_requests.try_recv().unwrap();
+        assert_eq!(facade["params"]["cursor"], "removed-anchor");
+        router.backend_response(
+            Side::Claude,
+            facade["id"].clone(),
+            json!({"error":{"code":-32602,"message":"Cursor anchor is no longer in this list"}}),
+        );
+        let retry = claude_requests.try_recv().unwrap();
+        assert_eq!(retry["method"], "thread/search");
+        assert!(retry["params"]["cursor"].is_null());
+        assert!(codex_requests.try_recv().is_err());
+        router.backend_response(
+            Side::Claude,
+            retry["id"].clone(),
+            json!({"result":{"data":[
+                {"thread":{"id":"previous","createdAt":100},"snippet":"needle"},
+                {"thread":{"id":"remaining","createdAt":90},"snippet":"needle"}
+            ]}}),
+        );
+        router.backend_response(
+            Side::Codex,
+            native["id"].clone(),
+            json!({"result":{"data":[]}}),
+        );
+        let reply = replies.try_recv().unwrap();
+        assert_eq!(reply["result"]["data"].as_array().unwrap().len(), 1);
+        assert_eq!(reply["result"]["data"][0]["thread"]["id"], "remaining");
     }
 }

@@ -61,7 +61,7 @@ Accepted requests are validated against the pinned schema before execution, with
 
 `historyMode` and `projectId` on `thread/start`, and `projectId` on `thread/list`, require `initialize.capabilities.experimentalApi: true`, matching their absence from the pinned stable schema.
 
-The Desktop router also handles `thread/search/stream` and `thread/search/stream/cancel`. It combines genuine Codex search with Claude and ACP history, correlates best-effort `thread/search/partial` batches to the caller's request ID, and returns one final page with forward and reverse cursors. Cancellation stops native work and discards outstanding facade results. The ChatGPT account filter applies to Codex history.
+The Desktop router searches genuine Codex, Claude and ACP history with both `thread/search` and `thread/search/stream`. Both return matching snippets and forward and reverse cursors. Streaming searches also emit best-effort `thread/search/partial` batches with the caller's request ID. Each method's cancellation request stops its native search and discards outstanding facade results. The ChatGPT account filter applies to Codex history.
 
 Only provider `anthropic` is accepted. Model aliases and identifiers are sent to Claude; the backend decides availability. Supported effort values are `low`, `medium`, `high`, `xhigh`, and `max`; a particular model may reject an otherwise valid effort. No effort is forced by default.
 

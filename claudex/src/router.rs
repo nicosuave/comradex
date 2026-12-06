@@ -306,7 +306,7 @@ enum Continuation {
 
 enum MergeKind {
     Models,
-    Threads { search: bool },
+    Threads,
     Loaded,
     Owners,
 }
@@ -1479,10 +1479,10 @@ impl Router {
             self.client_response(message);
             return;
         }
-        if message["method"] == "thread/search/stream/cancel"
-            && self.search_key(&message["params"]["requestId"]).is_some()
+        if let Some(mode) = search::Mode::from_cancel(&message["method"])
+            && self.has_search(&message["params"]["requestId"], mode)
         {
-            self.cancel_search(&message);
+            self.cancel_search(&message, mode);
             return;
         }
         if self.must_wait(&message, &self.queue) {
@@ -1605,19 +1605,22 @@ impl Router {
             "thread/search/stream"
                 if !self.facades.is_empty() || search::is_merged_cursor(&params["cursor"]) =>
             {
-                self.start_search(id, params);
+                self.start_search(id, search::Mode::Streaming, params);
             }
-            "thread/search/stream/cancel" if !self.facades.is_empty() => {
-                self.cancel_search(&message);
+            "thread/search"
+                if !self.facades.is_empty() || search::is_merged_cursor(&params["cursor"]) =>
+            {
+                self.start_search(id, search::Mode::Regular, params);
+            }
+            "thread/search/cancel" | "thread/search/stream/cancel" if !self.facades.is_empty() => {
+                let mode = search::Mode::from_cancel(&message["method"]).unwrap();
+                self.cancel_search(&message, mode);
             }
             "thread/list"
                 if !self.available_facades().is_empty()
                     || (!self.facades.is_empty() && params["includedThreadIds"].is_array()) =>
             {
-                self.start_merge(id, MergeKind::Threads { search: false }, params);
-            }
-            "thread/search" if !self.available_facades().is_empty() => {
-                self.start_merge(id, MergeKind::Threads { search: true }, params);
+                self.start_merge(id, MergeKind::Threads, params);
             }
             "thread/sample/cancel" => {
                 // A cancel names only the sample's request id, which tells
@@ -1953,10 +1956,9 @@ impl Router {
             MergeKind::Models => "model/list",
             MergeKind::Loaded => "thread/loaded/list",
             MergeKind::Owners => "thread/attachmentOwner/list",
-            MergeKind::Threads { search: true } => "thread/search",
-            MergeKind::Threads { search: false } => "thread/list",
+            MergeKind::Threads => "thread/list",
         };
-        if matches!(kind, MergeKind::Threads { search: false }) && agents::shared_listing(&params) {
+        if matches!(kind, MergeKind::Threads) && agents::shared_listing(&params) {
             codex_params.as_object_mut().unwrap().remove("cursor");
             codex_params["limit"] = json!(1000);
             boundary = None;
@@ -1968,7 +1970,7 @@ impl Router {
                 "thread/attachmentOwner/list",
                 claude_owner_query(&params, None),
             )),
-            MergeKind::Threads { .. } => Some(("thread/list", claude_list_query(&params, None))),
+            MergeKind::Threads => Some(("thread/list", claude_list_query(&params, None))),
         };
         let facades = if query.is_some() {
             self.available_facades()
@@ -2017,7 +2019,7 @@ impl Router {
         let mut next_page = None;
         match (side, result) {
             (Side::Codex, Ok(mut page))
-                if matches!(state.kind, MergeKind::Threads { search: false })
+                if matches!(state.kind, MergeKind::Threads)
                     && agents::shared_listing(&state.params) =>
             {
                 state
@@ -2185,7 +2187,7 @@ impl Router {
                     data.retain(|owner| seen.insert(owner["threadId"].to_string()));
                 }
             }
-            MergeKind::Threads { search } => {
+            MergeKind::Threads => {
                 let field = sort_field(&state.params);
                 let descending = descending(&state.params);
                 // Codex orders a section by its own positions, which cannot
@@ -2276,25 +2278,11 @@ impl Router {
                 }
                 result["data"] = json!(merged);
                 self.decorate_agent_listing(&state.params, &mut result);
-                if !search {
-                    filter_thread_ids(&state.params, result["data"].as_array_mut().unwrap());
-                    if agents::shared_listing(&state.params)
-                        && let Err(failure) = agents::paginate_listing(&state.params, &mut result)
-                    {
-                        return error(state.client_id, failure.to_string());
-                    }
-                }
-                if search {
-                    for entry in result["data"].as_array_mut().unwrap() {
-                        if !entry["thread"].is_object() {
-                            let snippet = entry["name"]
-                                .as_str()
-                                .or_else(|| entry["preview"].as_str())
-                                .unwrap_or("")
-                                .to_owned();
-                            *entry = json!({"thread": entry.take(), "snippet": snippet});
-                        }
-                    }
+                filter_thread_ids(&state.params, result["data"].as_array_mut().unwrap());
+                if agents::shared_listing(&state.params)
+                    && let Err(failure) = agents::paginate_listing(&state.params, &mut result)
+                {
+                    return error(state.client_id, failure.to_string());
                 }
                 if result["readStates"].is_object() {
                     let visible: HashSet<_> = result["data"]
