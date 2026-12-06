@@ -854,9 +854,9 @@ impl Translator {
     }
 }
 
-// Claude can omit the private-use delimiter glyphs from the desktop skill.
+// Models can omit the private-use delimiter glyphs from the desktop skill.
 // Accept only a complete standalone visualization reference, outside code fences.
-fn normalize_visualization(text: &str) -> String {
+pub(crate) fn normalize_visualization(text: &str) -> String {
     let mut fenced = false;
     text.split_inclusive('\n')
         .map(|line| {
