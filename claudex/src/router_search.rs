@@ -2,12 +2,12 @@
 use super::*;
 use crate::protocol::{RpcError, RpcResult};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const PARTIAL: &str = "thread/search/partial";
 const CURSOR: &str = "claudex-search:";
 const MAX_SEARCH_BYTES: usize = 65_536;
-// 0.174's thread search limit. A source can page past runs of tied timestamps.
+// Codex's thread search limit. A source can page past runs of tied timestamps.
 const SOURCE_PAGE_SIZE: usize = 100;
 
 pub(super) fn is_merged_cursor(value: &Value) -> bool {
@@ -85,6 +85,9 @@ pub(super) struct Search {
     id: Value,
     mode: Mode,
     query: Value,
+    // Native children start as ordinary sessions. Their public subagent
+    // identity exists only in the router's registry.
+    extra_sources: BTreeSet<String>,
     descending: bool,
     field: &'static str,
     limit: usize,
@@ -172,6 +175,7 @@ impl Search {
             id,
             mode,
             query: params,
+            extra_sources: BTreeSet::new(),
             descending,
             field,
             limit,
@@ -187,12 +191,11 @@ impl Search {
         let (method, mut params) = match side {
             Side::Codex => (self.mode.method(), self.query.clone()),
             _ if source.legacy_list => ("thread/list", claude_list_query(&self.query, None)),
-            // Regular search can carry the router's Codex-only provider filter.
-            _ if self.mode == Mode::Regular => {
-                ("thread/search", claude_list_query(&self.query, None))
-            }
             _ => ("thread/search", self.query.clone()),
         };
+        if let Some(kinds) = params["sourceKinds"].as_array_mut() {
+            kinds.extend(self.extra_sources.iter().map(|kind| json!(kind)));
+        }
         params["cursor"] = json!(source.cursor);
         params["sortDirection"] = json!(if self.descending { "desc" } else { "asc" });
         params["limit"] = json!(SOURCE_PAGE_SIZE);
@@ -388,13 +391,25 @@ impl Router {
                 Some((side, identity))
             })
             .collect();
-        let search = match Search::new(id.clone(), mode, params, facades) {
+        let mut search = match Search::new(id.clone(), mode, params, facades) {
             Ok(search) => search,
             Err(error) => {
                 self.send_client(error.response(id));
                 return;
             }
         };
+        if let Some(kinds) = search.query["sourceKinds"].as_array()
+            && kinds
+                .iter()
+                .any(|kind| kind == "subAgent" || kind == "subAgentThreadSpawn")
+        {
+            for agent in self.agents.registry.agents.values() {
+                let source = agent.thread["source"].as_str().unwrap_or("appServer");
+                if !kinds.iter().any(|kind| kind == source) {
+                    search.extra_sources.insert(source.to_owned());
+                }
+            }
+        }
         // A client can reuse its request ID after cancelling an earlier
         // search. In-flight backend replies belong to this operation alone.
         let key = self.next_merge;
@@ -481,7 +496,15 @@ impl Router {
                 if side == Side::Codex && self.threads.get(id).is_some_and(|owner| *owner != side) {
                     return None;
                 }
-                if !include_delegated && self.agents.registry.agents.contains_key(id) {
+                let delegated = self.agents.registry.agents.contains_key(id);
+                if delegated && !include_delegated {
+                    return None;
+                }
+                if !delegated
+                    && thread["source"]
+                        .as_str()
+                        .is_some_and(|source| search.extra_sources.contains(source))
+                {
                     return None;
                 }
                 if side != Side::Codex {

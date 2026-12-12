@@ -189,7 +189,7 @@ Primary references:
 - [Claude Agent SDK subprocess implementation](https://github.com/anthropics/claude-agent-sdk-python/blob/main/src/claude_agent_sdk/_internal/transport/subprocess_cli.py)
 
 The checked-in schema was generated with
-`codex app-server generate-json-schema --experimental` from Codex CLI 0.174.0,
+`codex app-server generate-json-schema --experimental` from Codex CLI 0.177.3,
 rather than fetched from a moving branch. See [NOTICE](../NOTICE) for attribution.
 See the [0.170 conformance notes](codex-0.170-conformance.md) for changes since
 0.166.0.

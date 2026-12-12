@@ -555,14 +555,31 @@ impl Router {
                     .and_then(|agent| dedicated_model(&agent.agent.provider_id, selected))
                     .unwrap_or(selected);
                 let acp_side = self.acp_model_side(selected);
-                match result {
-                    Ok(catalog)
-                        if catalog["data"].as_array().is_some_and(|models| {
-                            models.iter().any(|model| {
-                                model["id"] == native_model || model["model"] == native_model
-                            })
-                        }) =>
-                    {
+                let selected_model = result.as_ref().map(|catalog| {
+                    catalog["data"]
+                        .as_array()?
+                        .iter()
+                        .find(|model| model["id"] == native_model || model["model"] == native_model)
+                });
+                match selected_model {
+                    Ok(Some(model)) => {
+                        if pending.arguments["effort"] == "persistent"
+                            && (side != Side::Codex
+                                || !model["supportedReasoningEfforts"].as_array().is_some_and(
+                                    |efforts| {
+                                        efforts
+                                            .iter()
+                                            .any(|effort| effort["reasoningEffort"] == "persistent")
+                                    },
+                                ))
+                        {
+                            self.finish_agent_call(
+                                &call,
+                                Err("The selected model does not advertise persistent reasoning"
+                                    .into()),
+                            );
+                            return;
+                        }
                         let parent = pending.parent.clone();
                         let source = pending.side;
                         let step = Step::Snapshot {
@@ -590,7 +607,7 @@ impl Router {
                     }
                     // Existing desktop chats retain the two-harness tool schema.
                     // Prefer a genuine Codex catalog match before consulting ACP.
-                    Ok(_) if side == Side::Codex && acp_side.is_some() => {
+                    Ok(None) if side == Side::Codex && acp_side.is_some() => {
                         self.agent_request(
                             acp_side.unwrap(),
                             "model/list",
@@ -601,14 +618,14 @@ impl Router {
                             },
                         );
                     }
-                    Ok(_) => self.finish_agent_call(
+                    Ok(None) => self.finish_agent_call(
                         &call,
                         Err(
                             "Requested model is not in the selected native harness's catalog"
                                 .into(),
                         ),
                     ),
-                    Err(error) => self.finish_agent_call(&call, Err(error)),
+                    Err(error) => self.finish_agent_call(&call, Err(error.clone())),
                 }
             }
             Step::Snapshot { call, harness } => {

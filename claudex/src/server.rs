@@ -1330,12 +1330,30 @@ impl Server {
                 .filter(|tool| tool.namespace.as_deref() == Some(crate::delegation::NAMESPACE))
                 .collect();
             if !current.is_empty() {
-                if serde_json::to_value(current).map_err(RpcError::internal)? != json!(expected) {
+                let current = serde_json::to_value(current).map_err(RpcError::internal)?;
+                let mut previous = json!(expected);
+                if current == previous {
+                    return Ok(Some(json!({})));
+                }
+                // Accept only the exact catalog saved before the Persistent
+                // effort was added. Never take over a caller-defined namespace.
+                if let Some(spawn) = previous
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|tool| tool["name"] == "spawn_agent")
+                {
+                    spawn["input_schema"]["properties"]["effort"] = json!({"type":"string","enum":["low","medium","high","xhigh","max","ultra"]});
+                }
+                if current != previous {
                     return Err(RpcError::invalid(
                         "The claudex_agents namespace is reserved by the router",
                     ));
                 }
-                return Ok(Some(json!({})));
+                record
+                    .settings
+                    .dynamic_tools
+                    .retain(|tool| tool.namespace.as_deref() != Some(crate::delegation::NAMESPACE));
             }
             if self.active.contains_key(id) {
                 return Err(RpcError::invalid(

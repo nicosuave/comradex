@@ -315,10 +315,10 @@ struct Merge {
     client_id: Value,
     kind: MergeKind,
     params: Value,
-    /// Codex cursor and the sort boundary of the previous merged page.
-    boundary: Option<i64>,
+    list_cursor: ListCursor,
     codex: Option<Result<Value, Value>>,
     codex_pages: Vec<Value>,
+    codex_read_states: serde_json::Map<String, Value>,
     facade_items: Vec<(Side, Value)>,
     /// Read receipts reported with facade pages, by thread id.
     facade_read_states: serde_json::Map<String, Value>,
@@ -910,32 +910,88 @@ fn sort_value(item: &Value, field: &str) -> i64 {
     list_thread(item)[field].as_i64().unwrap_or(0)
 }
 
-fn encode_cursor(codex: &Value, boundary: Option<i64>) -> String {
-    let state = json!({"codex": codex, "boundary": boundary});
-    format!(
-        "{CURSOR_PREFIX}{}",
-        URL_SAFE_NO_PAD.encode(state.to_string())
-    )
+/// Codex bounds each window of merged threads. If the facades push that window
+/// over the client limit, replay only this Codex page and resume after an ID.
+/// Multiple native or facade rows can have the same timestamp.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ListCursor {
+    codex: Value,
+    boundary: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resume: Option<ListResume>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ListResume {
+    after: String,
+    native_limit: Option<u64>,
+    query: Value,
+}
+
+impl ListCursor {
+    fn encode(&self) -> String {
+        format!(
+            "{CURSOR_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(self).unwrap())
+        )
+    }
+
+    fn decode(cursor: &Value) -> Result<Self> {
+        let Some(encoded) = cursor.as_str().and_then(|c| c.strip_prefix(CURSOR_PREFIX)) else {
+            return Ok(Self {
+                codex: cursor.clone(),
+                ..Self::default()
+            });
+        };
+        Ok(serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded)?)?)
+    }
+
+    fn paginate(mut self, params: &Value, result: &mut Value, end: Option<i64>) -> Result<()> {
+        let data = result["data"].as_array_mut().unwrap();
+        let limit = params["limit"].as_u64().unwrap_or(25).clamp(1, 100) as usize;
+        let mut native_limit = params["limit"].as_u64();
+        let query = || {
+            let mut filters = params.as_object().cloned().unwrap_or_default();
+            filters.remove("cursor");
+            filters.remove("limit");
+            Value::Object(filters)
+        };
+        if let Some(resume) = self.resume.take() {
+            if resume.query != query() {
+                anyhow::bail!("Thread-list cursor belongs to another query");
+            }
+            let anchor = data
+                .iter()
+                .position(|row| list_thread(row)["id"] == resume.after)
+                .context("Cursor anchor is no longer in this thread list")?;
+            data.drain(..=anchor);
+            native_limit = resume.native_limit;
+        }
+        if data.len() > limit {
+            data.truncate(limit);
+            self.resume = Some(ListResume {
+                after: list_thread(data.last().unwrap())["id"]
+                    .as_str()
+                    .context("Missing thread ID")?
+                    .to_owned(),
+                native_limit,
+                query: query(),
+            });
+        } else if result["nextCursor"].is_string() {
+            self.codex = result["nextCursor"].take();
+            self.boundary = end.or(self.boundary);
+        } else {
+            return Ok(());
+        }
+        result["nextCursor"] = json!(self.encode());
+        Ok(())
+    }
 }
 
 /// Every Claude owner, independent of the desktop's Codex-driven page.
 fn claude_owner_query(params: &Value, cursor: Option<Value>) -> Value {
     json!({"attachmentType":params["attachmentType"],"identityKey":params["identityKey"],
         "archived":params["archived"],"limit":1000,"cursor":cursor})
-}
-
-/// Router cursors carry Codex's cursor and the sort value where the previous
-/// page ended. Foreign cursors are passed to Codex unchanged.
-fn decode_cursor(cursor: &Value) -> (Value, Option<i64>) {
-    let Some(encoded) = cursor.as_str().and_then(|c| c.strip_prefix(CURSOR_PREFIX)) else {
-        return (cursor.clone(), None);
-    };
-    let state: Value = URL_SAFE_NO_PAD
-        .decode(encoded)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    (state["codex"].clone(), state["boundary"].as_i64())
 }
 
 struct ImageReadError {
@@ -1528,7 +1584,10 @@ impl Router {
             return;
         };
         let params = message["params"].clone();
-        if method == "thread/list" && !self.facades.is_empty() {
+        let routed_list_cursor = params["cursor"]
+            .as_str()
+            .is_some_and(|cursor| cursor.starts_with(CURSOR_PREFIX));
+        if method == "thread/list" && (!self.facades.is_empty() || routed_list_cursor) {
             for field in ["includedThreadIds", "excludedThreadIds"] {
                 if let Err(error) = crate::protocol::thread_id_filter(&params, field) {
                     self.send_client(error.response(id));
@@ -1536,7 +1595,9 @@ impl Router {
                 }
             }
         }
-        if matches!(method.as_str(), "thread/list" | "thread/search")
+        // Only thread/list has a provider filter. Both native searches already
+        // span providers and must be registered before a cancel can arrive.
+        if method == "thread/list"
             && self.local_provider.is_some()
             && params["modelProviders"].is_null()
         {
@@ -1618,6 +1679,7 @@ impl Router {
             }
             "thread/list"
                 if !self.available_facades().is_empty()
+                    || routed_list_cursor
                     || (!self.facades.is_empty() && params["includedThreadIds"].is_array()) =>
             {
                 self.start_merge(id, MergeKind::Threads, params);
@@ -1946,22 +2008,30 @@ impl Router {
         let merge = self.next_merge;
         self.next_merge += 1;
         let mut codex_params = params.clone();
-        let mut boundary = None;
-        if let Some(cursor) = params.get("cursor").filter(|c| !c.is_null()) {
-            let (codex_cursor, previous) = decode_cursor(cursor);
-            codex_params["cursor"] = codex_cursor;
-            boundary = previous;
-        }
+        let mut list_cursor = ListCursor::default();
         let codex_method = match kind {
             MergeKind::Models => "model/list",
             MergeKind::Loaded => "thread/loaded/list",
             MergeKind::Owners => "thread/attachmentOwner/list",
             MergeKind::Threads => "thread/list",
         };
-        if matches!(kind, MergeKind::Threads) && agents::shared_listing(&params) {
-            codex_params.as_object_mut().unwrap().remove("cursor");
-            codex_params["limit"] = json!(1000);
-            boundary = None;
+        if matches!(kind, MergeKind::Threads) {
+            if agents::shared_listing(&params) {
+                codex_params.as_object_mut().unwrap().remove("cursor");
+                codex_params["limit"] = json!(1000);
+            } else if !params["cursor"].is_null() {
+                list_cursor = match ListCursor::decode(&params["cursor"]) {
+                    Ok(cursor) => cursor,
+                    Err(_) => {
+                        self.send_client(error(client_id, "Invalid thread-list cursor"));
+                        return;
+                    }
+                };
+                codex_params["cursor"] = list_cursor.codex.clone();
+                if let Some(resume) = &list_cursor.resume {
+                    codex_params["limit"] = json!(resume.native_limit);
+                }
+            }
         }
         let query = match kind {
             MergeKind::Models => None,
@@ -1983,9 +2053,10 @@ impl Router {
                 client_id,
                 kind,
                 params,
-                boundary,
+                list_cursor,
                 codex: None,
                 codex_pages: vec![],
+                codex_read_states: serde_json::Map::new(),
                 facade_items: vec![],
                 facade_read_states: serde_json::Map::new(),
                 pending_facades: facades.iter().copied().collect(),
@@ -2025,6 +2096,9 @@ impl Router {
                 state
                     .codex_pages
                     .extend(page["data"].as_array().cloned().unwrap_or_default());
+                if let Some(receipts) = page["readStates"].as_object_mut() {
+                    state.codex_read_states.append(receipts);
+                }
                 if let Some(cursor) = page["nextCursor"].as_str() {
                     let mut query = state.params.clone();
                     query["limit"] = json!(1000);
@@ -2032,6 +2106,10 @@ impl Router {
                     next_page = Some(("thread/list", query));
                 } else {
                     page["data"] = json!(std::mem::take(&mut state.codex_pages));
+                    if !state.codex_read_states.is_empty() {
+                        page["readStates"] =
+                            Value::Object(std::mem::take(&mut state.codex_read_states));
+                    }
                     state.codex = Some(Ok(page));
                 }
             }
@@ -2215,7 +2293,7 @@ impl Router {
                     data.last().map(|item| sort_value(item, field))
                 };
                 let in_window = |value: i64| {
-                    let after_previous = state.boundary.is_none_or(|boundary| {
+                    let after_previous = state.list_cursor.boundary.is_none_or(|boundary| {
                         if descending {
                             value < boundary
                         } else {
@@ -2279,9 +2357,12 @@ impl Router {
                 result["data"] = json!(merged);
                 self.decorate_agent_listing(&state.params, &mut result);
                 filter_thread_ids(&state.params, result["data"].as_array_mut().unwrap());
-                if agents::shared_listing(&state.params)
-                    && let Err(failure) = agents::paginate_listing(&state.params, &mut result)
-                {
+                let pagination = if agents::shared_listing(&state.params) {
+                    agents::paginate_listing(&state.params, &mut result)
+                } else {
+                    state.list_cursor.paginate(&state.params, &mut result, end)
+                };
+                if let Err(failure) = pagination {
                     return error(state.client_id, failure.to_string());
                 }
                 if result["readStates"].is_object() {
@@ -2296,10 +2377,6 @@ impl Router {
                         .as_object_mut()
                         .unwrap()
                         .retain(|id, _| visible.contains(id));
-                }
-                if !last_page {
-                    let boundary = end.or(state.boundary);
-                    result["nextCursor"] = json!(encode_cursor(&result["nextCursor"], boundary));
                 }
                 if result.get("backwardsCursor").is_some() {
                     result["backwardsCursor"] = Value::Null;
@@ -2953,12 +3030,17 @@ mod tests {
 
     #[test]
     fn cursors_round_trip_and_pass_foreign_cursors_through() {
-        let cursor = encode_cursor(&json!("codex-page-2"), Some(17));
-        assert_eq!(
-            decode_cursor(&json!(cursor)),
-            (json!("codex-page-2"), Some(17))
-        );
-        assert_eq!(decode_cursor(&json!("raw")), (json!("raw"), None));
+        let cursor = ListCursor {
+            codex: json!("codex-page-2"),
+            boundary: Some(17),
+            resume: None,
+        };
+        let decoded = ListCursor::decode(&json!(cursor.encode())).unwrap();
+        assert_eq!(decoded.codex, "codex-page-2");
+        assert_eq!(decoded.boundary, Some(17));
+        let raw = ListCursor::decode(&json!("raw")).unwrap();
+        assert_eq!(raw.codex, "raw");
+        assert_eq!(raw.boundary, None);
     }
 
     #[tokio::test]

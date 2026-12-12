@@ -214,7 +214,7 @@ fn update_settings(thread: &str, params: &Value, effective: &mut HashMap<String,
 }
 
 fn thread(id: &str, created: i64, model: &str, turns: usize) -> Value {
-    json!({"id": id, "preview": "", "modelProvider": "openai", "model": model,
+    json!({"id": id, "preview": "", "modelProvider": "openai", "model": model, "source":"appServer",
         "createdAt": created, "updatedAt": created, "recencyAt": created, "turns": [],
         "status": {"type": "idle"}, "fakeTurns": turns})
 }
@@ -286,6 +286,7 @@ fn main() {
             ),
             "model/list" => Ok(json!({"data": [
                 {"id": "gpt-fake", "model": "gpt-fake", "displayName": "GPT Fake", "isDefault": true,
+                    "supportedReasoningEfforts":[{"reasoningEffort":"persistent","description":"Keep working on long-running tasks"}],
                     "serviceTiers": [{"id":"ultrafast", "name":"Ultrafast", "description":"Fixture speed tier"}]},
                 {"id": "gpt-fake-mini", "model": "gpt-fake-mini", "displayName": "GPT Fake Mini", "isDefault": false}
             ], "nextCursor": null})),
@@ -628,13 +629,19 @@ fn main() {
                 let mut listed: Vec<Value> = threads
                     .iter()
                     .filter(|t| {
-                        p["modelProviders"].as_array().map_or(
-                            t["modelProvider"] == "openai",
-                            |providers| {
-                                providers.is_empty() || providers.contains(&t["modelProvider"])
-                            },
-                        ) && (p["parentThreadId"].is_null()
-                            || t["parentThreadId"] == p["parentThreadId"])
+                        (method != "thread/list"
+                            || p["modelProviders"].as_array().map_or(
+                                t["modelProvider"] == "openai",
+                                |providers| {
+                                    providers.is_empty() || providers.contains(&t["modelProvider"])
+                                },
+                            ))
+                            && (method == "thread/list"
+                                || p["sourceKinds"].as_array().is_none_or(|kinds| {
+                                    kinds.is_empty() || kinds.contains(&t["source"])
+                                }))
+                            && (p["parentThreadId"].is_null()
+                                || t["parentThreadId"] == p["parentThreadId"])
                             && (p["ancestorThreadId"].is_null()
                                 || t["parentThreadId"] == p["ancestorThreadId"])
                             && p["searchTerm"].as_str().is_none_or(|term| {

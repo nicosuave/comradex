@@ -1,6 +1,6 @@
-# Compatibility with Codex app-server 0.174.0
+# Compatibility with Codex app-server 0.177.3
 
-The wire schema is `protocol/codex-0.174.0.json`. The facade advertises the supported subset below in `initialize`. The [0.170 conformance notes](docs/codex-0.170-conformance.md) document the previous upgrade.
+The wire schema is `protocol/codex-0.177.3.json`. The facade advertises the supported subset below in `initialize`. The [0.170 conformance notes](docs/codex-0.170-conformance.md) document the previous upgrade.
 
 ## Client methods
 
