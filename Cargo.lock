@@ -294,7 +294,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "claude-codex-server"
-version = "0.20.3"
+version = "0.20.4"
 dependencies = [
  "anyhow",
  "base64",
@@ -352,7 +352,7 @@ checksum = "6e8ccc4ea9f6acc32d102c0f6d471d11d913ad15f20c04de743374861fa1d414"
 
 [[package]]
 name = "comradex"
-version = "0.20.3"
+version = "0.20.4"
 dependencies = [
  "anyhow",
  "async-compression",
