@@ -330,7 +330,7 @@ impl Model {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Thread {
     pub native_id: String,
     pub model: String,
@@ -449,6 +449,9 @@ impl Integration {
             previous.native_id != thread.native_id && expected != Some(previous.native_id.as_str())
         }) {
             bail!("self-hosted chat already has a different native identity");
+        }
+        if self.threads.get(public) == Some(&thread) {
+            return Ok(());
         }
         let mut threads = self.threads.clone();
         threads.insert(public.to_owned(), thread);

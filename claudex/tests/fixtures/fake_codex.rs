@@ -91,7 +91,8 @@ impl Drop for Mcp {
 type Histories = Arc<Mutex<HashMap<String, Vec<Value>>>>;
 
 fn complete(thread: &str, turn: &str, text: &str, status: &str, histories: &Histories) {
-    let turn = json!({"id":turn,"status":status,"items":[{"type":"agentMessage","id":uuid::Uuid::new_v4().to_string(),"text":text,"phase":"final_answer"}],"error":null});
+    let item = json!({"type":"agentMessage","id":uuid::Uuid::new_v4().to_string(),"text":text,"phase":"final_answer"});
+    let turn = json!({"id":turn,"status":status,"items":[item],"error":null});
     let mut history = histories.lock().unwrap();
     let turns = history.entry(thread.into()).or_default();
     if let Some(entry) = turns.iter_mut().find(|entry| entry["id"] == turn["id"]) {
@@ -100,6 +101,9 @@ fn complete(thread: &str, turn: &str, text: &str, status: &str, histories: &Hist
         turns.push(turn.clone());
     }
     drop(history);
+    emit(
+        json!({"method":"item/completed","params":{"threadId":thread,"turnId":turn["id"],"item":item}}),
+    );
     emit(json!({"method":"turn/completed","params":{"threadId":thread,"turn":turn}}));
 }
 
@@ -187,11 +191,22 @@ fn emit(value: Value) {
     out.flush().unwrap();
 }
 
-fn update_settings(thread: &str, params: &Value, effective: &mut HashMap<String, Value>) {
+fn update_settings(
+    thread: &str,
+    params: &Value,
+    effective: &mut HashMap<String, Value>,
+    notify: bool,
+) {
     let Some(settings) = effective.get_mut(thread) else {
         return;
     };
     let previous = settings.clone();
+    if let Some(model) = params["collaborationMode"]["settings"]["model"]
+        .as_str()
+        .or_else(|| params["model"].as_str())
+    {
+        settings["model"] = json!(model);
+    }
     for field in [
         "cwd",
         "approvalPolicy",
@@ -205,7 +220,7 @@ fn update_settings(thread: &str, params: &Value, effective: &mut HashMap<String,
     if let Some(policy) = params.get("sandboxPolicy").filter(|value| !value.is_null()) {
         settings["sandbox"] = policy.clone();
     }
-    if *settings != previous {
+    if notify && *settings != previous {
         let mut reported = settings.clone();
         reported["sandboxPolicy"] = reported.as_object_mut().unwrap().remove("sandbox").unwrap();
         emit(json!({"method":"thread/settings/updated","params":{
@@ -248,6 +263,7 @@ fn main() {
     let mut members = HashMap::<String, Vec<String>>::new();
     let mut serial = 0u64;
     let mut default_model = "gpt-fake".to_owned();
+    let mut notify_settings = true;
     let mut effective = HashMap::<String, Value>::new();
     let mut mcps = HashMap::<String, Arc<Mutex<Mcp>>>::new();
     let histories: Histories = Arc::new(Mutex::new(HashMap::new()));
@@ -280,10 +296,15 @@ fn main() {
         requests.push(method.to_owned());
         let p = &message["params"];
         let result = match method {
-            "initialize" => Ok(
-                json!({"userAgent": "codex_cli_rs/9.9.9-fake", "codexHome": "/fake",
-                "platformFamily": "unix", "platformOs": "macos", "args": args}),
-            ),
+            "initialize" => {
+                notify_settings = p["capabilities"]["optOutNotificationMethods"]
+                    .as_array()
+                    .is_none_or(|methods| !methods.contains(&json!("thread/settings/updated")));
+                Ok(
+                    json!({"userAgent": "codex_cli_rs/9.9.9-fake", "codexHome": "/fake",
+                    "platformFamily": "unix", "platformOs": "macos", "args": args}),
+                )
+            }
             "model/list" => Ok(json!({"data": [
                 {"id": "gpt-fake", "model": "gpt-fake", "displayName": "GPT Fake", "isDefault": true,
                     "supportedReasoningEfforts":[{"reasoningEffort":"persistent","description":"Keep working on long-running tasks"}],
@@ -346,7 +367,7 @@ fn main() {
                     continue;
                 }
                 let thread_id = p["threadId"].as_str().unwrap_or("");
-                update_settings(thread_id, p, &mut effective);
+                update_settings(thread_id, p, &mut effective, notify_settings);
                 match threads.iter_mut().find(|t| t["id"] == thread_id) {
                     Some(thread) => {
                         thread["fakeTurns"] = json!(thread["fakeTurns"].as_u64().unwrap() + 1);
@@ -435,9 +456,14 @@ fn main() {
                     );
                 }
                 threads
-                    .iter()
+                    .iter_mut()
                     .find(|t| t["id"] == thread_id)
                     .map(|t| {
+                        if method == "thread/resume" && t["modelProvider"] == "claudex-local" {
+                            // Genuine Codex uses its current config default when
+                            // resuming a local-provider thread without a model.
+                            t["model"] = p["model"].as_str().unwrap_or(&default_model).into();
+                        }
                         let mut thread = t.clone();
                         thread["turns"] = json!(
                             histories
@@ -454,9 +480,45 @@ fn main() {
                         result["thread"] = thread;
                         result["model"] = t["model"].clone();
                         result["modelProvider"] = t["modelProvider"].clone();
+                        if p["initialTurnsPage"].is_object() {
+                            result["initialTurnsPage"] = json!({"data":result["thread"]["turns"]});
+                        }
                         result
                     })
                     .ok_or("thread not found")
+            }
+            "thread/timeline/list" => {
+                let thread = p["threadId"].as_str().unwrap();
+                let histories = histories.lock().unwrap();
+                let turns = histories.get(thread).map_or(&[][..], Vec::as_slice);
+                claude_codex_server::timeline::list(thread, turns, p)
+                    .map_err(|_| "invalid timeline cursor")
+            }
+            "thread/turns/list" | "thread/items/list" | "thread/items/read" => {
+                let histories = histories.lock().unwrap();
+                let turns = histories.get(p["threadId"].as_str().unwrap());
+                if method == "thread/turns/list" {
+                    Ok(json!({"data":turns.cloned().unwrap_or_default()}))
+                } else {
+                    let entries: Vec<_> = turns
+                        .into_iter()
+                        .flatten()
+                        .filter(|turn| p["turnId"].is_null() || p["turnId"] == turn["id"])
+                        .flat_map(|turn| {
+                            turn["items"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .map(|item| json!({"turnId":turn["id"],"item":item}))
+                        })
+                        .filter(|entry| {
+                            p["itemIds"]
+                                .as_array()
+                                .is_none_or(|ids| ids.contains(&entry["item"]["id"]))
+                        })
+                        .collect();
+                    Ok(json!({"data":entries}))
+                }
             }
             "turn/interrupt" => match active.get(p["threadId"].as_str().unwrap()) {
                 Some((turn, cancel)) if *turn == p["turnId"] => {
@@ -508,11 +570,17 @@ fn main() {
             },
             "thread/settings/update" => match threads.iter_mut().find(|t| t["id"] == p["threadId"])
             {
+                Some(_) if p["model"] == "mlx-start-fails" => Err("fixture refused MLX settings"),
                 Some(thread) => {
                     if let Some(model) = p.get("model") {
                         thread["model"] = model.clone();
                     }
-                    update_settings(p["threadId"].as_str().unwrap(), p, &mut effective);
+                    update_settings(
+                        p["threadId"].as_str().unwrap(),
+                        p,
+                        &mut effective,
+                        notify_settings,
+                    );
                     Ok(json!({}))
                 }
                 None => Err("thread not found"),
