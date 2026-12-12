@@ -622,7 +622,7 @@ fn run_prompt(
             agent.update(session_id, json!({"sessionUpdate": "tool_call_update", "toolCallId": "call-gone", "status": "failed"}));
             "withdrawn".into()
         }
-        "desktop-tool" | "plugin-tool" => {
+        "desktop-tool" | "desktop-structured-tool" | "plugin-tool" => {
             let server = session
                 .mcp_servers
                 .first()
@@ -650,7 +650,7 @@ fn run_prompt(
             };
             let name = spec["name"].as_str().unwrap().to_owned();
             let mut preview = arguments.clone();
-            let tool_name = if script(prompt) == "desktop-tool" {
+            let tool_name = if command.starts_with("desktop-") {
                 preview["toolSummary"] = json!("Look up the fixture");
                 format!("mcp_codex_desktop_{name}")
             } else {
@@ -678,12 +678,16 @@ fn run_prompt(
                     "params": {"name": name, "arguments": arguments}}))
                 .unwrap();
             agent.update(session_id, json!({"sessionUpdate": "tool_call_update", "toolCallId": "call-desktop", "status": "completed"}));
-            format!(
-                "desktop result: {}",
-                result["result"]["content"][0]["text"]
-                    .as_str()
-                    .unwrap_or("none")
-            )
+            if command == "desktop-structured-tool" {
+                result["result"].to_string()
+            } else {
+                format!(
+                    "desktop result: {}",
+                    result["result"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap_or("none")
+                )
+            }
         }
         "plan" => {
             agent.update(

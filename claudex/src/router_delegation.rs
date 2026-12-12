@@ -555,14 +555,31 @@ impl Router {
                     .and_then(|agent| dedicated_model(&agent.agent.provider_id, selected))
                     .unwrap_or(selected);
                 let acp_side = self.acp_model_side(selected);
-                match result {
-                    Ok(catalog)
-                        if catalog["data"].as_array().is_some_and(|models| {
-                            models.iter().any(|model| {
-                                model["id"] == native_model || model["model"] == native_model
-                            })
-                        }) =>
-                    {
+                let selected_model = result.as_ref().map(|catalog| {
+                    catalog["data"]
+                        .as_array()?
+                        .iter()
+                        .find(|model| model["id"] == native_model || model["model"] == native_model)
+                });
+                match selected_model {
+                    Ok(Some(model)) => {
+                        if pending.arguments["effort"] == "persistent"
+                            && (side != Side::Codex
+                                || !model["supportedReasoningEfforts"].as_array().is_some_and(
+                                    |efforts| {
+                                        efforts
+                                            .iter()
+                                            .any(|effort| effort["reasoningEffort"] == "persistent")
+                                    },
+                                ))
+                        {
+                            self.finish_agent_call(
+                                &call,
+                                Err("The selected model does not advertise persistent reasoning"
+                                    .into()),
+                            );
+                            return;
+                        }
                         let parent = pending.parent.clone();
                         let source = pending.side;
                         let step = Step::Snapshot {
@@ -590,7 +607,7 @@ impl Router {
                     }
                     // Existing desktop chats retain the two-harness tool schema.
                     // Prefer a genuine Codex catalog match before consulting ACP.
-                    Ok(_) if side == Side::Codex && acp_side.is_some() => {
+                    Ok(None) if side == Side::Codex && acp_side.is_some() => {
                         self.agent_request(
                             acp_side.unwrap(),
                             "model/list",
@@ -601,14 +618,14 @@ impl Router {
                             },
                         );
                     }
-                    Ok(_) => self.finish_agent_call(
+                    Ok(None) => self.finish_agent_call(
                         &call,
                         Err(
                             "Requested model is not in the selected native harness's catalog"
                                 .into(),
                         ),
                     ),
-                    Err(error) => self.finish_agent_call(&call, Err(error)),
+                    Err(error) => self.finish_agent_call(&call, Err(error.clone())),
                 }
             }
             Step::Snapshot { call, harness } => {
@@ -1139,12 +1156,20 @@ impl Router {
         }
         // Backend relation indexes cannot traverse another harness. The shared
         // registry supplies those edges while native indexes retain native ones.
+        let included = crate::protocol::thread_id_filter(params, "includedThreadIds")
+            .ok()
+            .flatten();
+        let excluded = crate::protocol::thread_id_filter(params, "excludedThreadIds")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         for agent in self.agents.registry.agents.values() {
             // Delegated children are ordinary threads, never attached ones.
             if !params["attachedToThreadId"].is_null()
-                || params["excludedThreadIds"]
-                    .as_array()
-                    .is_some_and(|ids| ids.contains(&json!(agent.id)))
+                || included
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(&agent.id))
+                || excluded.contains(&agent.id)
                 || parent.is_some_and(|parent| agent.parent != parent)
                 || ancestor
                     .is_some_and(|ancestor| !self.agents.registry.related(agent, ancestor, true))
@@ -1495,7 +1520,8 @@ impl Call {
 }
 
 pub(super) fn shared_listing(params: &Value) -> bool {
-    !params["parentThreadId"].is_null()
+    params["includedThreadIds"].is_array()
+        || !params["parentThreadId"].is_null()
         || !params["ancestorThreadId"].is_null()
         || params["sourceKinds"].as_array().is_some_and(|kinds| {
             kinds
@@ -1504,8 +1530,8 @@ pub(super) fn shared_listing(params: &Value) -> bool {
         })
 }
 
-/// Relation indexes stop at a harness boundary. Page the collected native and
-/// shared edges together, using timestamp + identity so equal timestamps work.
+/// Page bounded ID queries and cross-harness relations after combining them,
+/// using timestamp + identity so equal timestamps work.
 pub(super) fn paginate_listing(params: &Value, result: &mut Value) -> Result<()> {
     const PREFIX: &str = "claudex-agents-list:";
     let mut query = params.clone();
@@ -1564,7 +1590,11 @@ pub(super) fn paginate_listing(params: &Value, result: &mut Value) -> Result<()>
             });
         }
     }
-    let limit = params["limit"].as_u64().unwrap_or(50).clamp(1, 1000) as usize;
+    let limit = if params["includedThreadIds"].is_array() {
+        params["limit"].as_u64().unwrap_or(25).clamp(1, 100)
+    } else {
+        params["limit"].as_u64().unwrap_or(50).clamp(1, 1000)
+    } as usize;
     let next = if data.len() > limit {
         data.truncate(limit);
         let last = data.last().unwrap();

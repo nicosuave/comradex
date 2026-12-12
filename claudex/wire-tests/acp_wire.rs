@@ -15,8 +15,7 @@ const DEADLINE: Duration = Duration::from_secs(20);
 fn schemas() -> &'static HashMap<String, jsonschema::Validator> {
     static SCHEMAS: OnceLock<HashMap<String, jsonschema::Validator>> = OnceLock::new();
     SCHEMAS.get_or_init(|| {
-        let root: Value =
-            serde_json::from_str(include_str!("../protocol/codex-0.170.0.json")).unwrap();
+        let root: Value = serde_json::from_str(claude_codex_server::protocol::SCHEMA).unwrap();
         let mut validators = HashMap::new();
         for name in [
             "ServerNotification",
@@ -906,6 +905,7 @@ async fn desktop_tools_reach_the_agent_through_the_mcp_bridge() {
     assert_eq!(call["params"]["namespace"], "desktop");
     assert_eq!(call["params"]["tool"], "lookup");
     assert_eq!(call["params"]["arguments"], json!({"query":"abc"}));
+    assert_eq!(call["params"]["supportedResultFormat"], "structuredContent");
     // The facade validated and allowed the agent's permission request itself.
     assert!(
         client
@@ -931,6 +931,36 @@ async fn desktop_tools_reach_the_agent_through_the_mcp_bridge() {
         .collect();
     assert_eq!(dynamic.len(), 1, "{completed}");
     assert_eq!(dynamic[0]["success"], true);
+    for (reply, success, text) in [
+        (
+            json!({"success":true,"structuredContent":{"value":"found it"}}),
+            true,
+            r#"{"value":"found it"}"#,
+        ),
+        (
+            json!({"success":false,"errorMessage":"lookup failed"}),
+            false,
+            "lookup failed",
+        ),
+    ] {
+        let turn = client.start(&thread, "desktop-structured-tool").await;
+        let call = client.server_request("item/tool/call", &turn).await;
+        assert_eq!(call["params"]["supportedResultFormat"], "structuredContent");
+        client.answer(&call, reply.clone()).await;
+        let completed = client.completed(&turn).await;
+        let mcp: Value = serde_json::from_str(&Client::reply(&completed)).unwrap();
+        assert_eq!(mcp["isError"], !success);
+        assert_eq!(mcp["content"][0]["text"], text);
+        assert_eq!(mcp["structuredContent"], reply["structuredContent"]);
+        let item = completed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == call["params"]["callId"])
+            .unwrap();
+        assert_eq!(item["success"], success);
+        assert_eq!(item["contentItems"][0]["text"], text);
+    }
     client.close().await;
 }
 

@@ -229,7 +229,7 @@ fn update_settings(
 }
 
 fn thread(id: &str, created: i64, model: &str, turns: usize) -> Value {
-    json!({"id": id, "preview": "", "modelProvider": "openai", "model": model,
+    json!({"id": id, "preview": "", "modelProvider": "openai", "model": model, "source":"appServer",
         "createdAt": created, "updatedAt": created, "recencyAt": created, "turns": [],
         "status": {"type": "idle"}, "fakeTurns": turns})
 }
@@ -269,6 +269,7 @@ fn main() {
     let histories: Histories = Arc::new(Mutex::new(HashMap::new()));
     let mut active = HashMap::<String, (String, Arc<AtomicBool>)>::new();
     let mut permissions = HashMap::<String, (String, String)>::new();
+    let mut held_searches = HashMap::<(String, String), Value>::new();
     for line in io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let Some(method) = message["method"].as_str() else {
@@ -306,6 +307,7 @@ fn main() {
             }
             "model/list" => Ok(json!({"data": [
                 {"id": "gpt-fake", "model": "gpt-fake", "displayName": "GPT Fake", "isDefault": true,
+                    "supportedReasoningEfforts":[{"reasoningEffort":"persistent","description":"Keep working on long-running tasks"}],
                     "serviceTiers": [{"id":"ultrafast", "name":"Ultrafast", "description":"Fixture speed tier"}]},
                 {"id": "gpt-fake-mini", "model": "gpt-fake-mini", "displayName": "GPT Fake Mini", "isDefault": false}
             ], "nextCursor": null})),
@@ -669,26 +671,57 @@ fn main() {
                     Ok(json!({}))
                 }
             }
-            "thread/list" | "thread/search" => {
+            "thread/search" | "thread/search/stream" if p["searchTerm"] == "hold search" => {
+                held_searches.insert((method.to_owned(), id.to_string()), id.clone());
+                continue;
+            }
+            "thread/search/cancel" | "thread/search/stream/cancel" => {
+                let search_method = method.strip_suffix("/cancel").unwrap().to_owned();
+                if let Some(search) =
+                    held_searches.remove(&(search_method, p["requestId"].to_string()))
+                {
+                    emit(json!({"id":search,"error":{"code":-32600,
+                        "message":"thread search cancelled"}}));
+                    // The router must never pass a late private notification to the client.
+                    emit(json!({"method":"thread/search/partial",
+                        "params":{"requestId":search,"data":[]}}));
+                }
+                Ok(json!({}))
+            }
+            "thread/list" | "thread/search" | "thread/search/stream" => {
                 let field = match p["sortKey"].as_str() {
                     Some("updated_at") => "updatedAt",
+                    Some("recency_at") => "recencyAt",
                     _ => "createdAt",
                 };
                 let mut listed: Vec<Value> = threads
                     .iter()
                     .filter(|t| {
-                        p["modelProviders"].as_array().map_or(
-                            t["modelProvider"] == "openai",
-                            |providers| {
-                                providers.is_empty() || providers.contains(&t["modelProvider"])
-                            },
-                        ) && (p["parentThreadId"].is_null()
-                            || t["parentThreadId"] == p["parentThreadId"])
+                        (method != "thread/list"
+                            || p["modelProviders"].as_array().map_or(
+                                t["modelProvider"] == "openai",
+                                |providers| {
+                                    providers.is_empty() || providers.contains(&t["modelProvider"])
+                                },
+                            ))
+                            && (method == "thread/list"
+                                || p["sourceKinds"].as_array().is_none_or(|kinds| {
+                                    kinds.is_empty() || kinds.contains(&t["source"])
+                                }))
+                            && (p["parentThreadId"].is_null()
+                                || t["parentThreadId"] == p["parentThreadId"])
                             && (p["ancestorThreadId"].is_null()
                                 || t["parentThreadId"] == p["ancestorThreadId"])
-                            && p["searchTerm"]
-                                .as_str()
-                                .is_none_or(|term| t["id"].as_str().unwrap().contains(term))
+                            && p["searchTerm"].as_str().is_none_or(|term| {
+                                t["id"].as_str().unwrap().contains(term)
+                                    || t["name"].as_str().is_some_and(|name| name.contains(term))
+                            })
+                            && p["includedThreadIds"]
+                                .as_array()
+                                .is_none_or(|ids| ids.contains(&t["id"]))
+                            && p["excludedThreadIds"]
+                                .as_array()
+                                .is_none_or(|ids| !ids.contains(&t["id"]))
                             && p.get("sectionId")
                                 .is_none_or(|section| t["section"]["id"] == *section)
                     })
@@ -701,7 +734,10 @@ fn main() {
                         .unwrap_or_default();
                     listed.sort_by_key(|t| order.iter().position(|id| t["id"] == id.as_str()));
                 } else {
-                    listed.sort_by_key(|t| -t[field].as_i64().unwrap());
+                    listed.sort_by_key(|t| (t[field].as_i64().unwrap(), t["id"].to_string()));
+                    if p["sortDirection"] != "asc" {
+                        listed.reverse();
+                    }
                 }
                 let start: usize = p["cursor"]
                     .as_str()
@@ -712,14 +748,18 @@ fn main() {
                 let page: Vec<Value> = listed[start.min(end)..end]
                     .iter()
                     .map(|t| {
-                        if method == "thread/search" {
-                            json!({"thread": t, "snippet": t["preview"]})
+                        if method != "thread/list" {
+                            json!({"thread": t, "snippet": t["name"].as_str().unwrap_or("")})
                         } else {
                             t.clone()
                         }
                     })
                     .collect();
                 let next = (end < listed.len()).then(|| format!("fake:{end}"));
+                if method == "thread/search/stream" && !page.is_empty() {
+                    emit(json!({"method":"thread/search/partial",
+                        "params":{"requestId":id,"data":page}}));
+                }
                 Ok(json!({"data": page, "nextCursor": next, "backwardsCursor": "fake-backwards"}))
             }
             "fake/state" => Ok(

@@ -29,8 +29,10 @@ For example, a Codex parent can call:
 }
 ```
 
-A Claude parent uses `harness: "codex"` and a model from Codex's catalog. Cross-
-harness children receive a fresh task briefing; transcripts are not forked.
+A Claude parent uses `harness: "codex"` and a model from Codex's catalog.
+For long-running tasks, use `effort: "persistent"` with a model such as
+`gpt-6.3-astra` when its `supportedReasoningEfforts` includes that setting.
+Cross-harness children receive a fresh task briefing without the parent transcript.
 For a configured ACP provider, use `harness: "acp"` and the exact model ID from
 the desktop picker, such as `gemini-4-neon`. The router checks both the configured
 model list and the provider's catalog before creating the child. Existing chats

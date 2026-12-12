@@ -38,7 +38,8 @@ pub fn catalog() -> Vec<Value> {
             "Start a visible child agent in Codex, Claude or the configured ACP provider. ACP requires an advertised model and a full-access parent. Supply a self-contained task briefing. Workspace and native approvals are inherited. Returns agent_id immediately; use wait_agent for the result.",
             json!({"harness":{"type":"string","enum":["codex","claude","acp"]},"model":target,"message":text,
                 "name":{"type":"string","minLength":1,"maxLength":120},
-                "effort":{"type":"string","enum":["low","medium","high","xhigh","max","ultra"]}}),
+                "effort":{"type":"string","enum":["low","medium","high","xhigh","max","ultra","persistent"],
+                    "description":"Use an effort advertised by the selected model. Persistent is available on supported Codex models for long-running tasks."}}),
             &["harness", "model", "message"],
         ),
         tool(

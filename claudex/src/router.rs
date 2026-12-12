@@ -58,6 +58,8 @@ const CLAUDE_LIST_FILTERS: &[&str] = &[
     "ancestorThreadId",
     "attachedToThreadId",
     "includeAttachedThreads",
+    "includedThreadIds",
+    "excludedThreadIds",
 ];
 
 /// Codex app (connector) methods. A chat's `threadId` only selects Codex's
@@ -96,6 +98,8 @@ macro_rules! note {
 mod agents;
 #[path = "router_local_provider.rs"]
 mod local_provider;
+#[path = "router_search.rs"]
+mod search;
 
 /// Whether `args` (everything after the codex executable) is the desktop's
 /// stdio app-server launch. Anything else runs genuine Codex unchanged.
@@ -293,6 +297,7 @@ enum Continuation {
         merge: u64,
         side: Side,
     },
+    Search(u64),
     Delegation {
         side: Side,
         step: agents::Step,
@@ -301,7 +306,7 @@ enum Continuation {
 
 enum MergeKind {
     Models,
-    Threads { search: bool },
+    Threads,
     Loaded,
     Owners,
 }
@@ -310,10 +315,10 @@ struct Merge {
     client_id: Value,
     kind: MergeKind,
     params: Value,
-    /// Codex cursor and the sort boundary of the previous merged page.
-    boundary: Option<i64>,
+    list_cursor: ListCursor,
     codex: Option<Result<Value, Value>>,
     codex_pages: Vec<Value>,
+    codex_read_states: serde_json::Map<String, Value>,
     facade_items: Vec<(Side, Value)>,
     /// Read receipts reported with facade pages, by thread id.
     facade_read_states: serde_json::Map<String, Value>,
@@ -402,6 +407,7 @@ pub struct Router {
     next_internal: u64,
     known_claude_models: HashSet<String>,
     merges: HashMap<u64, Merge>,
+    searches: HashMap<u64, search::Search>,
     next_merge: u64,
     /// Client requests waiting for a routing fact, in arrival order.
     queue: VecDeque<Value>,
@@ -904,32 +910,88 @@ fn sort_value(item: &Value, field: &str) -> i64 {
     list_thread(item)[field].as_i64().unwrap_or(0)
 }
 
-fn encode_cursor(codex: &Value, boundary: Option<i64>) -> String {
-    let state = json!({"codex": codex, "boundary": boundary});
-    format!(
-        "{CURSOR_PREFIX}{}",
-        URL_SAFE_NO_PAD.encode(state.to_string())
-    )
+/// Codex bounds each window of merged threads. If the facades push that window
+/// over the client limit, replay only this Codex page and resume after an ID.
+/// Multiple native or facade rows can have the same timestamp.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ListCursor {
+    codex: Value,
+    boundary: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resume: Option<ListResume>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ListResume {
+    after: String,
+    native_limit: Option<u64>,
+    query: Value,
+}
+
+impl ListCursor {
+    fn encode(&self) -> String {
+        format!(
+            "{CURSOR_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(self).unwrap())
+        )
+    }
+
+    fn decode(cursor: &Value) -> Result<Self> {
+        let Some(encoded) = cursor.as_str().and_then(|c| c.strip_prefix(CURSOR_PREFIX)) else {
+            return Ok(Self {
+                codex: cursor.clone(),
+                ..Self::default()
+            });
+        };
+        Ok(serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded)?)?)
+    }
+
+    fn paginate(mut self, params: &Value, result: &mut Value, end: Option<i64>) -> Result<()> {
+        let data = result["data"].as_array_mut().unwrap();
+        let limit = params["limit"].as_u64().unwrap_or(25).clamp(1, 100) as usize;
+        let mut native_limit = params["limit"].as_u64();
+        let query = || {
+            let mut filters = params.as_object().cloned().unwrap_or_default();
+            filters.remove("cursor");
+            filters.remove("limit");
+            Value::Object(filters)
+        };
+        if let Some(resume) = self.resume.take() {
+            if resume.query != query() {
+                anyhow::bail!("Thread-list cursor belongs to another query");
+            }
+            let anchor = data
+                .iter()
+                .position(|row| list_thread(row)["id"] == resume.after)
+                .context("Cursor anchor is no longer in this thread list")?;
+            data.drain(..=anchor);
+            native_limit = resume.native_limit;
+        }
+        if data.len() > limit {
+            data.truncate(limit);
+            self.resume = Some(ListResume {
+                after: list_thread(data.last().unwrap())["id"]
+                    .as_str()
+                    .context("Missing thread ID")?
+                    .to_owned(),
+                native_limit,
+                query: query(),
+            });
+        } else if result["nextCursor"].is_string() {
+            self.codex = result["nextCursor"].take();
+            self.boundary = end.or(self.boundary);
+        } else {
+            return Ok(());
+        }
+        result["nextCursor"] = json!(self.encode());
+        Ok(())
+    }
 }
 
 /// Every Claude owner, independent of the desktop's Codex-driven page.
 fn claude_owner_query(params: &Value, cursor: Option<Value>) -> Value {
     json!({"attachmentType":params["attachmentType"],"identityKey":params["identityKey"],
         "archived":params["archived"],"limit":1000,"cursor":cursor})
-}
-
-/// Router cursors carry Codex's cursor and the sort value where the previous
-/// page ended. Foreign cursors are passed to Codex unchanged.
-fn decode_cursor(cursor: &Value) -> (Value, Option<i64>) {
-    let Some(encoded) = cursor.as_str().and_then(|c| c.strip_prefix(CURSOR_PREFIX)) else {
-        return (cursor.clone(), None);
-    };
-    let state: Value = URL_SAFE_NO_PAD
-        .decode(encoded)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    (state["codex"].clone(), state["boundary"].as_i64())
 }
 
 struct ImageReadError {
@@ -1006,6 +1068,21 @@ fn claude_list_query(params: &Value, cursor: Option<Value>) -> Value {
     query
 }
 
+fn filter_thread_ids(params: &Value, rows: &mut Vec<Value>) {
+    let included = crate::protocol::thread_id_filter(params, "includedThreadIds")
+        .expect("validated thread list");
+    let excluded = crate::protocol::thread_id_filter(params, "excludedThreadIds")
+        .expect("validated thread list");
+    if included.is_some() || excluded.is_some() {
+        rows.retain(|row| {
+            list_thread(row)["id"].as_str().is_some_and(|id| {
+                included.as_ref().is_none_or(|ids| ids.contains(id))
+                    && excluded.as_ref().is_none_or(|ids| !ids.contains(id))
+            })
+        });
+    }
+}
+
 impl Router {
     fn new(
         client: mpsc::Sender<Value>,
@@ -1041,6 +1118,7 @@ impl Router {
             next_internal: 1,
             known_claude_models: HashSet::new(),
             merges: HashMap::new(),
+            searches: HashMap::new(),
             next_merge: 1,
             queue: VecDeque::new(),
             blocked: None,
@@ -1457,6 +1535,12 @@ impl Router {
             self.client_response(message);
             return;
         }
+        if let Some(mode) = search::Mode::from_cancel(&message["method"])
+            && self.has_search(&message["params"]["requestId"], mode)
+        {
+            self.cancel_search(&message, mode);
+            return;
+        }
         if self.must_wait(&message, &self.queue) {
             self.queue.push_back(message);
         } else {
@@ -1500,7 +1584,20 @@ impl Router {
             return;
         };
         let params = message["params"].clone();
-        if matches!(method.as_str(), "thread/list" | "thread/search")
+        let routed_list_cursor = params["cursor"]
+            .as_str()
+            .is_some_and(|cursor| cursor.starts_with(CURSOR_PREFIX));
+        if method == "thread/list" && (!self.facades.is_empty() || routed_list_cursor) {
+            for field in ["includedThreadIds", "excludedThreadIds"] {
+                if let Err(error) = crate::protocol::thread_id_filter(&params, field) {
+                    self.send_client(error.response(id));
+                    return;
+                }
+            }
+        }
+        // Only thread/list has a provider filter. Both native searches already
+        // span providers and must be registered before a cancel can arrive.
+        if method == "thread/list"
             && self.local_provider.is_some()
             && params["modelProviders"].is_null()
         {
@@ -1566,14 +1663,26 @@ impl Router {
             "thread/attachmentOwner/list" if !self.available_facades().is_empty() => {
                 self.start_merge(id, MergeKind::Owners, params);
             }
-            "thread/list" | "thread/search" if !self.available_facades().is_empty() => {
-                self.start_merge(
-                    id,
-                    MergeKind::Threads {
-                        search: method == "thread/search",
-                    },
-                    params,
-                );
+            "thread/search/stream"
+                if !self.facades.is_empty() || search::is_merged_cursor(&params["cursor"]) =>
+            {
+                self.start_search(id, search::Mode::Streaming, params);
+            }
+            "thread/search"
+                if !self.facades.is_empty() || search::is_merged_cursor(&params["cursor"]) =>
+            {
+                self.start_search(id, search::Mode::Regular, params);
+            }
+            "thread/search/cancel" | "thread/search/stream/cancel" if !self.facades.is_empty() => {
+                let mode = search::Mode::from_cancel(&message["method"]).unwrap();
+                self.cancel_search(&message, mode);
+            }
+            "thread/list"
+                if !self.available_facades().is_empty()
+                    || routed_list_cursor
+                    || (!self.facades.is_empty() && params["includedThreadIds"].is_array()) =>
+            {
+                self.start_merge(id, MergeKind::Threads, params);
             }
             "thread/sample/cancel" => {
                 // A cancel names only the sample's request id, which tells
@@ -1899,23 +2008,30 @@ impl Router {
         let merge = self.next_merge;
         self.next_merge += 1;
         let mut codex_params = params.clone();
-        let mut boundary = None;
-        if let Some(cursor) = params.get("cursor").filter(|c| !c.is_null()) {
-            let (codex_cursor, previous) = decode_cursor(cursor);
-            codex_params["cursor"] = codex_cursor;
-            boundary = previous;
-        }
+        let mut list_cursor = ListCursor::default();
         let codex_method = match kind {
             MergeKind::Models => "model/list",
             MergeKind::Loaded => "thread/loaded/list",
             MergeKind::Owners => "thread/attachmentOwner/list",
-            MergeKind::Threads { search: true } => "thread/search",
-            MergeKind::Threads { search: false } => "thread/list",
+            MergeKind::Threads => "thread/list",
         };
-        if matches!(kind, MergeKind::Threads { search: false }) && agents::shared_listing(&params) {
-            codex_params.as_object_mut().unwrap().remove("cursor");
-            codex_params["limit"] = json!(1000);
-            boundary = None;
+        if matches!(kind, MergeKind::Threads) {
+            if agents::shared_listing(&params) {
+                codex_params.as_object_mut().unwrap().remove("cursor");
+                codex_params["limit"] = json!(1000);
+            } else if !params["cursor"].is_null() {
+                list_cursor = match ListCursor::decode(&params["cursor"]) {
+                    Ok(cursor) => cursor,
+                    Err(_) => {
+                        self.send_client(error(client_id, "Invalid thread-list cursor"));
+                        return;
+                    }
+                };
+                codex_params["cursor"] = list_cursor.codex.clone();
+                if let Some(resume) = &list_cursor.resume {
+                    codex_params["limit"] = json!(resume.native_limit);
+                }
+            }
         }
         let query = match kind {
             MergeKind::Models => None,
@@ -1924,7 +2040,7 @@ impl Router {
                 "thread/attachmentOwner/list",
                 claude_owner_query(&params, None),
             )),
-            MergeKind::Threads { .. } => Some(("thread/list", claude_list_query(&params, None))),
+            MergeKind::Threads => Some(("thread/list", claude_list_query(&params, None))),
         };
         let facades = if query.is_some() {
             self.available_facades()
@@ -1937,9 +2053,10 @@ impl Router {
                 client_id,
                 kind,
                 params,
-                boundary,
+                list_cursor,
                 codex: None,
                 codex_pages: vec![],
+                codex_read_states: serde_json::Map::new(),
                 facade_items: vec![],
                 facade_read_states: serde_json::Map::new(),
                 pending_facades: facades.iter().copied().collect(),
@@ -1973,12 +2090,15 @@ impl Router {
         let mut next_page = None;
         match (side, result) {
             (Side::Codex, Ok(mut page))
-                if matches!(state.kind, MergeKind::Threads { search: false })
+                if matches!(state.kind, MergeKind::Threads)
                     && agents::shared_listing(&state.params) =>
             {
                 state
                     .codex_pages
                     .extend(page["data"].as_array().cloned().unwrap_or_default());
+                if let Some(receipts) = page["readStates"].as_object_mut() {
+                    state.codex_read_states.append(receipts);
+                }
                 if let Some(cursor) = page["nextCursor"].as_str() {
                     let mut query = state.params.clone();
                     query["limit"] = json!(1000);
@@ -1986,6 +2106,10 @@ impl Router {
                     next_page = Some(("thread/list", query));
                 } else {
                     page["data"] = json!(std::mem::take(&mut state.codex_pages));
+                    if !state.codex_read_states.is_empty() {
+                        page["readStates"] =
+                            Value::Object(std::mem::take(&mut state.codex_read_states));
+                    }
                     state.codex = Some(Ok(page));
                 }
             }
@@ -2141,7 +2265,7 @@ impl Router {
                     data.retain(|owner| seen.insert(owner["threadId"].to_string()));
                 }
             }
-            MergeKind::Threads { search } => {
+            MergeKind::Threads => {
                 let field = sort_field(&state.params);
                 let descending = descending(&state.params);
                 // Codex orders a section by its own positions, which cannot
@@ -2169,7 +2293,7 @@ impl Router {
                     data.last().map(|item| sort_value(item, field))
                 };
                 let in_window = |value: i64| {
-                    let after_previous = state.boundary.is_none_or(|boundary| {
+                    let after_previous = state.list_cursor.boundary.is_none_or(|boundary| {
                         if descending {
                             value < boundary
                         } else {
@@ -2232,27 +2356,27 @@ impl Router {
                 }
                 result["data"] = json!(merged);
                 self.decorate_agent_listing(&state.params, &mut result);
-                if search {
-                    for entry in result["data"].as_array_mut().unwrap() {
-                        if !entry["thread"].is_object() {
-                            let snippet = entry["name"]
-                                .as_str()
-                                .or_else(|| entry["preview"].as_str())
-                                .unwrap_or("")
-                                .to_owned();
-                            *entry = json!({"thread": entry.take(), "snippet": snippet});
-                        }
-                    }
-                }
-                if !search
-                    && agents::shared_listing(&state.params)
-                    && let Err(failure) = agents::paginate_listing(&state.params, &mut result)
-                {
+                filter_thread_ids(&state.params, result["data"].as_array_mut().unwrap());
+                let pagination = if agents::shared_listing(&state.params) {
+                    agents::paginate_listing(&state.params, &mut result)
+                } else {
+                    state.list_cursor.paginate(&state.params, &mut result, end)
+                };
+                if let Err(failure) = pagination {
                     return error(state.client_id, failure.to_string());
                 }
-                if !last_page {
-                    let boundary = end.or(state.boundary);
-                    result["nextCursor"] = json!(encode_cursor(&result["nextCursor"], boundary));
+                if result["readStates"].is_object() {
+                    let visible: HashSet<_> = result["data"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|row| list_thread(row)["id"].as_str())
+                        .map(str::to_owned)
+                        .collect();
+                    result["readStates"]
+                        .as_object_mut()
+                        .unwrap()
+                        .retain(|id, _| visible.contains(id));
                 }
                 if result.get("backwardsCursor").is_some() {
                     result["backwardsCursor"] = Value::Null;
@@ -2267,6 +2391,9 @@ impl Router {
             self.refresh_local_provider_routing();
         }
         if side == Side::Codex && !self.local_provider_incoming(&mut message) {
+            return;
+        }
+        if self.search_notification(side, &message) {
             return;
         }
         let method = message["method"].as_str().map(str::to_owned);
@@ -2759,6 +2886,7 @@ impl Router {
                 self.unblock(Block::DefaultModel);
             }
             Continuation::Merge { merge, side } => self.merge_part(merge, side, result),
+            Continuation::Search(key) => self.search_response(key, side, result),
             Continuation::Delegation { side, step } => self.agent_continue(side, step, result),
         }
     }
@@ -2903,12 +3031,17 @@ mod tests {
 
     #[test]
     fn cursors_round_trip_and_pass_foreign_cursors_through() {
-        let cursor = encode_cursor(&json!("codex-page-2"), Some(17));
-        assert_eq!(
-            decode_cursor(&json!(cursor)),
-            (json!("codex-page-2"), Some(17))
-        );
-        assert_eq!(decode_cursor(&json!("raw")), (json!("raw"), None));
+        let cursor = ListCursor {
+            codex: json!("codex-page-2"),
+            boundary: Some(17),
+            resume: None,
+        };
+        let decoded = ListCursor::decode(&json!(cursor.encode())).unwrap();
+        assert_eq!(decoded.codex, "codex-page-2");
+        assert_eq!(decoded.boundary, Some(17));
+        let raw = ListCursor::decode(&json!("raw")).unwrap();
+        assert_eq!(raw.codex, "raw");
+        assert_eq!(raw.boundary, None);
     }
 
     #[tokio::test]

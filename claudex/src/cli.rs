@@ -33,7 +33,7 @@ pub(crate) fn mcp_bridge_command(socket: &std::path::Path) -> Result<(PathBuf, V
 
 #[derive(Parser)]
 #[command(
-    version = concat!("0.170.0 (claude-codex-server ", env!("CARGO_PKG_VERSION"), "; core protocol subset)"),
+    version = concat!("0.177.3 (claude-codex-server ", env!("CARGO_PKG_VERSION"), "; core protocol subset)"),
     name = "comradex",
     bin_name = "comradex",
     about = "Codex app-server protocol over Claude Code's streaming subprocess"

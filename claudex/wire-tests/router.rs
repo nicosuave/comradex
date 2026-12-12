@@ -977,6 +977,39 @@ async fn native_mcp_delegation_works_in_both_directions_with_linked_history() {
             parent
         );
         assert_eq!(list["data"][0]["agentNickname"], "Cross-harness worker");
+        // Both backends store delegated children as ordinary native sessions.
+        // A matching top-level chat must stay out of subagent-only searches.
+        desktop
+            .ok(
+                "thread/name/set",
+                json!({"threadId":parent,"name":"Cross-harness parent"}),
+            )
+            .await;
+        for method in ["thread/search", "thread/search/stream"] {
+            for kind in ["subAgent", "subAgentThreadSpawn"] {
+                let page = desktop
+                    .ok(
+                        method,
+                        json!({"searchTerm":"Cross-harness","sourceKinds":[kind]}),
+                    )
+                    .await;
+                assert_eq!(
+                    ids(&page).as_slice(),
+                    std::slice::from_ref(&child),
+                    "{page}"
+                );
+                assert_eq!(page["data"][0]["thread"]["parentThreadId"], parent);
+                assert!(page["nextCursor"].is_null());
+            }
+            let page = desktop
+                .ok(method, json!({"searchTerm":"Cross-harness"}))
+                .await;
+            assert_eq!(
+                ids(&page).as_slice(),
+                std::slice::from_ref(&parent),
+                "{page}"
+            );
+        }
         let normal = desktop.ok("thread/list", json!({})).await;
         assert!(
             !ids(&normal).contains(&child),
@@ -2139,6 +2172,87 @@ async fn check_ssh_proxy(facade: &Path, entrypoint: &str) {
 }
 
 #[tokio::test]
+async fn resuming_claude_upgrades_the_saved_delegation_efforts() {
+    let claude = env!("CARGO_BIN_EXE_fake-claude");
+    let mut facade = Facade::start(claude).await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    let started = desktop
+        .ok(
+            "thread/start",
+            json!({"model":"opus","sandbox":"danger-full-access"}),
+        )
+        .await;
+    let thread = &started["thread"]["id"];
+    let path = started["thread"]["path"].as_str().unwrap();
+    drop(desktop);
+    facade._child.kill().await.unwrap();
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap();
+    let mut saved = read();
+    let tools = saved["settings"]["dynamic_tools"].as_array_mut().unwrap();
+    let spawn = tools
+        .iter_mut()
+        .find(|tool| tool["name"] == "spawn_agent")
+        .unwrap();
+    spawn["input_schema"]["properties"]["effort"] =
+        json!({"type":"string","enum":["low","medium","high","xhigh","max","ultra"]});
+    std::fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    facade._child = Facade::launch(&facade._state, &facade.socket, claude).await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    desktop
+        .ok("thread/resume", json!({"threadId":thread}))
+        .await;
+    // This read follows the router's asynchronous delegation attachment.
+    desktop.ok("thread/read", json!({"threadId":thread})).await;
+    let saved = read();
+    let tools = saved["settings"]["dynamic_tools"].as_array().unwrap();
+    let spawn = tools
+        .iter()
+        .find(|tool| tool["name"] == "spawn_agent")
+        .unwrap();
+    assert!(
+        spawn["input_schema"]["properties"]["effort"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("persistent"))
+    );
+}
+
+#[tokio::test]
+async fn codex_delegation_checks_and_forwards_persistent_effort() {
+    let facade = Facade::start(env!("CARGO_BIN_EXE_fake-claude")).await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    let models = desktop.ok("model/list", json!({})).await;
+    assert_eq!(
+        models["data"][0]["supportedReasoningEfforts"][0]["reasoningEffort"],
+        "persistent"
+    );
+    let parent = desktop
+        .thread(json!({"model":"opus","cwd":facade._state.path(),
+        "sandbox":"workspace-write","approvalPolicy":"never"}))
+        .await;
+    let actions = script(json!([
+        {"tool":"spawn_agent","arguments":{"harness":"codex","model":"gpt-fake-mini","effort":"persistent","message":"unsupported"}},
+        {"tool":"spawn_agent","arguments":{"harness":"codex","model":"gpt-fake","effort":"persistent","message":"long task"}},
+        {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10000}}
+    ]));
+    desktop.turn(&parent, "opus", &actions).await;
+    let results = reports(&desktop.completed(&parent).await);
+    assert_eq!(results[0]["isError"], true, "{results:?}");
+    assert!(
+        results[0]
+            .to_string()
+            .contains("does not advertise persistent")
+    );
+    let child = result(&results[1])["agent_id"].as_str().unwrap().to_owned();
+    assert_eq!(result(&results[2])["report"], "Codex: long task");
+    let state = desktop.ok("fake/state", json!({})).await;
+    assert_eq!(
+        state["threadConfigs"][child]["model_reasoning_effort"],
+        "persistent"
+    );
+}
+
+#[tokio::test]
 async fn native_ultrafast_capability_and_turn_override_survive_routing() {
     let facade = Facade::start(env!("CARGO_BIN_EXE_fake-claude")).await;
     let mut desktop = Desktop::connect(&facade.socket, 0).await;
@@ -2551,38 +2665,535 @@ async fn merged_pages_keep_every_thread_exactly_once_in_order() {
     desktop.turn(&codex_new, "gpt-fake", "x").await;
     desktop.completed(&codex_new).await;
 
-    for method in ["thread/list", "thread/search"] {
+    let mut cursor = Value::Null;
+    let mut seen = vec![];
+    let mut created = vec![];
+    loop {
+        let page = desktop
+            .ok(
+                "thread/list",
+                json!({"limit": 3, "cursor": cursor, "sortKey": "created_at"}),
+            )
+            .await;
+        for thread in page["data"].as_array().unwrap() {
+            created.push(thread["createdAt"].as_i64().unwrap());
+        }
+        seen.extend(ids(&page));
+        assert_eq!(page["backwardsCursor"], Value::Null);
+        cursor = page["nextCursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    let unique: HashSet<_> = seen.iter().cloned().collect();
+    assert_eq!(unique.len(), seen.len(), "duplicated: {seen:?}");
+    assert_eq!(seen.len(), 7 + 1 + 3, "{seen:?}");
+    assert!(claude.is_subset(&unique));
+    assert!(created.windows(2).all(|w| w[0] >= w[1]), "{created:?}");
+}
+
+#[tokio::test]
+async fn streaming_search_merges_all_backends_and_pages_both_directions() {
+    let facade = Facade::start_with_local_acp().await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    let mut expected = Vec::new();
+    for model in ["gpt-fake", "opus", "fake-a"] {
+        let id = desktop
+            .thread(json!({"model":model, "cwd":"/tmp", "sandbox":"danger-full-access"}))
+            .await;
+        desktop
+            .ok(
+                "thread/name/set",
+                json!({"threadId":id,"name":format!("mixed history {model}")}),
+            )
+            .await;
+        expected.push(id);
+    }
+
+    desktop
+        .send(json!({"id":"stream-first","method":"thread/search/stream",
+        "params":{"searchTerm":"mixed history","limit":1}}))
+        .await;
+    let partial = desktop
+        .until(|v| v["method"] == "thread/search/partial")
+        .await;
+    assert_eq!(partial["params"]["requestId"], "stream-first");
+    assert!(expected.contains(&ids(&partial["params"])[0]));
+    let first = desktop.until(|v| v["id"] == "stream-first").await;
+    assert!(first["error"].is_null(), "{first}");
+    let first = &first["result"];
+    let second = desktop
+        .ok(
+            "thread/search/stream",
+            json!({
+                "searchTerm":"mixed history","limit":1,"cursor":first["nextCursor"]
+            }),
+        )
+        .await;
+    let third = desktop
+        .ok(
+            "thread/search/stream",
+            json!({
+                "searchTerm":"mixed history","limit":1,"cursor":second["nextCursor"]
+            }),
+        )
+        .await;
+    for page in [first, &second, &third] {
+        assert_eq!(ids(page).len(), 1, "{page}");
+        assert!(
+            page["data"][0]["snippet"]
+                .as_str()
+                .unwrap()
+                .starts_with("mixed history")
+        );
+    }
+    assert!(third["nextCursor"].is_null());
+    let mut actual: Vec<_> = [first, &second, &third].into_iter().flat_map(ids).collect();
+    assert_eq!(actual[0], expected[0]); // fake Codex's fixture time is newer
+    actual.sort();
+    expected.sort();
+    assert_eq!(actual, expected);
+
+    let backwards = desktop
+        .ok(
+            "thread/search/stream",
+            json!({
+                "searchTerm":"mixed history","limit":2,"sortDirection":"asc",
+                "cursor":second["backwardsCursor"]
+            }),
+        )
+        .await;
+    assert_eq!(
+        ids(&backwards),
+        [ids(&second)[0].clone(), ids(first)[0].clone()]
+    );
+    let invalid = desktop
+        .call(
+            "thread/search/stream",
+            json!({
+                "searchTerm":"another query","cursor":second["nextCursor"]
+            }),
+        )
+        .await;
+    assert_eq!(invalid["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn both_search_methods_find_message_text_in_claude_and_acp_history() {
+    let facade = Facade::start_with_local_acp().await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    let mut expected = HashSet::new();
+    for model in ["opus", "fake-a"] {
+        let id = desktop
+            .thread(json!({
+                "model":model,"cwd":"/tmp","sandbox":"danger-full-access"
+            }))
+            .await;
+        for text in ["initial message", "the interior phrase is searchable"] {
+            let reply = desktop.turn(&id, model, text).await;
+            assert!(reply["error"].is_null(), "{reply}");
+            let done = desktop.completed(&id).await;
+            assert_eq!(done["params"]["turn"]["status"], "completed");
+        }
+        expected.insert(id);
+    }
+    let native = desktop.thread(json!({"model":"gpt-fake"})).await;
+    desktop
+        .ok(
+            "thread/name/set",
+            json!({"threadId":native,"name":"native INTERIOR PHRASE"}),
+        )
+        .await;
+    expected.insert(native.clone());
+
+    for method in ["thread/search", "thread/search/stream"] {
         let mut cursor = Value::Null;
-        let mut seen = vec![];
-        let mut created = vec![];
-        loop {
-            let mut params = json!({"limit": 3, "cursor": cursor, "sortKey": "created_at"});
-            if method == "thread/search" {
-                params["searchTerm"] = json!("");
+        let mut seen = HashSet::new();
+        let mut first = None;
+        for index in 0..expected.len() {
+            let page = desktop
+                .ok(
+                    method,
+                    json!({"searchTerm":"INTERIOR PHRASE","limit":1,"cursor":cursor}),
+                )
+                .await;
+            let rows = page["data"].as_array().unwrap();
+            assert_eq!(rows.len(), 1, "{page}");
+            let row = &rows[0];
+            let id = row["thread"]["id"].as_str().unwrap();
+            assert!(seen.insert(id.to_owned()), "{page}");
+            if id == native {
+                assert_eq!(row["snippet"], "native INTERIOR PHRASE");
+            } else {
+                assert_eq!(row["snippet"], "the interior phrase is searchable");
+                assert_eq!(row["thread"]["preview"], "initial message");
             }
-            let page = desktop.ok(method, params).await;
-            for item in page["data"].as_array().unwrap() {
-                let thread = if method == "thread/search" {
-                    assert!(item["snippet"].is_string(), "{item}");
-                    &item["thread"]
-                } else {
-                    item
-                };
-                created.push(thread["createdAt"].as_i64().unwrap());
+            assert!(page["backwardsCursor"].is_string(), "{page}");
+            if index == 0 {
+                first = Some(id.to_owned());
+            } else if index == 1 {
+                let backwards = desktop
+                    .ok(
+                        method,
+                        json!({"searchTerm":"INTERIOR PHRASE","limit":2,"sortDirection":"asc",
+                            "cursor":page["backwardsCursor"]}),
+                    )
+                    .await;
+                assert_eq!(ids(&backwards), [id, first.as_deref().unwrap()]);
             }
-            seen.extend(ids(&page));
-            assert_eq!(page["backwardsCursor"], Value::Null);
+            cursor = page["nextCursor"].clone();
+            assert_eq!(cursor.is_null(), index == expected.len() - 1, "{page}");
+        }
+        assert_eq!(seen, expected);
+        if method == "thread/search" {
+            let requests = desktop.ok("fake/state", json!({})).await;
+            let methods = requests["requests"].as_array().unwrap();
+            assert!(methods.contains(&json!("thread/search")));
+            assert!(!methods.contains(&json!("thread/search/stream")));
+            assert!(
+                desktop
+                    .history
+                    .iter()
+                    .all(|frame| frame["method"] != "thread/search/partial"),
+                "{:?}",
+                desktop.history
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn streaming_search_advances_past_native_backend_pages() {
+    let facade = Facade::start(env!("CARGO_BIN_EXE_fake-claude")).await;
+    let mut desktop = Desktop::connect(&facade.socket, 221).await;
+    let claude = desktop.thread(json!({"model":"haiku"})).await;
+    desktop
+        .ok(
+            "thread/name/set",
+            json!({"threadId":claude,"name":"codex-seed Claude"}),
+        )
+        .await;
+    let mut cursor = Value::Null;
+    let mut actual = Vec::new();
+    for expected_size in [100, 100, 22] {
+        let page = desktop
+            .ok(
+                "thread/search/stream",
+                json!({"searchTerm":"codex-seed","limit":100,"cursor":cursor}),
+            )
+            .await;
+        let rows = ids(&page);
+        assert_eq!(rows.len(), expected_size);
+        actual.extend(rows);
+        cursor = page["nextCursor"].clone();
+    }
+    assert!(cursor.is_null());
+    let mut expected = vec![claude];
+    expected.extend((0..221).rev().map(|n| format!("codex-seed-{n:03}")));
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn cancelling_search_stops_only_the_targeted_search_mode() {
+    let facade = Facade::start(env!("CARGO_BIN_EXE_fake-claude")).await;
+    let mut desktop = Desktop::connect(&facade.socket, 1).await;
+    desktop
+        .send(json!({"id":52,"method":"thread/search/stream/cancel",
+        "params":{"requestId":"already finished"}}))
+        .await;
+    assert_eq!(desktop.until(|v| v["id"] == 52).await["result"], json!({}));
+    for (request_id, method) in [
+        ("regular", "thread/search"),
+        ("streaming", "thread/search/stream"),
+    ] {
+        desktop
+            .send(json!({"id":request_id,"method":method,"params":{"searchTerm":"hold search"}}))
+            .await;
+    }
+    let other = desktop
+        .ok("thread/search/stream", json!({"searchTerm":"codex-seed"}))
+        .await;
+    assert_eq!(ids(&other), ["codex-seed-000"]);
+    for (request_id, method) in [
+        ("regular", "thread/search/stream/cancel"),
+        ("streaming", "thread/search/cancel"),
+        ("streaming", "thread/search/stream/cancel"),
+        ("streaming", "thread/search/stream/cancel"),
+        ("regular", "thread/search/cancel"),
+        ("regular", "thread/search/cancel"),
+    ] {
+        assert_eq!(
+            desktop.ok(method, json!({"requestId":request_id})).await,
+            json!({})
+        );
+    }
+    for request_id in ["regular", "streaming"] {
+        let end = desktop.until(|v| v["id"] == request_id).await;
+        assert_eq!(end["error"]["message"], "thread search cancelled");
+    }
+    let native = desktop.ok("fake/state", json!({})).await;
+    let requests = native["requests"].as_array().unwrap();
+    for cancel in ["thread/search/cancel", "thread/search/stream/cancel"] {
+        assert_eq!(
+            requests.iter().filter(|method| *method == cancel).count(),
+            1
+        );
+    }
+    assert!(
+        desktop
+            .history
+            .iter()
+            .all(|frame| frame["method"] != "thread/search/partial"
+                || frame["params"]["requestId"].is_u64()),
+        "{:?}",
+        desktop.history
+    );
+}
+
+#[tokio::test]
+async fn excluded_threads_are_removed_before_paging_a_facade_only_result() {
+    let facade = Facade::start_with_local_acp().await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    let excluded = desktop.thread(json!({"model":"gpt-fake"})).await;
+    let mut remaining = HashSet::new();
+    for model in ["opus", "opus", "fake-a"] {
+        remaining.insert(
+            desktop
+                .thread(json!({"model":model,"sandbox":"danger-full-access"}))
+                .await,
+        );
+    }
+    let mut cursor = Value::Null;
+    for _ in 0..3 {
+        let page = desktop
+            .ok(
+                "thread/list",
+                json!({
+                    "excludedThreadIds":[excluded], "limit":1, "cursor":cursor
+                }),
+            )
+            .await;
+        let rows = ids(&page);
+        assert_eq!(rows.len(), 1, "{page}");
+        assert!(remaining.remove(&rows[0]), "{page}");
+        if let Some(receipts) = page["readStates"].as_object() {
+            assert!(receipts.keys().all(|id| id == &rows[0]), "{page}");
+        }
+        cursor = page["nextCursor"].clone();
+        assert_eq!(cursor.is_null(), remaining.is_empty(), "{page}");
+    }
+}
+
+#[tokio::test]
+async fn excluded_thread_pages_resume_inside_a_native_window_in_both_directions() {
+    let facade = Facade::start(env!("CARGO_BIN_EXE_fake-claude")).await;
+    let mut desktop = Desktop::connect(&facade.socket, 5).await;
+    let excluded = desktop.thread(json!({"model":"opus"})).await;
+    let native = desktop.thread(json!({"model":"gpt-fake"})).await;
+    let claude = desktop.thread(json!({"model":"opus"})).await;
+    let mut expected = vec![native, claude];
+    expected.extend((0..5).rev().map(|n| format!("codex-seed-{n:03}")));
+    for direction in ["desc", "asc"] {
+        let mut seen = Vec::new();
+        let mut cursor = Value::Null;
+        for index in 0..expected.len() {
+            let limit = if index % 2 == 0 { 2 } else { 1 };
+            let page = desktop.ok("thread/list",json!({
+                "excludedThreadIds":[excluded],"limit":limit,"cursor":cursor,"sortDirection":direction
+            })).await;
+            let rows = ids(&page);
+            assert!(!rows.is_empty() && rows.len() <= limit, "{page}");
+            seen.extend(rows);
             cursor = page["nextCursor"].clone();
             if cursor.is_null() {
                 break;
             }
         }
-        let unique: HashSet<_> = seen.iter().cloned().collect();
-        assert_eq!(unique.len(), seen.len(), "{method} duplicated: {seen:?}");
-        assert_eq!(seen.len(), 7 + 1 + 3, "{method}: {seen:?}");
-        assert!(claude.is_subset(&unique));
-        assert!(created.windows(2).all(|w| w[0] >= w[1]), "{created:?}");
+        assert!(cursor.is_null());
+        assert_eq!(seen, expected);
+        expected.reverse();
     }
+}
+
+#[tokio::test]
+async fn mixed_thread_lists_apply_id_filters_to_every_backend() {
+    let facade = Facade::start_with_local_acp().await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    let native = desktop.thread(json!({"model":"gpt-fake"})).await;
+    let claude = desktop.thread(json!({"model":"opus"})).await;
+    let acp = desktop
+        .thread(json!({"model":"fake-a","sandbox":"danger-full-access"}))
+        .await;
+    let both = desktop
+        .ok(
+            "thread/list",
+            json!({
+                "includedThreadIds":[native,claude,acp],"excludedThreadIds":[claude],"limit":25
+            }),
+        )
+        .await;
+    assert_eq!(
+        ids(&both).into_iter().collect::<HashSet<_>>(),
+        HashSet::from([native.clone(), acp.clone()])
+    );
+    assert!(both["readStates"].get(&claude).is_none());
+    let page = desktop
+        .ok(
+            "thread/list",
+            json!({
+                "includedThreadIds":[native,claude,acp],"excludedThreadIds":[claude],"limit":1
+            }),
+        )
+        .await;
+    assert_eq!(ids(&page).as_slice(), std::slice::from_ref(&native));
+    assert!(page["readStates"].get(&acp).is_none());
+    let next = desktop
+        .ok(
+            "thread/list",
+            json!({
+                "includedThreadIds":[native,claude,acp],"excludedThreadIds":[claude],"limit":1,
+                "cursor":page["nextCursor"]
+            }),
+        )
+        .await;
+    assert_eq!(ids(&next).as_slice(), std::slice::from_ref(&acp));
+    assert!(next["nextCursor"].is_null());
+    let empty = desktop
+        .ok("thread/list", json!({"includedThreadIds":[]}))
+        .await;
+    assert!(ids(&empty).is_empty());
+    assert!(empty["nextCursor"].is_null());
+    let only = desktop
+        .ok(
+            "thread/list",
+            json!({"includedThreadIds":[claude],"limit":1}),
+        )
+        .await;
+    assert_eq!(ids(&only).as_slice(), std::slice::from_ref(&claude));
+    let remaining = desktop
+        .ok("thread/list", json!({"excludedThreadIds":[native,acp]}))
+        .await;
+    assert_eq!(ids(&remaining), [claude]);
+    let invalid = desktop
+        .call("thread/list", json!({"includedThreadIds":["malformed"]}))
+        .await;
+    assert_eq!(invalid["error"]["code"], -32602);
+}
+
+#[tokio::test]
+#[ignore = "requires the official Codex 0.177.3 executable via COMRADEX_TEST_CODEX_0177"]
+async fn codex_0177_mixed_history_conformance() {
+    let codex = std::env::var("COMRADEX_TEST_CODEX_0177").expect("path to Codex 0.177.3");
+    let version = Command::new(&codex)
+        .arg("--version")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout).trim(),
+        "codex-cli 0.177.3"
+    );
+    let home = tempfile::tempdir().unwrap();
+    let cwd = home.path().canonicalize().unwrap();
+    let sessions = cwd.join("sessions/2026/01/01");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let native = "019b76da-a800-7000-8000-000000000001";
+    let timestamp = "2026-01-01T00:00:00.000Z";
+    let prompt = "protocol fixture native history";
+    let mut history = [
+        json!({"timestamp":timestamp,"type":"session_meta","payload":{
+            "id":native,"timestamp":timestamp,"cwd":cwd,"originator":"codex_cli_rs",
+            "cli_version":"0.177.3","source":"cli","model_provider":"openai"}}),
+        json!({"timestamp":timestamp,"type":"event_msg","payload":{
+            "type":"user_message","message":prompt,"images":[],"local_images":[],"text_elements":[]}}),
+        json!({"timestamp":timestamp,"type":"response_item","payload":{
+            "type":"message","role":"user","content":[{"type":"input_text","text":prompt}]}}),
+    ];
+    let local = "019b76da-a800-7000-8000-000000000002";
+    for (id, provider) in [
+        (native, "openai"),
+        (local, claude_codex_server::local_provider::PROVIDER),
+    ] {
+        history[0]["payload"]["id"] = json!(id);
+        history[0]["payload"]["model_provider"] = json!(provider);
+        std::fs::write(
+            sessions.join(format!("rollout-2026-01-01T00-00-00-{id}.jsonl")),
+            history
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+    }
+    let facade = Facade::start_with_local_acp().await;
+    let _mlx = MlxFixture::enable(&facade).await;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_comradex"));
+    for name in DEPLOYMENT_ENV {
+        command.env_remove(name);
+    }
+    let child = command
+        .arg("desktop")
+        .arg("--sock")
+        .arg(&facade.socket)
+        .args(["route", "--codex", &codex, "--", "app-server"])
+        .env("CODEX_HOME", &cwd)
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("CODEX_API_KEY")
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut desktop = Desktop::initialize(child, DEADLINE, &[]).await;
+    let mut facade_ids = HashSet::new();
+    for model in ["opus", "fake-a"] {
+        let id = desktop
+            .thread(json!({
+                "model":model,"cwd":cwd,"sandbox":"danger-full-access"
+            }))
+            .await;
+        desktop
+            .ok(
+                "thread/name/set",
+                json!({
+                    "threadId":id,"name":format!("protocol fixture {model}")
+                }),
+            )
+            .await;
+        facade_ids.insert(id);
+    }
+    for method in ["thread/search/stream", "thread/search"] {
+        let first = desktop
+            .ok(method, json!({"searchTerm":"protocol fixture","limit":2}))
+            .await;
+        assert_eq!(ids(&first).into_iter().collect::<HashSet<_>>(), facade_ids);
+        let second = desktop
+            .ok(
+                method,
+                json!({
+                    "searchTerm":"protocol fixture","limit":2,"cursor":first["nextCursor"]
+                }),
+            )
+            .await;
+        assert_eq!(ids(&second), [local, native]);
+        assert!(second["nextCursor"].is_null());
+        assert_eq!(second["data"][0]["snippet"], prompt);
+    }
+
+    let remaining = desktop.ok("thread/list", json!({
+        "includedThreadIds":facade_ids.iter().map(String::as_str).chain([native]).collect::<Vec<_>>(),
+        "excludedThreadIds":facade_ids
+    })).await;
+    assert_eq!(ids(&remaining), [native]);
+    let empty = desktop
+        .ok("thread/list", json!({"includedThreadIds":[]}))
+        .await;
+    assert!(ids(&empty).is_empty());
+    assert!(empty["nextCursor"].is_null());
 }
 
 /// Every source kind, as the desktop lists a section's members.
@@ -3245,6 +3856,66 @@ async fn other_codex_invocations_run_genuine_codex() {
         String::from_utf8_lossy(&output.stdout),
         "codex-cli 9.9.9-fake\n"
     );
+}
+
+#[tokio::test]
+async fn local_provider_search_can_cancel_immediately_and_resume_across_modes() {
+    let facade = Facade::start_with_local_acp().await;
+    let _mlx = MlxFixture::enable(&facade).await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    desktop.ok("model/list", json!({})).await;
+    let mut expected = HashSet::new();
+    for model in ["mlx-test", "opus", "fake-a"] {
+        let id = desktop
+            .thread(json!({"model":model,"sandbox":"danger-full-access"}))
+            .await;
+        desktop
+            .ok(
+                "thread/name/set",
+                json!({"threadId":id,"name":"mixed provider search"}),
+            )
+            .await;
+        expected.insert(id);
+    }
+    let before = desktop.ok("fake/state", json!({})).await;
+    for (method, other) in [
+        ("thread/search", "thread/search/stream"),
+        ("thread/search/stream", "thread/search"),
+    ] {
+        desktop
+            .send(json!({"id":"held","method":method,"params":{"searchTerm":"hold search"}}))
+            .await;
+        desktop
+            .ok(&format!("{method}/cancel"), json!({"requestId":"held"}))
+            .await;
+        let cancelled = desktop.until(|m| m["id"] == "held").await;
+        assert_eq!(cancelled["error"]["message"], "thread search cancelled");
+        let first = desktop
+            .ok(
+                method,
+                json!({"searchTerm":"mixed provider search","limit":1}),
+            )
+            .await;
+        assert!(first["nextCursor"].is_string());
+        let rest = desktop
+            .ok(
+                other,
+                json!({"searchTerm":"mixed provider search","cursor":first["nextCursor"]}),
+            )
+            .await;
+        assert_eq!(
+            ids(&first)
+                .into_iter()
+                .chain(ids(&rest))
+                .collect::<HashSet<_>>(),
+            expected
+        );
+        assert!(rest["nextCursor"].is_null());
+    }
+    let after = desktop.ok("fake/state", json!({})).await;
+    let requests =
+        &after["requests"].as_array().unwrap()[before["requests"].as_array().unwrap().len()..];
+    assert!(!requests.contains(&json!("config/read")), "{requests:?}");
 }
 
 #[tokio::test]
