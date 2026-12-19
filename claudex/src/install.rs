@@ -777,22 +777,7 @@ impl Installation {
     }
 
     fn facade_launcher_script_for(&self, hosted: bool) -> Result<String> {
-        let executable = std::env::current_exe()?.canonicalize()?;
-        if self.facade_launcher().canonicalize().ok().as_ref() == Some(&executable) {
-            bail!(
-                "Run desktop setup from the installed Comradex command, outside the legacy desktop directory"
-            );
-        }
-        let executable = crate::cli::stable_executable_path(executable);
-        let entrypoint = if hosted {
-            "--hosted"
-        } else {
-            crate::cli::DESKTOP_COMMAND
-        };
-        Ok(format!(
-            "{FACADE_LAUNCHER_SHEBANG}\n{GENERATED}\nexec {} {entrypoint} \"$@\"\n",
-            shell_quote(&executable)?,
-        ))
+        facade_launcher_script(&launcher_target(&self.facade_launcher())?, hosted)
     }
 
     fn router_launcher(&self, binary: &Path, codex: &Path) -> Result<String> {
@@ -1820,6 +1805,98 @@ fn private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Runs when a facade launcher's Comradex build is gone. The Desktop router's
+/// launch names genuine Codex, so the app still starts, without Claude models,
+/// until the daemon rewrites the launcher. Other callers get a clear error.
+const MISSING_COMRADEX: &str = r#"if [ ! -x "$comradex" ]; then
+    # This build is gone: let the Desktop router's launch run genuine Codex.
+    route=
+    codex=
+    while [ "$#" -gt 0 ]; do
+        case $1 in
+            route) route=1 ;;
+            --codex) codex=${2-}; [ "$#" -gt 1 ] && shift ;;
+            --) shift; break ;;
+        esac
+        shift
+    done
+    if [ -n "$route" ] && [ -n "$codex" ]; then
+        exec "$codex" "$@"
+    fi
+    echo "Comradex is missing at $comradex; restart the Comradex service to update this launcher." >&2
+    exit 127
+fi
+"#;
+
+/// The Comradex executable a facade launcher at `launcher` runs: this process,
+/// by its Homebrew `opt` path when it has one.
+pub(crate) fn launcher_target(launcher: &Path) -> Result<PathBuf> {
+    let executable = std::env::current_exe()?.canonicalize()?;
+    if launcher.canonicalize().ok().as_ref() == Some(&executable) {
+        bail!(
+            "Run desktop setup from the installed Comradex command, outside the legacy desktop directory"
+        );
+    }
+    Ok(crate::cli::stable_executable_path(executable))
+}
+
+pub(crate) fn facade_launcher_script(executable: &Path, hosted: bool) -> Result<String> {
+    let entrypoint = if hosted {
+        "--hosted"
+    } else {
+        crate::cli::DESKTOP_COMMAND
+    };
+    Ok(format!(
+        "{FACADE_LAUNCHER_SHEBANG}\n{GENERATED}\ncomradex={}\n{MISSING_COMRADEX}exec \"$comradex\" {entrypoint} \"$@\"\n",
+        shell_quote(executable)?,
+    ))
+}
+
+/// Keeps a hosted installation's Desktop launcher on the running Comradex.
+/// The launcher names the build that last set it up, so a deployment from
+/// another path would leave Desktop launching a build that may since have been
+/// removed. Call only from the daemon that has bound `root`'s router socket:
+/// Desktop launches through this launcher attach to that daemon.
+///
+/// Returns the executable the launcher now runs, if it changed.
+pub fn refresh_hosted_launcher(root: &Path) -> Result<Option<PathBuf>> {
+    refresh_hosted_launcher_with(root, launcher_target)
+}
+
+fn refresh_hosted_launcher_with(
+    root: &Path,
+    target: impl FnOnce(&Path) -> Result<PathBuf>,
+) -> Result<Option<PathBuf>> {
+    let launcher = root.join("bin/claude-codex-server");
+    // Setup creates and converts launchers, and its rollback can still need a
+    // legacy one. Only replace the generated launcher of a hosted installation.
+    match fs::symlink_metadata(&launcher) {
+        Ok(file) if file.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("inspect {}", launcher.display()));
+        }
+    }
+    let metadata = read_optional(&root.join("installation.json"))?;
+    let hosted = serde_json::from_str::<Value>(&metadata)
+        .is_ok_and(|v| v["application"] == "claude-codex-server" && v["hosted"] == true);
+    let current = fs::read(&launcher)?;
+    let generated = String::from_utf8_lossy(&current)
+        .lines()
+        .any(|line| line == GENERATED);
+    if !hosted || !generated {
+        return Ok(None);
+    }
+    let executable = target(&launcher)?;
+    let script = facade_launcher_script(&executable, true)?;
+    if current == script.as_bytes() {
+        return Ok(None);
+    }
+    atomic_write(&launcher, script.as_bytes(), 0o700)?;
+    Ok(Some(executable))
+}
+
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let parent = path.parent().context("File requires a parent directory")?;
@@ -2361,6 +2438,135 @@ mod tests {
                 &["--", "app-server", "-c", "setting=space value"]
             );
         }
+    }
+
+    /// A stand-in executable that prints `name`, then one argument per line.
+    fn recorder(path: &Path, name: &str) {
+        fs::write(path, format!("#!/bin/sh\nprintf '%s\\n' {name} \"$@\"\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn stdout_lines(output: &std::process::Output) -> Vec<String> {
+        String::from_utf8(output.stdout.clone())
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn desktop_launches_reach_genuine_codex_when_the_comradex_build_is_gone() {
+        let temp = tempfile::tempdir().unwrap();
+        let install = Installation::at_home(temp.path().join("space 'quote'"), None);
+        private_directory(&install.root.join("bin")).unwrap();
+        private_directory(&install.root.join("router")).unwrap();
+        let codex = temp.path().join("genuine $(codex)");
+        recorder(&codex, "codex");
+        let comradex = temp.path().join("comradex 'build'");
+        let launcher = install.facade_launcher();
+        let facade = facade_launcher_script(&comradex, true).unwrap();
+        atomic_write(&launcher, facade.as_bytes(), 0o700).unwrap();
+        let router = install.router_launcher(&launcher, &codex).unwrap();
+        atomic_write(&install.router_codex(), router.as_bytes(), 0o700).unwrap();
+        // Desktop's startup helper launch; the router's own options precede `--`.
+        let desktop = [
+            "app-server",
+            "--startup-oauth",
+            "--startup-client-info",
+            r#"{"name":"codex desktop"}"#,
+            "--",
+            "route",
+            "--codex",
+        ];
+        let launch = || {
+            std::process::Command::new(install.router_codex())
+                .args(desktop)
+                .env_remove("CLAUDE_CODEX_ROUTER_CODEX")
+                .output()
+                .unwrap()
+        };
+
+        let output = launch();
+        assert!(output.status.success());
+        assert_eq!(stdout_lines(&output), [&["codex"][..], &desktop].concat());
+
+        recorder(&comradex, "comradex");
+        let output = launch();
+        assert!(output.status.success());
+        let args = stdout_lines(&output);
+        let separator = args.iter().position(|arg| arg == "--").unwrap();
+        assert_eq!(args[..2], ["comradex", "--hosted"]);
+        assert!(args[..separator].iter().any(|arg| arg == "route"));
+        assert_eq!(args[separator - 1], codex.to_str().unwrap());
+        assert_eq!(args[separator + 1..], desktop);
+
+        // Other launcher callers name no Codex to fall back on.
+        fs::remove_file(&comradex).unwrap();
+        let output = std::process::Command::new(&launcher)
+            .args([
+                "--model",
+                "opus",
+                "--login-shell-path",
+                "app-server",
+                "proxy",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(127));
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("Comradex is missing at {}", comradex.display()))
+        );
+    }
+
+    #[test]
+    fn daemon_refresh_rewrites_only_generated_hosted_launchers() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        private_directory(&root.join("bin")).unwrap();
+        let launcher = root.join("bin/claude-codex-server");
+        let metadata = root.join("installation.json");
+        let running = temp.path().join("running 'build'");
+        recorder(&running, "running");
+        let stale = facade_launcher_script(&temp.path().join("removed/comradex"), true).unwrap();
+        let refresh = || refresh_hosted_launcher_with(&root, |_| Ok(running.clone())).unwrap();
+        let hosted = r#"{"application":"claude-codex-server","hosted":true}"#;
+
+        // Setup owns launchers that are not hosted or not generated.
+        for (record, contents) in [
+            (r#"{"application":"claude-codex-server"}"#, stale.as_bytes()),
+            (r#"{"application":"other","hosted":true}"#, stale.as_bytes()),
+            (hosted, &b"\xcf\xfa\xed\xfe"[..]),
+            (hosted, &b"#!/bin/sh\nexec user-script \"$@\"\n"[..]),
+        ] {
+            fs::write(&metadata, record).unwrap();
+            fs::write(&launcher, contents).unwrap();
+            assert_eq!(refresh(), None);
+            assert_eq!(fs::read(&launcher).unwrap(), contents);
+        }
+        fs::remove_file(&launcher).unwrap();
+        assert_eq!(refresh(), None);
+        assert!(!launcher.exists());
+        let linked = temp.path().join("linked");
+        fs::write(&linked, &stale).unwrap();
+        symlink(&linked, &launcher).unwrap();
+        assert_eq!(refresh(), None);
+        assert!(fs::symlink_metadata(&launcher).unwrap().is_symlink());
+        fs::remove_file(&launcher).unwrap();
+
+        fs::write(&launcher, &stale).unwrap();
+        assert_eq!(refresh(), Some(running.clone()));
+        assert_eq!(refresh(), None);
+        let output = std::process::Command::new(&launcher)
+            .args(["app-server", "space value"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            stdout_lines(&output),
+            ["running", "--hosted", "app-server", "space value"]
+        );
     }
 
     #[cfg(target_os = "macos")]

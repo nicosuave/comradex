@@ -90,6 +90,13 @@ app-server to the Comradex daemon and runs genuine Codex for other commands. The
 default is the Codex binary bundled with the desktop;
 `CLAUDE_CODEX_ROUTER_CODEX` can select another executable.
 
+That launcher reaches Comradex through `bin/claude-codex-server`, which names a
+Comradex executable. Each time the service starts, it points this file at its
+own executable, so installing a build from a new path and deleting the old one
+does not break the desktop. If the named executable is missing, the desktop's
+app-server launch runs genuine Codex directly: Codex chats keep working, and
+Claude models return once the service starts again.
+
 See [local desktop routing](DESKTOP.md#one-local-window-without-ssh) for launch
 details and [the router contract](docs/router-desktop-flow.md) for thread
 creation, model selection, metadata, and reconnection behavior. Claude
