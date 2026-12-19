@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::routing::QuotaWindowStatus;
 
@@ -13,12 +13,53 @@ pub struct UsageSnapshot {
     pub observed_at_unix: i64,
     pub windows: BTreeMap<String, QuotaWindowStatus>,
     pub reset_credits_available: Option<u64>,
+    /// Credit balance, when the provider reported one. `None` leaves it unknown.
+    pub credit_balance: Option<CreditBalance>,
+}
+
+/// Purchased or granted credits that fund requests after an account's included quota is spent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreditBalance {
+    #[serde(default)]
+    pub has_credits: bool,
+    #[serde(default)]
+    pub unlimited: bool,
+    /// The provider's balance, verbatim. Its unit is the provider's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<String>,
+}
+
+impl CreditBalance {
+    pub fn available(&self) -> bool {
+        self.has_credits || self.unlimited
+    }
+
+    /// A provider field that is absent or of another type reads as no credits.
+    fn parse(credits: &serde_json::Value) -> Option<Self> {
+        let credits = credits.as_object()?;
+        let flag = |name: &str| {
+            credits
+                .get(name)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        };
+        Some(Self {
+            has_credits: flag("has_credits"),
+            unlimited: flag("unlimited"),
+            balance: match credits.get("balance") {
+                Some(serde_json::Value::String(balance)) => Some(balance.clone()),
+                Some(serde_json::Value::Number(balance)) => Some(balance.to_string()),
+                _ => None,
+            },
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
 struct WhamUsageResponse {
     rate_limit: Option<WhamRateLimit>,
     rate_limit_reset_credits: Option<serde_json::Value>,
+    credits: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +120,7 @@ pub fn parse_usage_response(bytes: &[u8], observed_at_unix: i64) -> Result<Usage
                 .get("available_count")
                 .and_then(serde_json::Value::as_u64)
         }),
+        credit_balance: response.credits.as_ref().and_then(CreditBalance::parse),
     })
 }
 
@@ -117,6 +159,44 @@ mod tests {
         );
         assert_eq!(snapshot.windows["secondary"].used_percent, Some(82));
         assert!(!snapshot.windows.contains_key("tertiary"));
+    }
+
+    #[test]
+    fn parses_the_credit_balance_without_trusting_its_types() {
+        let credits = |payload: &str| {
+            let body =
+                format!(r#"{{"rate_limit":{{"primary_window":{{"used_percent":100}}}}{payload}}}"#);
+            parse_usage_response(body.as_bytes(), 1)
+                .unwrap()
+                .credit_balance
+        };
+        let funded =
+            credits(r#","credits":{"has_credits":true,"unlimited":false,"balance":"12.5"}"#)
+                .unwrap();
+        assert!(funded.available());
+        assert_eq!(funded.balance.as_deref(), Some("12.5"));
+        assert_eq!(
+            credits(r#","credits":{"has_credits":false,"balance":7}"#),
+            Some(CreditBalance {
+                has_credits: false,
+                unlimited: false,
+                balance: Some("7".into()),
+            })
+        );
+        assert!(
+            credits(r#","credits":{"unlimited":true,"balance":null}"#)
+                .unwrap()
+                .available()
+        );
+        // A malformed flag reads as no credits and keeps the usage windows.
+        assert!(
+            !credits(r#","credits":{"has_credits":"yes"}"#)
+                .unwrap()
+                .available()
+        );
+        for unknown in ["", r#","credits":null"#, r#","credits":"none""#] {
+            assert_eq!(credits(unknown), None, "{unknown}");
+        }
     }
 
     #[test]

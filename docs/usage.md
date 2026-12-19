@@ -28,6 +28,28 @@ The running daemon retains the most recent reset attempt per account. Explicit r
 
 Automatic redemption is **opt-in**. Set `auto_redeem_resets = true` under `[proxy]` to let each Codex usage sweep redeem an account's soonest-expiring banked reset when its long window is at least 95% used, or when that reset expires within 24 hours. A reset restarts the window, forfeiting the part of it already elapsed, so Comradex redeems only when usage exceeds that elapsed share. It also keeps a reset that would outlive the current window when that window resets on its own within `auto_redeem_reset_buffer_hours` (default `24`); a reset that expires first is still redeemed. If the provider answers `nothing_to_reset`, it keeps the credit, and Comradex retries the account only after its usage rises, at most hourly below 100%. Automatic attempts share the manual attempts' lock and retry state; an uncertain attempt is retried with its original credit and request ID at most every 15 minutes, and its request ID is logged so a manual retry can settle it. A provider client error other than a timeout or conflict releases the attempt. On October 8, 2026, the provider declined a manual redemption at 20% weekly usage with `nothing_to_reset` and kept the credit, so partial redemption may require usage near the limit. The setting also lets banked resets affect placement; see [Quotas, retries, and streaming](routing.md#quotas-retries-and-streaming). It defaults to `false`.
 
+### Credit balance
+
+A Codex account can hold credits, purchased or granted, that the provider draws on after the plan's included usage is spent. By default Comradex stops using an account at 100% and leaves that balance untouched. Using it is **opt-in per account**:
+
+```sh
+comradex account credits personal on
+comradex account credits personal off
+```
+
+The menu's account submenu has the same switch under **Credits**, next to the reported balance. Either one saves the account under `[proxy]` and applies immediately, without a restart or interrupting active turns:
+
+```toml
+[proxy]
+use_credits = ["personal"]
+```
+
+Only accounts Comradex signs in itself (`codex_home`) report a balance, so only they can be listed. While a listed account reports credits, it keeps taking work past 100%, after every pool member that still has included quota; see [Quotas, retries, and streaming](routing.md#quotas-retries-and-streaming). It stops again when the provider reports no credits, omits the balance, or rejects a request for quota. The balance comes from the usage sweep and from each response's headers.
+
+Comradex never buys credits and cannot tell granted credits from purchased ones: the provider reports one balance. Whether that balance is topped up automatically is a setting in the ChatGPT account, not in Comradex.
+
+`comradex status` adds `using credits (balance N)` to an account drawing on its balance and `credits not enabled (balance N)` to an account stopped at 100% with credits it may not use. JSON exposes `credit_balance`, `use_credits`, and `using_credits` under `routing.account_states.<account>`.
+
 ### macOS menu and widget
 
 The menu app communicates directly with the daemon through a local socket accessible only to your macOS user. It reads status, changes account settings, and starts the official Codex device-login flow. The app displays the login URL, authorization code, and progress without handling account credentials.

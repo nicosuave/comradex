@@ -119,6 +119,10 @@ pub struct ProxyConfig {
     /// own within this many hours.
     #[serde(default = "default_auto_redeem_reset_buffer_hours")]
     pub auto_redeem_reset_buffer_hours: u64,
+    /// Managed Codex accounts that stay in service past their included quota while they
+    /// report a credit balance. Every other account stops at 100%.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub use_credits: Vec<String>,
     #[serde(default)]
     pub state_dir: Option<PathBuf>,
     #[serde(default)]
@@ -150,6 +154,7 @@ impl Default for ProxyConfig {
             auto_activate_claude_usage: false,
             auto_redeem_resets: false,
             auto_redeem_reset_buffer_hours: default_auto_redeem_reset_buffer_hours(),
+            use_credits: Vec::new(),
             state_dir: None,
             installation_secret: String::new(),
             affinity_key: String::new(),
@@ -357,6 +362,14 @@ impl Config {
         }
         if !(1..=100).contains(&self.proxy.switch_at) {
             bail!("proxy.switch_at must be 1..=100")
+        }
+        for name in &self.proxy.use_credits {
+            if !matches!(
+                self.accounts.get(name),
+                Some(AccountConfig::CodexHome { .. })
+            ) {
+                bail!("proxy.use_credits names {name}, which is not a codex_home account")
+            }
         }
         if self.proxy.max_bridge_sessions == 0 {
             bail!("proxy.max_bridge_sessions must be greater than zero")
@@ -670,6 +683,34 @@ kind = "claude_inbound"
                 pool: "default".into(),
             });
             assert_eq!(config.validate().is_ok(), valid, "{address}");
+        }
+    }
+
+    #[test]
+    fn credits_are_used_only_by_named_codex_home_accounts() {
+        assert!(ProxyConfig::default().use_credits.is_empty());
+        let proxy: ProxyConfig = toml::from_str(r#"use_credits = ["managed"]"#).unwrap();
+        assert_eq!(proxy.use_credits, ["managed"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config: Config = toml::from_str(&config_text(None)).unwrap();
+        config.accounts.insert(
+            "managed".into(),
+            AccountConfig::CodexHome {
+                path: dir.path().join("managed"),
+            },
+        );
+        config
+            .accounts
+            .insert("claude".into(), AccountConfig::ClaudeInbound);
+        for (names, valid) in [
+            (vec![], true),
+            (vec!["managed"], true),
+            (vec!["claude"], false),
+            (vec!["managed", "missing"], false),
+        ] {
+            config.proxy.use_credits = names.iter().map(|name| name.to_string()).collect();
+            assert_eq!(config.validate().is_ok(), valid, "{names:?}");
         }
     }
 

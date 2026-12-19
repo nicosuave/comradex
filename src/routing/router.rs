@@ -16,7 +16,7 @@ use crate::{
     auth::{ManagedAuthHealth, ManagedAuthStatus, QuotaOwner, managed_quota_owner},
     config::{AccountConfig, Config, PoolConfig, normalize_codex_home},
     routing::{AffinityStore, ThreadKey},
-    usage::UsageSnapshot,
+    usage::{CreditBalance, UsageSnapshot},
 };
 
 #[derive(Debug, Clone)]
@@ -109,6 +109,15 @@ pub struct AccountRoutingStatus {
     pub usage_windows: BTreeMap<String, QuotaWindowStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_credits: Option<crate::reset_credits::ResetCreditsSnapshot>,
+    /// Credit balance last reported by the provider, whether or not the account may use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_balance: Option<CreditBalance>,
+    /// The account is allowed to use its credit balance once its included quota is gone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_credits: bool,
+    /// The account's included quota is spent and its credit balance is funding its requests.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub using_credits: bool,
     /// Soft preference for fresh admissions only; the account remains available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity_backoff_until_unix: Option<i64>,
@@ -135,6 +144,9 @@ struct AccountRuntime {
     usage_updated_at_unix: Option<i64>,
     usage_windows: BTreeMap<String, QuotaWindowStatus>,
     reset_credits: Option<crate::reset_credits::ResetCreditsSnapshot>,
+    credit_balance: Option<CreditBalance>,
+    /// Named in `proxy.use_credits`: reported credits keep it in service past 100%.
+    use_credits: bool,
     inflight: u64,
     last_assigned: u64,
     needs_login: bool,
@@ -389,10 +401,29 @@ impl AccountRuntime {
     }
 
     /// Credits can keep upstream requests succeeding after included quota is spent.
-    /// Enforce reported exhaustion before dispatch, without waiting for a rejection.
+    /// Enforce reported exhaustion before dispatch, without waiting for a rejection,
+    /// unless the account may use those credits. An upstream rejection always blocks.
     fn quota_blocked(&self, now: Instant, wall_now: DateTime<Utc>) -> bool {
         self.quota_until.is_some_and(|until| until > now)
-            || self.usage_at(wall_now).is_some_and(|usage| usage >= 100)
+            || (self.included_quota_spent(wall_now) && !self.may_use_credits())
+    }
+
+    fn included_quota_spent(&self, wall_now: DateTime<Utc>) -> bool {
+        self.usage_at(wall_now).is_some_and(|usage| usage >= 100)
+    }
+
+    fn may_use_credits(&self) -> bool {
+        self.use_credits
+            && self
+                .credit_balance
+                .as_ref()
+                .is_some_and(CreditBalance::available)
+    }
+
+    /// Past its included quota and kept in service by its credit balance. Such an account takes
+    /// work only when no pool member can serve it from included quota.
+    fn using_credits(&self, now: Instant, wall_now: DateTime<Utc>) -> bool {
+        self.included_quota_spent(wall_now) && !self.quota_blocked(now, wall_now)
     }
 }
 
@@ -455,6 +486,7 @@ impl Router {
             runtime.usage_updated_at_unix = None;
             runtime.usage_windows.clear();
             runtime.reset_credits = None;
+            runtime.credit_balance = None;
             runtime.quota_failure_generation = runtime.quota_failure_generation.wrapping_add(1);
             runtime.quota_owner = None;
         }
@@ -520,7 +552,13 @@ impl Router {
                 config
                     .accounts
                     .keys()
-                    .map(|k| (k.clone(), AccountRuntime::default()))
+                    .map(|k| {
+                        let runtime = AccountRuntime {
+                            use_credits: config.proxy.use_credits.contains(k),
+                            ..AccountRuntime::default()
+                        };
+                        (k.clone(), runtime)
+                    })
                     .collect(),
             ),
             preferred: Mutex::new(
@@ -655,6 +693,16 @@ impl Router {
                                     .is_none_or(|usage| usage < self.switch_at)
                         })
                 });
+            // Included quota anywhere in the pool comes before credits, exactly as it
+            // would if this account were blocked at 100%.
+            let included_quota_elsewhere = pool.members.iter().any(|id| {
+                *id != binding.account_id
+                    && exclude != Some(id.as_str())
+                    && accounts.get(id).is_some_and(|a| {
+                        a.dispatch_block(false, now, wall_now).is_none()
+                            && !a.using_credits(now, wall_now)
+                    })
+            });
             let eligible = !preferred_reclaims
                 && exclude != Some(binding.account_id.as_str())
                 && pool.members.contains(&binding.account_id)
@@ -664,6 +712,7 @@ impl Router {
                     // exhausted or whose credential is unusable.
                     binding_epoch == Some(binding.account_generation)
                         && a.dispatch_block(true, now, wall_now).is_none()
+                        && !(included_quota_elsewhere && a.using_credits(now, wall_now))
                 });
             if eligible {
                 let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
@@ -692,14 +741,24 @@ impl Router {
                     .get(id)
                     .is_none_or(|a| a.reserve_surplus(wall_now.timestamp()) <= 0.0)
         };
-        let has_unheld = pool.members.iter().any(|id| !held(id) && eligible(id));
+        // Credits are the last resort: an account using them neither holds back the
+        // preserved account nor stands in for one in capacity backoff.
+        let on_credits = |id: &str| {
+            accounts
+                .get(id)
+                .is_some_and(|a| a.using_credits(now, wall_now))
+        };
+        let has_unheld = pool
+            .members
+            .iter()
+            .any(|id| !held(id) && eligible(id) && !on_credits(id));
         let eligible = |id: &str| eligible(id) && (!has_unheld || !held(id));
         // Apply the soft capacity preference only after normal eligibility. An
         // unavailable sibling must never turn this preference into an empty pool.
         let has_capacity_alternative = pool
             .members
             .iter()
-            .any(|id| eligible(id) && !accounts[id].capacity.active(now));
+            .any(|id| eligible(id) && !on_credits(id) && !accounts[id].capacity.active(now));
         let preferred_for_capacity =
             |id: &str| !has_capacity_alternative || !accounts[id].capacity.active(now);
         let eligible = |id: &str| eligible(id) && preferred_for_capacity(id);
@@ -739,7 +798,7 @@ impl Router {
                     let rate =
                         account.placement_rate(wall_now, is_preserved(id), self.auto_redeem_resets);
                     (
-                        !below_switch_at(id),
+                        (on_credits(id), !below_switch_at(id)),
                         rate / (load + 1) as f64,
                         account.inflight,
                         account.last_assigned,
@@ -803,6 +862,14 @@ impl Router {
             None => {
                 preferred.remove(pool);
             }
+        }
+    }
+
+    /// Allow or forbid an account to use its credit balance. Forbidding it blocks the account at
+    /// its next selection or pre-wire check; requests already in flight finish.
+    pub async fn set_use_credits(&self, account: &str, enabled: bool) {
+        if let Some(runtime) = self.accounts.lock().await.get_mut(account) {
+            runtime.use_credits = enabled;
         }
     }
 
@@ -992,6 +1059,7 @@ impl Router {
                             && selection.excluded_account.as_ref() != Some(id)
                             && accounts.get(id).is_some_and(|runtime| {
                                 runtime.dispatch_block(false, now, wall_now).is_none()
+                                    && !runtime.using_credits(now, wall_now)
                             })
                     });
                 if has_alternative {
@@ -1373,11 +1441,20 @@ impl Router {
             .and_then(|value| value.to_str().ok()?.parse::<f32>().ok())
             .filter(|percent| percent.is_finite())
             .map(|percent| percent.clamp(0.0, 100.0).round() as u8);
+        let credit_balance = header_credit_balance(headers);
         if let Some(a) = self.accounts.lock().await.get_mut(account) {
-            if usage.is_none() && observed_evidence.is_empty() {
+            if usage.is_none() && observed_evidence.is_empty() && credit_balance.is_none() {
                 return;
             }
             if !self.accepts_quota_owner(account, a, owner) {
+                return;
+            }
+            // Each response reports the balance, so an emptied one blocks the next request
+            // without waiting for the usage poll.
+            if credit_balance.is_some() {
+                a.credit_balance = credit_balance;
+            }
+            if usage.is_none() && observed_evidence.is_empty() {
                 return;
             }
             if let Some(usage) = usage {
@@ -1445,6 +1522,8 @@ impl Router {
             runtime.legacy_usage = None;
             runtime.usage_updated_at_unix = Some(snapshot.observed_at_unix);
             runtime.usage_windows = snapshot.windows;
+            // Only the Codex usage poll reports credits; an omitted balance is unknown.
+            runtime.credit_balance = snapshot.credit_balance;
             if runtime
                 .quota_evidence
                 .as_ref()
@@ -1606,6 +1685,7 @@ fn account_routing_status(
             usage_reset.map(|reset| reset.max(retry_at_unix.unwrap_or(0)))
         };
     }
+    let using_credits = unavailable_reason.is_none() && runtime.using_credits(now, wall_now);
     let quota_windows = runtime
         .quota_evidence
         .as_ref()
@@ -1641,6 +1721,9 @@ fn account_routing_status(
         quota_windows,
         usage_windows: runtime.usage_windows.clone(),
         reset_credits: runtime.reset_credits.clone(),
+        credit_balance: runtime.credit_balance.clone(),
+        use_credits: runtime.use_credits,
+        using_credits,
         capacity_backoff_until_unix: runtime.capacity.until.filter(|until| *until > now).map(
             |until| {
                 wall_now.timestamp()
@@ -1673,6 +1756,23 @@ fn usage_snapshot_evidence(snapshot: &UsageSnapshot) -> QuotaEvidence {
             ))
         })
         .collect()
+}
+
+/// Credits reported on a Codex response. An unrecognized flag leaves the last report alone.
+fn header_credit_balance(headers: &hyper::HeaderMap) -> Option<CreditBalance> {
+    let text = |name: &str| headers.get(name)?.to_str().ok().map(str::trim);
+    let flag = |name: &str| match text(name)?.to_ascii_lowercase().as_str() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    };
+    Some(CreditBalance {
+        has_credits: flag("x-codex-credits-has-credits")?,
+        unlimited: flag("x-codex-credits-unlimited").unwrap_or(false),
+        balance: text("x-codex-credits-balance")
+            .filter(|balance| !balance.is_empty())
+            .map(str::to_owned),
+    })
 }
 
 fn window_minutes(headers: &hyper::HeaderMap, window: QuotaWindow) -> Option<u64> {
@@ -2115,6 +2215,7 @@ mod tests {
         // A usage poll reports b's weekly window fully used before any upstream rejection.
         let snapshot = crate::usage::UsageSnapshot {
             reset_credits_available: None,
+            credit_balance: None,
             observed_at_unix: Utc::now().timestamp(),
             windows: BTreeMap::from([(
                 "secondary".into(),
@@ -2437,6 +2538,202 @@ mod tests {
         }
     }
 
+    /// A usage poll reporting the weekly window fully used, with or without a credit balance.
+    fn spent_quota(has_credits: bool) -> UsageSnapshot {
+        let now = Utc::now().timestamp();
+        UsageSnapshot {
+            observed_at_unix: now,
+            reset_credits_available: None,
+            credit_balance: Some(CreditBalance {
+                has_credits,
+                unlimited: false,
+                balance: None,
+            }),
+            windows: BTreeMap::from([(
+                "primary".into(),
+                QuotaWindowStatus {
+                    used_percent: Some(100),
+                    reset_at_unix: Some(now + 3600),
+                    limit_window_seconds: Some(7 * 24 * 3600),
+                },
+            )]),
+        }
+    }
+
+    /// Accounts `a` and `b`, of which only `a` may use its credit balance.
+    fn credit_router(dir: &std::path::Path) -> (Arc<AffinityStore>, Router, PoolConfig) {
+        let mut cfg = config(dir);
+        cfg.proxy.use_credits = vec!["a".into()];
+        let affinity = Arc::new(
+            AffinityStore::load(
+                dir.join("a.json"),
+                &cfg.proxy.affinity_key,
+                Duration::from_secs(60),
+            )
+            .unwrap(),
+        );
+        let router = Router::new(&cfg, affinity.clone());
+        (affinity, router, cfg.pools["default"].clone())
+    }
+
+    #[tokio::test]
+    async fn a_credit_balance_keeps_only_a_named_account_in_service_past_included_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, router, pool) = credit_router(dir.path());
+        let owner = QuotaOwner::default();
+        for account in ["a", "b"] {
+            router
+                .observe_usage_snapshot_for_owner(account, spent_quota(true), &owner)
+                .await;
+        }
+
+        // `b` reports credits too, but nothing allows it to use them.
+        assert!(router.select_exact(&pool, "b").await.is_none());
+        let fresh = router.select("default", &pool, None, None).await.unwrap();
+        let bound = router.select_exact(&pool, "a").await.unwrap();
+        assert_eq!(fresh.account_id, "a");
+        for selection in [&fresh, &bound] {
+            assert_eq!(
+                router.validate_selection(selection, "default", &pool).await,
+                Ok(())
+            );
+        }
+        assert_eq!(
+            router
+                .validate_account_wirable("a", Some(bound.account_generation))
+                .await,
+            Ok(())
+        );
+        let snapshot = router.routing_snapshot().await;
+        let (a, b) = (&snapshot.account_states["a"], &snapshot.account_states["b"]);
+        assert!(a.available && a.using_credits);
+        assert_eq!(a.usage_percent, Some(100));
+        assert_eq!(b.unavailable_reason.as_deref(), Some("quota"));
+        assert!(!b.using_credits);
+        assert!(b.credit_balance.as_ref().unwrap().available());
+
+        // The balance running out blocks the account again, from a poll or a response.
+        router
+            .observe_usage_snapshot_for_owner("a", spent_quota(false), &owner)
+            .await;
+        assert!(router.select("default", &pool, None, None).await.is_none());
+        let credits = |value: &'static str| {
+            HeaderMap::from_iter([(
+                "x-codex-credits-has-credits".parse().unwrap(),
+                HeaderValue::from_static(value),
+            )])
+        };
+        router.observe_headers("a", &credits("true")).await;
+        assert!(router.select_exact(&pool, "a").await.is_some());
+        router.observe_headers("a", &credits("unknown")).await;
+        assert!(router.select_exact(&pool, "a").await.is_some());
+        router.observe_headers("a", &credits("false")).await;
+        assert!(router.select_exact(&pool, "a").await.is_none());
+        // A poll that omits the balance leaves it unknown, which never counts as credits.
+        router.observe_headers("a", &credits("true")).await;
+        let mut unknown = spent_quota(true);
+        unknown.credit_balance = None;
+        router
+            .observe_usage_snapshot_for_owner("a", unknown, &owner)
+            .await;
+        assert!(router.select_exact(&pool, "a").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_upstream_quota_rejection_blocks_an_account_using_credits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, router, pool) = credit_router(dir.path());
+        router
+            .observe_usage_snapshot_for_owner("a", spent_quota(true), &QuotaOwner::default())
+            .await;
+        router.reauth_required("b").await;
+        assert!(router.select("default", &pool, None, None).await.is_some());
+
+        router.quota_failure("a", &HeaderMap::new()).await;
+        assert!(router.select("default", &pool, None, None).await.is_none());
+        assert!(router.select_exact(&pool, "a").await.is_none());
+        let snapshot = router.routing_snapshot().await;
+        let status = &snapshot.account_states["a"];
+        assert_eq!(status.unavailable_reason.as_deref(), Some("quota"));
+        assert!(!status.using_credits);
+    }
+
+    #[tokio::test]
+    async fn included_quota_anywhere_in_the_pool_comes_before_credits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (affinity, router, pool) = credit_router(dir.path());
+        let thread = affinity.key("prompt-cache:tree");
+        assert!(router.bind(thread.clone(), "a").await);
+        router.set_preferred("default", Some("a".into())).await;
+        router
+            .observe_usage_snapshot_for_owner("a", spent_quota(true), &QuotaOwner::default())
+            .await;
+        // `b` is past the soft switch threshold and in capacity backoff, and still goes first.
+        router
+            .observe_headers(
+                "b",
+                &HeaderMap::from_iter([(
+                    "x-codex-primary-used-percent".parse().unwrap(),
+                    HeaderValue::from_static("90"),
+                )]),
+            )
+            .await;
+        for _ in 0..CAPACITY_REJECTION_THRESHOLD {
+            router.capacity_failure("b").await;
+        }
+
+        for fresh in [
+            router.select("default", &pool, None, None).await,
+            router.select_preferred("default", &pool, "a").await,
+        ] {
+            assert_eq!(fresh.unwrap().account_id, "b");
+        }
+        // A portable thread leaves the account, as it would at a blocking 100%.
+        let moved = router
+            .select("default", &pool, Some(thread.clone()), None)
+            .await
+            .unwrap();
+        assert_eq!(moved.account_id, "b");
+        assert_eq!(affinity.get(&thread).await.unwrap().account_id, "b");
+        // Work that cannot move continues on its owner's credits instead of stopping.
+        assert!(router.select_exact(&pool, "a").await.is_some());
+
+        // With no included quota left anywhere, credits carry fresh and bound work.
+        router.reauth_required("b").await;
+        assert!(router.bind(thread.clone(), "a").await);
+        let kept = router
+            .select("default", &pool, Some(thread), None)
+            .await
+            .unwrap();
+        assert!(kept.bound);
+        assert_eq!(kept.account_id, "a");
+        assert_eq!(
+            router
+                .select("default", &pool, None, None)
+                .await
+                .unwrap()
+                .account_id,
+            "a"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_preserved_account_is_used_before_credits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, router, pool) = credit_router(dir.path());
+        router.set_preserved("default", Some("b".into())).await;
+        router
+            .observe_usage_snapshot_for_owner("a", spent_quota(true), &QuotaOwner::default())
+            .await;
+
+        let selected = router.select("default", &pool, None, None).await.unwrap();
+        assert_eq!(selected.account_id, "b");
+        assert_eq!(
+            router.validate_selection(&selected, "default", &pool).await,
+            Ok(())
+        );
+    }
+
     #[tokio::test]
     async fn partial_usage_headers_preserve_exhausted_windows_until_authoritative_recovery() {
         let dir = tempfile::tempdir().unwrap();
@@ -2445,6 +2742,7 @@ mod tests {
         let mut snapshot = UsageSnapshot {
             observed_at_unix: now,
             reset_credits_available: None,
+            credit_balance: None,
             windows: BTreeMap::from([
                 (
                     "primary".into(),

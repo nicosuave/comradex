@@ -65,9 +65,17 @@ struct AccountSnapshot: Codable, Equatable, Identifiable, Sendable {
     /// Every limit as its own labeled bucket, including model-scoped ones such as Fable.
     let usageLimits: [UsageLimitSnapshot]
     let resetCredits: ResetCreditsSnapshot?
+    /// Purchased or granted credits the provider reports, whether or not they may be used.
+    let creditBalance: CreditBalanceSnapshot?
+    /// The account may draw on its credit balance once its included usage is gone.
+    let useCredits: Bool
+    /// Included usage is gone and the credit balance is funding requests.
+    let usingCredits: Bool
 
     var id: String { name }
     var isClaude: Bool { kind.lowercased().hasPrefix("claude_") }
+    /// Only Codex accounts Comradex signs in itself report a credit balance.
+    var isManagedCodex: Bool { kind.caseInsensitiveCompare("codex_home") == .orderedSame }
     var isSignedIn: Bool {
         signedIn ?? ["signed_in", "authenticated", "ready"].contains(authState?.lowercased())
     }
@@ -98,6 +106,9 @@ struct AccountSnapshot: Codable, Equatable, Identifiable, Sendable {
         case usageWindows = "usage_windows"
         case usageLimits = "usage_limits"
         case resetCredits = "reset_credits"
+        case creditBalance = "credit_balance"
+        case useCredits = "use_credits"
+        case usingCredits = "using_credits"
     }
 
     init(from decoder: Decoder) throws {
@@ -116,6 +127,46 @@ struct AccountSnapshot: Codable, Equatable, Identifiable, Sendable {
         usageWindows = try container.decodeIfPresent([String: UsageWindowSnapshot].self, forKey: .usageWindows) ?? [:]
         usageLimits = try container.decodeIfPresent([UsageLimitSnapshot].self, forKey: .usageLimits) ?? []
         resetCredits = try container.decodeIfPresent(ResetCreditsSnapshot.self, forKey: .resetCredits)
+        creditBalance = try container.decodeIfPresent(CreditBalanceSnapshot.self, forKey: .creditBalance)
+        useCredits = try container.decodeIfPresent(Bool.self, forKey: .useCredits) ?? false
+        usingCredits = try container.decodeIfPresent(Bool.self, forKey: .usingCredits) ?? false
+    }
+}
+
+struct CreditBalanceSnapshot: Codable, Equatable, Sendable {
+    let hasCredits: Bool
+    let unlimited: Bool
+    /// The provider's balance, verbatim.
+    let balance: String?
+
+    enum CodingKeys: String, CodingKey {
+        case unlimited, balance
+        case hasCredits = "has_credits"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        hasCredits = try container.decodeIfPresent(Bool.self, forKey: .hasCredits) ?? false
+        unlimited = try container.decodeIfPresent(Bool.self, forKey: .unlimited) ?? false
+        balance = try container.decodeIfPresent(String.self, forKey: .balance)
+    }
+
+    var isAvailable: Bool { hasCredits || unlimited }
+
+    /// "12,500 credits remaining", grouped for reading. An unparsable balance is shown as reported.
+    var summary: String {
+        if unlimited { return "Unlimited credits" }
+        guard isAvailable else { return "No credits remaining" }
+        guard let balance else { return "Credits remaining" }
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.maximumFractionDigits = 2
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.usesGroupingSeparator = true
+        formatter.groupingSeparator = ","
+        let amount = Decimal(string: balance, locale: Locale(identifier: "en_US_POSIX"))
+            .flatMap { formatter.string(from: $0 as NSDecimalNumber) } ?? balance
+        return "\(amount) credits remaining"
     }
 }
 

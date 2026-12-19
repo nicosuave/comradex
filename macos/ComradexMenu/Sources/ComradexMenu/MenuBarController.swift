@@ -14,6 +14,13 @@ private final class AccountRoleAction: NSObject {
     }
 }
 
+private final class CreditUseAction: NSObject {
+    let account: AccountSnapshot
+    init(account: AccountSnapshot) {
+        self.account = account
+    }
+}
+
 private final class ResetCreditAction: NSObject {
     let account: String
     let credit: ResetCreditSnapshot
@@ -269,6 +276,27 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             connect.representedObject = account.name
             submenu.addItem(connect)
         }
+        if account.isManagedCodex && account.isSignedIn && !account.needsLoginAction {
+            if !submenu.items.isEmpty { submenu.addItem(.separator()) }
+            submenu.addItem(.sectionHeader(title: "Credits"))
+            let balance = NSMenuItem(
+                title: account.creditBalance?.summary ?? "Balance not reported yet",
+                action: nil,
+                keyEquivalent: ""
+            )
+            balance.isEnabled = false
+            submenu.addItem(balance)
+            let use = actionItem(
+                title: "Use credits when out of usage",
+                action: #selector(creditUseSelected(_:)),
+                enabled: store.updatingCredits == nil && store.updatingPool == nil
+                    && store.connectingAccount == nil && store.resettingAccount == nil
+            )
+            use.state = account.useCredits ? .on : .off
+            use.representedObject = CreditUseAction(account: account)
+            use.toolTip = "Keeps this account working after its included usage runs out by drawing on its credit balance. Accounts with included usage left are used first. Comradex never buys credits."
+            submenu.addItem(use)
+        }
         let pendingResets = store.pendingResetCredits[account.name] ?? [:]
         if account.resetCredits != nil || !pendingResets.isEmpty {
             if !submenu.items.isEmpty { submenu.addItem(.separator()) }
@@ -440,6 +468,32 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
+    static func creditUseConfirmation(account: AccountSnapshot) -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = "Use credits for \(account.name)?"
+        let balance = account.creditBalance.map { "\($0.summary).\n\n" } ?? ""
+        alert.informativeText = "\(balance)When \(account.name) runs out of included usage, Comradex keeps sending it requests and they draw on its credit balance. Accounts with included usage left are still used first.\n\nComradex never buys credits. Automatic reload is a separate setting in your ChatGPT account."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Use Credits")
+        return alert
+    }
+
+    @objc private func creditUseSelected(_ sender: NSMenuItem) {
+        guard let selection = sender.representedObject as? CreditUseAction,
+              store.updatingCredits == nil else { return }
+        let enabled = !selection.account.useCredits
+        if enabled {
+            let alert = Self.creditUseConfirmation(account: selection.account)
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            await store.setUseCredits(account: selection.account.name, enabled: enabled)
+            rebuildMenu()
+        }
+    }
+
     static func resetConfirmation(account: String, credit: ResetCreditSnapshot, isRetry: Bool = false) -> NSAlert {
         let alert = NSAlert()
         alert.messageText = isRetry ? "Retry the reset for \(account)?" : "Use a reset for \(account)?"
@@ -570,7 +624,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             return accountState(account)
         }
         if account.isInbound { return "Requesting client’s login" }
-        return usageDescription(account) ?? "Usage pending"
+        let usage = usageDescription(account) ?? "Usage pending"
+        return account.usingCredits ? "\(usage) · using credits" : usage
     }
 
     private func usageDescription(_ account: AccountSnapshot) -> String? {

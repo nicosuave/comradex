@@ -210,7 +210,59 @@ pub fn remove_account(text: &str, name: &str) -> Result<(String, Option<String>)
             }
         }
     }
+    use_credits(&mut doc, name, false);
     Ok((doc.to_string(), home))
+}
+
+/// Allow or forbid a managed Codex account to draw on its credit balance past its included quota.
+pub fn set_use_credits(text: &str, account: &str, enabled: bool) -> Result<String> {
+    let mut doc: DocumentMut = text.parse().context("parse comradex.toml")?;
+    let kind = doc
+        .get("accounts")
+        .and_then(|accounts| accounts.get(account))
+        .with_context(|| format!("unknown account {account}"))?
+        .get("kind")
+        .and_then(Item::as_str);
+    if enabled && kind != Some("codex_home") {
+        bail!(
+            "account {account} is not a managed Codex account, so it has no credit balance to use"
+        )
+    }
+    use_credits(&mut doc, account, enabled);
+    Ok(doc.to_string())
+}
+
+fn use_credits(doc: &mut DocumentMut, account: &str, enabled: bool) {
+    const FIELD: &str = "use_credits";
+    let listed = |doc: &DocumentMut| {
+        doc.get("proxy")
+            .and_then(|proxy| proxy.get(FIELD))
+            .and_then(Item::as_array)
+            .is_some_and(|names| names.iter().any(|name| name.as_str() == Some(account)))
+    };
+    if listed(doc) == enabled {
+        return;
+    }
+    if !enabled {
+        let proxy = doc["proxy"]
+            .as_table_like_mut()
+            .expect("a listed account implies a proxy table");
+        let names = proxy
+            .get_mut(FIELD)
+            .and_then(Item::as_array_mut)
+            .expect("a listed account implies the array");
+        names.retain(|name| name.as_str() != Some(account));
+        names.fmt();
+        if names.is_empty() {
+            proxy.remove(FIELD);
+        }
+        return;
+    }
+    let names = doc["proxy"][FIELD].or_insert(value(toml_edit::Array::new()));
+    if let Some(names) = names.as_array_mut() {
+        names.push(account);
+        names.fmt();
+    }
 }
 
 /// Set or clear the preferred account for a pool while preserving surrounding formatting.
@@ -467,6 +519,32 @@ kind = "inbound"
                 .to_string()
                 .contains("unknown account")
         );
+    }
+
+    #[test]
+    fn credit_use_is_listed_per_account_and_removed_with_the_account() {
+        let added = add_account(TEMPLATE, "work2", "default").unwrap();
+        let added = add_account(&added, "work3", "default").unwrap();
+        let one = set_use_credits(&added, "work2", true).unwrap();
+        assert!(one.contains("use_credits = [\"work2\"]"));
+        assert_eq!(set_use_credits(&one, "work2", true).unwrap(), one);
+        let two = set_use_credits(&one, "work3", true).unwrap();
+        assert!(two.contains("use_credits = [\"work2\", \"work3\"]"));
+        // Surrounding formatting survives, and the setting leaves with its last account.
+        assert!(two.contains("# my listener"));
+        let (removed, _) = remove_account(&two, "work2").unwrap();
+        assert!(removed.contains("use_credits = [\"work3\"]"));
+        let cleared = set_use_credits(&removed, "work3", false).unwrap();
+        assert!(!cleared.contains("use_credits"));
+        assert_eq!(set_use_credits(&added, "work2", false).unwrap(), added);
+
+        for (account, reason) in [
+            ("caller", "not a managed Codex account"),
+            ("ghost", "unknown account"),
+        ] {
+            let error = set_use_credits(&added, account, true).unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+        }
     }
 
     #[test]
