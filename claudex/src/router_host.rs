@@ -120,6 +120,15 @@ pub async fn serve(
 ) -> Result<()> {
     let (remote, _remote_guard) = bind_private_socket(&remote_socket(root)).await?;
     let (local, _local_guard) = bind_private_socket(&socket(root)).await?;
+    // Binding refuses an active socket, so Desktop launches from this root now
+    // attach here. Point their launcher at this build; never fail serving on it.
+    match crate::install::refresh_hosted_launcher(root) {
+        Ok(Some(executable)) => {
+            eprintln!("Desktop launcher now runs {}", executable.display());
+        }
+        Ok(None) => {}
+        Err(error) => eprintln!("Could not update the Desktop launcher: {error:#}"),
+    }
     let mut clients = JoinSet::new();
     loop {
         let (client, is_remote) = tokio::select! {
@@ -270,4 +279,63 @@ fn desktop_output(fd: OwnedFd) -> Result<Box<dyn AsyncWrite + Send + Unpin>> {
         return Ok(Box::new(UnixStream::from_std(stream)?.into_split().1));
     }
     Ok(Box::new(pipe::Sender::from_owned_fd(fd)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::install::{facade_launcher_script, launcher_target};
+
+    #[tokio::test]
+    async fn serving_a_root_points_its_launcher_here_only_once_the_socket_is_ours() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_owned();
+        for directory in ["bin", "sockets"] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        std::fs::write(
+            root.join("installation.json"),
+            r#"{"application":"claude-codex-server","hosted":true}"#,
+        )
+        .unwrap();
+        let launcher = root.join("bin/claude-codex-server");
+        let stale = facade_launcher_script(Path::new("/removed/comradex"), true).unwrap();
+        std::fs::write(&launcher, &stale).unwrap();
+        let current = facade_launcher_script(&launcher_target(&launcher).unwrap(), true).unwrap();
+        let daemon = |shutdown: CancellationToken| {
+            let root = root.clone();
+            async move {
+                let facade = root.join("sockets/app-server-control.sock");
+                serve(
+                    &root,
+                    Path::new("/missing/codex"),
+                    &facade,
+                    &root,
+                    None,
+                    Arc::from(Vec::new()),
+                    shutdown,
+                )
+                .await
+            }
+        };
+
+        let shutdown = CancellationToken::new();
+        let first = tokio::spawn(daemon(shutdown.clone()));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while std::fs::read_to_string(&launcher).unwrap() != current {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the serving daemon points the launcher at its own build");
+
+        // A second daemon for this root cannot take its sockets, so it leaves
+        // the launcher naming the daemon that Desktop launches attach to.
+        std::fs::write(&launcher, &stale).unwrap();
+        assert!(daemon(CancellationToken::new()).await.is_err());
+        assert_eq!(std::fs::read_to_string(&launcher).unwrap(), stale);
+
+        shutdown.cancel();
+        first.await.unwrap().unwrap();
+    }
 }
