@@ -2305,6 +2305,12 @@ async fn desktop_reopen_hydrates_snapshot_without_early_history_fetch() {
     let path = created["thread"]["path"].as_str().unwrap();
     let mut record: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let template = record["turns"][0].clone();
+    // The newest item of every saved turn is a finished command with output.
+    let newest_item_index = 104;
+    let saved_command = json!({"type":"commandExecution","pluginId":null,"scriptPath":null,
+        "command":"printf saved","cwd":"/tmp","processId":null,"source":"agent",
+        "status":"completed","commandActions":[],"aggregatedOutput":"saved output",
+        "exitCode":0,"durationMs":1});
     record["turns"] = json!(
         (0..7)
             .map(|index| {
@@ -2313,7 +2319,11 @@ async fn desktop_reopen_hydrates_snapshot_without_early_history_fetch() {
                 turn["items"] = json!(
                     (0..105)
                         .map(|item_index| {
-                            let mut item = template["items"][1].clone();
+                            let mut item = if item_index == newest_item_index {
+                                saved_command.clone()
+                            } else {
+                                template["items"][1].clone()
+                            };
                             item["id"] = json!(format!("saved-item-{index}-{item_index}"));
                             item
                         })
@@ -2413,6 +2423,30 @@ async fn desktop_reopen_hydrates_snapshot_without_early_history_fetch() {
             .rev()
             .map(|index| format!("saved-turn-{index}"))
             .collect::<Vec<_>>()
+    );
+    // Desktop pages a reopened turn with `deferOutput`. Outputs stay inline, so
+    // the page matches the plain request and the saved command keeps its output.
+    let plain = json!({"threadId":id,"turnId":"saved-turn-6",
+        "cursor":resumed["itemsBackwardsCursor"],"limit":100,"sortDirection":"desc"});
+    let mut deferring = plain.clone();
+    deferring["deferOutput"] = json!({"commandExecution":true,"mcpToolCall":true});
+    let plain_page = client.ok("thread/items/list", plain.clone()).await;
+    let deferring_page = client.ok("thread/items/list", deferring).await;
+    assert_eq!(deferring_page["data"], plain_page["data"]);
+    assert!(deferring_page["nextCursor"].is_string());
+    let command = deferring_page["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["item"]["type"] == "commandExecution")
+        .expect("the newest saved item is on the first page");
+    assert_eq!(command["item"]["aggregatedOutput"], "saved output");
+    assert!(command.get("outputDeferred").is_none());
+    let mut malformed = plain;
+    malformed["deferOutput"] = json!({"commandExecution":"yes"});
+    assert_eq!(
+        client.request("thread/items/list", malformed).await["error"]["code"],
+        -32602
     );
     let mut by_path = request.clone();
     by_path["threadId"] = json!("ignored-for-path-resume");
