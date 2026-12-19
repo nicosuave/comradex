@@ -21,7 +21,7 @@ Accepted requests are validated against the pinned schema before execution, with
 | `thread/loaded/list` | `cursor`, `limit` |
 | `thread/search` | Experimental. Case-insensitive name, preview, and visible user and final assistant text, with a matching snippet. Honors sort, archive, source and attached-thread filters. Scopes cursors to the query and sort direction |
 | `thread/turns/list` | `threadId`, `cursor`, `limit`, `sortDirection`, `itemsView` |
-| `thread/items/list` | `threadId`, optional `turnId`, `cursor`, `limit`, `sortDirection` |
+| `thread/items/list` | `threadId`, optional `turnId`, `cursor`, `limit`, `sortDirection`, `deferOutput`. Codex may hand deferred outputs back through `thread/items/read`; the facade keeps every output inline and never sets `outputDeferred` |
 | `thread/items/read` | `threadId`, `turnId`, 1 to 100 `itemIds`; stored order, unknown ids omitted |
 | `thread/attachmentOwner/list` | `attachmentType`, `identityKey`, `archived`, `cursor`, `limit`; persisted owners. Behind the router, Claude owners follow Codex's |
 | `thread/sample`, `thread/sample/cancel` | A read-only question on the loaded parent's warm process at its latest settled `expectedTurnId`; `null` text when the parent is not eligible. See [prompt predictions](docs/prompt-predictions.md) |

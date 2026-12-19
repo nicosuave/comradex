@@ -2129,9 +2129,18 @@ impl Server {
                 turns_page(self.record(id)?, p).map(Some)
             }
             "thread/items/list" => {
+                // `deferOutput` permits handing selected outputs back separately.
+                // Every output stays inline, so no entry is marked `outputDeferred`.
                 supported_fields(
                     p,
-                    &["threadId", "turnId", "cursor", "limit", "sortDirection"],
+                    &[
+                        "threadId",
+                        "turnId",
+                        "cursor",
+                        "limit",
+                        "sortDirection",
+                        "deferOutput",
+                    ],
                 )?;
                 let id = required_str(p, "threadId")?;
                 let record = self.record(id)?;
