@@ -10,6 +10,7 @@ final class ComradexStore: ObservableObject {
     @Published private(set) var isRefreshing = false
     @Published private(set) var updatingPool: String?
     @Published private(set) var connectingAccount: String?
+    @Published private(set) var updatingCredits: String?
     @Published private(set) var resettingAccount: String?
     @Published private(set) var resetMessage: String?
     @Published private(set) var resetDetail: String?
@@ -58,7 +59,7 @@ final class ComradexStore: ObservableObject {
     deinit { loginTask?.cancel() }
 
     func refresh(fetchUsage: Bool = false) async {
-        guard !isRefreshing, updatingPool == nil, resettingAccount == nil else { return }
+        guard !isRefreshing, updatingPool == nil, updatingCredits == nil, resettingAccount == nil else { return }
         let generation = statusGeneration
         isRefreshing = true
         defer { isRefreshing = false }
@@ -116,6 +117,22 @@ final class ComradexStore: ObservableObject {
         do {
             let updated = try await client.setAccountRole(pool: pool, account: account, role: role)
             apply(status: updated)
+            actionErrorMessage = nil
+        } catch {
+            actionErrorMessage = error.localizedDescription
+        }
+    }
+
+    /// Lets an account draw on its credit balance once its included usage is gone, or stops it.
+    /// Turning it on is called only after the native confirmation dialog.
+    func setUseCredits(account: String, enabled: Bool) async {
+        guard updatingCredits == nil, updatingPool == nil, connectingAccount == nil, resettingAccount == nil else { return }
+        updatingCredits = account
+        // A poll already in flight can contain the previous setting.
+        statusGeneration &+= 1
+        defer { updatingCredits = nil }
+        do {
+            apply(status: try await client.setUseCredits(account: account, enabled: enabled))
             actionErrorMessage = nil
         } catch {
             actionErrorMessage = error.localizedDescription

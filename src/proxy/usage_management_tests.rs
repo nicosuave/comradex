@@ -151,6 +151,7 @@ impl Fixture {
                 name,
                 UsageSnapshot {
                     reset_credits_available: None,
+                    credit_balance: None,
                     observed_at_unix: 1788800000,
                     windows: windows
                         .iter()

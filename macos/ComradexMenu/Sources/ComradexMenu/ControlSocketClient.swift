@@ -7,6 +7,7 @@ enum UIControlCommand: Equatable, Sendable {
     case useResetCredit(account: String, creditID: String, requestID: String)
     case setAccountRole(pool: String, account: String, role: AccountRole)
     case setPreferred(pool: String, account: String?)
+    case setUseCredits(account: String, enabled: Bool)
     case startLogin(account: String)
     case connectExistingLogin(account: String)
     case loginStatus(sessionID: String)
@@ -29,6 +30,8 @@ enum UIControlCommand: Equatable, Sendable {
             ]
         case .setAccountRole(let pool, let account, let role):
             object = ["command": "ui_set_account_role", "pool": pool, "account": account, "role": role.rawValue]
+        case .setUseCredits(let account, let enabled):
+            object = ["command": "ui_set_use_credits", "account": account, "enabled": enabled]
         case .startLogin(let account):
             object = ["command": "ui_start_login", "account": account]
         case .connectExistingLogin(let account):
@@ -74,6 +77,7 @@ protocol ControlServing: Sendable {
     func useResetCredit(account: String, creditID: String, requestID: String) async throws -> ResetResultSnapshot
     func setAccountRole(pool: String, account: String, role: AccountRole) async throws -> UIStatusSnapshot
     func setPreferred(pool: String, account: String?) async throws -> UIStatusSnapshot?
+    func setUseCredits(account: String, enabled: Bool) async throws -> UIStatusSnapshot
     func startLogin(account: String) async throws -> LoginSnapshot
     func connectExistingLogin(account: String) async throws
     func loginStatus(sessionID: String) async throws -> LoginSnapshot
@@ -119,6 +123,11 @@ final class ControlSocketClient: ControlServing, @unchecked Sendable {
 
     func setAccountRole(pool: String, account: String, role: AccountRole) async throws -> UIStatusSnapshot {
         let data = try await request(.setAccountRole(pool: pool, account: account, role: role))
+        return try Self.decode(UIStatusSnapshot.self, from: data, preferredKeys: ["status"])
+    }
+
+    func setUseCredits(account: String, enabled: Bool) async throws -> UIStatusSnapshot {
+        let data = try await request(.setUseCredits(account: account, enabled: enabled))
         return try Self.decode(UIStatusSnapshot.self, from: data, preferredKeys: ["status"])
     }
 

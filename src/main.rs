@@ -210,6 +210,12 @@ enum SessionCommand {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Toggle {
+    On,
+    Off,
+}
+
 #[derive(Subcommand)]
 enum AccountCommand {
     /// Add a managed account: create its isolated codex_home, add it to a
@@ -261,6 +267,12 @@ enum AccountCommand {
         /// Reuse this ID when retrying an ambiguous result
         #[arg(long)]
         request_id: Option<String>,
+    },
+    /// Let an account draw on its credit balance once its included quota is used up, or stop it
+    Credits {
+        name: String,
+        #[arg(value_enum)]
+        state: Toggle,
     },
     /// List configured accounts and their sign-in state
     List,
@@ -1278,13 +1290,38 @@ fn account_status_state(
         };
     };
     let availability = account_availability(status);
-    if !availability.is_empty() {
-        return availability
+    let state = if availability.is_empty() {
+        usage_remaining_summary(status).unwrap_or_else(|| "usage pending".to_owned())
+    } else {
+        availability
             .strip_prefix("; ")
             .unwrap_or(&availability)
-            .to_owned();
+            .to_owned()
+    };
+    match credit_note(status) {
+        Some(note) => format!("{state}; {note}"),
+        None => state,
     }
-    usage_remaining_summary(status).unwrap_or_else(|| "usage pending".to_owned())
+}
+
+/// What a reported credit balance is doing for an account past its included quota.
+fn credit_note(status: &comradex::routing::AccountRoutingStatus) -> Option<String> {
+    let credits = status
+        .credit_balance
+        .as_ref()
+        .filter(|credits| credits.available())?;
+    let balance = match &credits.balance {
+        _ if credits.unlimited => " (unlimited)".to_owned(),
+        Some(balance) => format!(" (balance {balance})"),
+        None => String::new(),
+    };
+    if status.using_credits {
+        Some(format!("using credits{balance}"))
+    } else if status.unavailable_reason.as_deref() == Some("quota") && !status.use_credits {
+        Some(format!("credits not enabled{balance}"))
+    } else {
+        None
+    }
 }
 
 fn usage_remaining_summary(status: &comradex::routing::AccountRoutingStatus) -> Option<String> {
@@ -1559,6 +1596,31 @@ async fn account_command(config_path: &Path, command: AccountCommand) -> Result<
             println!(
                 "if the daemon is running outside the macOS service, restart it to apply the change"
             );
+            Ok(())
+        }
+        AccountCommand::Credits { name, state } => {
+            let enabled = state == Toggle::On;
+            let config = load_config(config_path)?;
+            let applied = match control::set_use_credits(&state_dir(&config), &name, enabled) {
+                Ok(()) => "active turns were not interrupted",
+                Err(_control_error) if !control::socket_path(&state_dir(&config)).exists() => {
+                    let text = fs::read_to_string(config_path)
+                        .with_context(|| format!("read {}", config_path.display()))?;
+                    let updated = comradex::accounts::set_use_credits(&text, &name, enabled)?;
+                    write_config_validated(config_path, &updated)?;
+                    "it will apply when the daemon starts"
+                }
+                Err(control_error) => {
+                    return Err(control_error).context("change credit use");
+                }
+            };
+            if enabled {
+                println!(
+                    "{name} now uses its credit balance after its included quota is used up; {applied}"
+                );
+            } else {
+                println!("{name} now stops when its included quota is used up; {applied}");
+            }
             Ok(())
         }
         AccountCommand::Prefer { name, pool, clear } => {
@@ -2116,6 +2178,22 @@ mod tests {
     }
 
     #[test]
+    fn credits_cli_names_the_account_and_an_explicit_state() {
+        for (state, expected) in [("on", Toggle::On), ("off", Toggle::Off)] {
+            let cli =
+                Cli::try_parse_from(["comradex", "account", "credits", "work", state]).unwrap();
+            assert!(matches!(
+                cli.command,
+                CommandName::Account {
+                    command: AccountCommand::Credits { name, state },
+                } if name == "work" && state == expected
+            ));
+        }
+        assert!(Cli::try_parse_from(["comradex", "account", "credits", "work"]).is_err());
+        assert!(Cli::try_parse_from(["comradex", "account", "credits", "on"]).is_err());
+    }
+
+    #[test]
     fn reset_cli_requires_target_credit_and_explicit_confirmation() {
         assert!(
             Cli::try_parse_from([
@@ -2253,6 +2331,65 @@ mod tests {
             account_availability(&status),
             "; sign-in needed for renewal (current access still usable)"
         );
+    }
+
+    #[test]
+    fn account_status_reports_credits_only_past_included_quota() {
+        let account = comradex::config::AccountConfig::CodexHome {
+            path: PathBuf::from("managed"),
+        };
+        let credits = |balance: Option<&str>, unlimited| comradex::usage::CreditBalance {
+            has_credits: true,
+            unlimited,
+            balance: balance.map(str::to_owned),
+        };
+        let using = comradex::routing::AccountRoutingStatus {
+            available: true,
+            usage_percent: Some(100),
+            credit_balance: Some(credits(Some("42"), false)),
+            using_credits: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            account_status_state(&account, Some(&using)),
+            "0% left; using credits (balance 42)"
+        );
+        let blocked = comradex::routing::AccountRoutingStatus {
+            available: false,
+            unavailable_reason: Some("quota".to_owned()),
+            credit_balance: Some(credits(None, true)),
+            ..Default::default()
+        };
+        assert_eq!(
+            account_status_state(&account, Some(&blocked)),
+            "rate limited; credits not enabled (unlimited)"
+        );
+        // An upstream rejection blocks an account that is allowed to use them.
+        let rejected = comradex::routing::AccountRoutingStatus {
+            use_credits: true,
+            ..blocked.clone()
+        };
+        assert_eq!(
+            account_status_state(&account, Some(&rejected)),
+            "rate limited"
+        );
+        // Credits are not worth a mention while included quota remains, or when there are none.
+        for status in [
+            comradex::routing::AccountRoutingStatus {
+                available: true,
+                usage_percent: Some(40),
+                credit_balance: Some(credits(Some("42"), false)),
+                ..Default::default()
+            },
+            comradex::routing::AccountRoutingStatus {
+                available: true,
+                usage_percent: Some(40),
+                credit_balance: Some(comradex::usage::CreditBalance::default()),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(account_status_state(&account, Some(&status)), "60% left");
+        }
     }
 
     #[test]

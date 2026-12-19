@@ -96,6 +96,10 @@ enum Request {
         pool: String,
         account: Option<String>,
     },
+    UiSetUseCredits {
+        account: String,
+        enabled: bool,
+    },
     UiStartLogin {
         account: String,
     },
@@ -122,6 +126,7 @@ impl Request {
             | Self::UiUseResetCredit { .. }
             | Self::UiSetAccountRole { .. }
             | Self::UiSetPreferred { .. }
+            | Self::UiSetUseCredits { .. }
             | Self::UiStartLogin { .. }
             | Self::UiConnectExistingLogin { .. }
             | Self::UiLoginStatus { .. } => None,
@@ -182,6 +187,15 @@ pub struct UiAccountStatus {
     pub usage_limits: Vec<crate::usage_limits::UsageLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_credits: Option<crate::reset_credits::ResetCreditsSnapshot>,
+    /// Credit balance last reported by the provider, whether or not the account may use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_balance: Option<crate::usage::CreditBalance>,
+    /// The account is allowed to use its credit balance once its included quota is gone.
+    #[serde(default)]
+    pub use_credits: bool,
+    /// The account's included quota is spent and its credit balance is funding its requests.
+    #[serde(default)]
+    pub using_credits: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -929,6 +943,10 @@ async fn process(
                 .await?;
                 Response::status(build_ui_status(config, router, stats, login_manager).await)
             }
+            Request::UiSetUseCredits { account, enabled } => {
+                update_use_credits(config_path, router, edit_lock, &account, enabled).await?;
+                Response::status(build_ui_status(config, router, stats, login_manager).await)
+            }
             Request::UiResetCredits { account } => {
                 let app = changes
                     .app
@@ -1142,6 +1160,23 @@ async fn update_account_role(
     Ok(())
 }
 
+// The saved setting and the running router change together, so no reload is needed.
+async fn update_use_credits(
+    config_path: &Path,
+    router: &Router,
+    edit_lock: &Mutex<()>,
+    account: &str,
+    enabled: bool,
+) -> Result<()> {
+    let _guard = edit_lock.lock().await;
+    let text = fs::read_to_string(config_path)
+        .with_context(|| format!("read {}", config_path.display()))?;
+    let updated = accounts::set_use_credits(&text, account, enabled)?;
+    config::write_validated(config_path, &updated)?;
+    router.set_use_credits(account, enabled).await;
+    Ok(())
+}
+
 async fn update_preserved(
     config_path: &Path,
     config: &Config,
@@ -1293,6 +1328,18 @@ async fn build_ui_status(
                     .account_states
                     .get(name)
                     .and_then(|state| state.reset_credits.clone()),
+                credit_balance: routing
+                    .account_states
+                    .get(name)
+                    .and_then(|state| state.credit_balance.clone()),
+                use_credits: routing
+                    .account_states
+                    .get(name)
+                    .is_some_and(|state| state.use_credits),
+                using_credits: routing
+                    .account_states
+                    .get(name)
+                    .is_some_and(|state| state.using_credits),
                 usage_windows: routing
                     .account_states
                     .get(name)
@@ -1431,6 +1478,17 @@ pub fn routing_status(state_dir: &Path, secret: &str) -> Result<RoutingSnapshot>
             secret: secret.to_owned(),
         },
     )
+}
+
+pub fn set_use_credits(state_dir: &Path, account: &str, enabled: bool) -> Result<()> {
+    send_response(
+        state_dir,
+        &Request::UiSetUseCredits {
+            account: account.into(),
+            enabled,
+        },
+    )
+    .map(drop)
 }
 
 pub fn read_reset_credits(
@@ -1909,6 +1967,58 @@ kind = "inbound"
                     .preserved_accounts
                     .is_empty()
             );
+        }
+
+        // Credit use is saved and applied per account, and only a managed Codex account has a
+        // balance to use.
+        let managed = fs::read_to_string(&config_path).unwrap().replace(
+            "[accounts.b]\nkind = \"inbound\"",
+            &format!(
+                "[accounts.b]\nkind = \"codex_home\"\npath = {:?}",
+                dir.path().join("b-home")
+            ),
+        );
+        fs::write(&config_path, &managed).unwrap();
+        for (account, enabled, accepted) in [
+            ("b", true, true),
+            ("a", true, false),
+            ("missing", true, false),
+            ("b", false, true),
+        ] {
+            let before = Config::load(&config_path).unwrap().proxy.use_credits;
+            let state = state_dir.clone();
+            let response = tokio::task::spawn_blocking(move || {
+                send_raw(
+                    &state,
+                    serde_json::json!({
+                        "command": "ui_set_use_credits", "account": account, "enabled": enabled
+                    }),
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(response.ok, accepted, "{account}: {:?}", response.error);
+            let expected = match (accepted, enabled) {
+                (true, true) => vec![account.to_owned()],
+                (true, false) => Vec::new(),
+                (false, _) => before,
+            };
+            let saved = Config::load(&config_path).unwrap();
+            assert_eq!(saved.proxy.use_credits, expected);
+            let restarted = Router::new(&saved, router.affinity.clone());
+            for routing in [
+                router.routing_snapshot().await,
+                restarted.routing_snapshot().await,
+            ] {
+                for (name, state) in &routing.account_states {
+                    assert_eq!(state.use_credits, expected.contains(name), "{name}");
+                }
+            }
+            if let Some(status) = response.status {
+                for shown in &status.accounts {
+                    assert_eq!(shown.use_credits, expected.contains(&shown.name));
+                }
+            }
         }
 
         let valid = fs::read_to_string(&config_path).unwrap();

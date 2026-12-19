@@ -828,7 +828,7 @@ final class ComradexMenuTests: XCTestCase {
         XCTAssertNil(app.toolTip)
         XCTAssertEqual(app.state, .off)
         XCTAssertNil(app.image)
-        let choices = try XCTUnwrap(app.submenu).items.filter { $0.action != nil }
+        let choices = try XCTUnwrap(app.submenu).items.filter { $0.action == roleAction }
         XCTAssertEqual(choices.map(\.title), AccountRole.allCases.map(\.title))
         XCTAssertEqual(choices.map(\.state), [.off, .off, .on])
         XCTAssertTrue(choices.allSatisfy { $0.toolTip == nil })
@@ -865,7 +865,7 @@ final class ComradexMenuTests: XCTestCase {
 
         let app = try XCTUnwrap(controller.renderedMenu.items.first { $0.title == "app · 17% left" })
         XCTAssertEqual(app.state, .off)
-        XCTAssertEqual(app.submenu?.items.filter { $0.action != nil }.map(\.state), [.off, .on, .off])
+        XCTAssertEqual(app.submenu?.items.filter { $0.action == roleAction }.map(\.state), [.off, .on, .off])
         XCTAssertNil(app.toolTip)
         XCTAssertEqual(app.submenu?.items.filter { $0.title == "Last used for an upstream request" }.count, 1)
     }
@@ -903,7 +903,7 @@ final class ComradexMenuTests: XCTestCase {
                 let controller = MenuBarController(store: store)
                 controller.rebuildMenu()
                 let row = try XCTUnwrap(controller.renderedMenu.items.first { $0.title.hasPrefix("app") })
-                let choices = try XCTUnwrap(row.submenu).items.filter { $0.action != nil }
+                let choices = try XCTUnwrap(row.submenu).items.filter { $0.action == roleAction }
                 XCTAssertEqual(choices.map(\.title), ["Automatic — quota-aware selection", "Preferred — use first", "Preserved — use last"])
                 XCTAssertEqual(choices.map(\.state), AccountRole.allCases.map { $0 == current ? .on : .off })
                 let choice = choices[index]
@@ -925,6 +925,9 @@ final class ComradexMenuTests: XCTestCase {
         XCTAssertNotNil(store.actionErrorMessage)
         XCTAssertNil(store.updatingPool)
     }
+
+    /// Routing choices share a submenu with other account actions.
+    private let roleAction = NSSelectorFromString("accountRoleSelected:")
 
     private func decodeAccount(_ json: String) throws -> AccountSnapshot {
         try JSONDecoder().decode(AccountSnapshot.self, from: Data(json.utf8))
@@ -1065,6 +1068,9 @@ extension ControlServing {
     func refreshUsage() async throws {}
     func setAccountRole(pool: String, account: String, role: AccountRole) async throws -> UIStatusSnapshot {
         throw ControlSocketError.daemon("role change unavailable")
+    }
+    func setUseCredits(account: String, enabled: Bool) async throws -> UIStatusSnapshot {
+        throw ControlSocketError.daemon("credit setting unavailable")
     }
 }
 
