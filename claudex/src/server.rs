@@ -56,6 +56,9 @@ pub enum Event {
         thread_id: String,
         turn_id: String,
         session: crate::warm::WarmSession,
+        /// True when an ephemeral turn rolled back its live settings before
+        /// sending input and the thread record should restore its pre-turn settings.
+        reverted: bool,
     },
     /// An idle Claude process started work by itself.
     Woke {
@@ -71,6 +74,7 @@ pub enum Event {
     },
     PromptSnapshotHash {
         thread_id: String,
+        session_id: String,
         hash: String,
     },
     PluginToolFinished {
@@ -181,6 +185,9 @@ struct ActiveTurn {
     /// Whether this turn runs a manual compaction, which cannot be steered.
     compaction: bool,
     prediction_parent: Option<String>,
+    /// Saved pre-turn settings for an ephemeral chat so a rejected or
+    /// cancelled live update restores the record to match the reparked process.
+    pre_turn_settings: Option<Settings>,
     worker: tokio::task::JoinHandle<()>,
     cancel: CancellationToken,
 }
@@ -419,8 +426,13 @@ impl Server {
                         tokio::spawn(async move { runtime.client.shutdown().await });
                     }
                 }
-                Event::PromptSnapshotHash { thread_id, hash } => {
+                Event::PromptSnapshotHash {
+                    thread_id,
+                    session_id,
+                    hash,
+                } => {
                     if let Some(record) = self.records.get_mut(&thread_id)
+                        && record.session_id == session_id
                         && record.snapshot_assembled_prompt_hash.is_none()
                     {
                         record.snapshot_assembled_prompt_hash = Some(hash);
@@ -431,19 +443,29 @@ impl Server {
                     thread_id,
                     turn_id,
                     session,
+                    reverted,
                 } => {
-                    let key =
-                        self.active
-                            .get_mut(&thread_id)
-                            .filter(|active| active.id == turn_id)
-                            .and_then(|active| {
-                                // The parked session owns the plugin runtime from now on.
-                                active.plugins = None;
-                                // A null key never serves another turn.
-                                active.launch_key.clone().or_else(|| {
-                                    (!session.background.is_empty()).then_some(Value::Null)
-                                })
+                    let (key, pre_turn_settings) = self
+                        .active
+                        .get_mut(&thread_id)
+                        .filter(|active| active.id == turn_id)
+                        .map(|active| {
+                            // The parked session owns the plugin runtime from now on.
+                            active.plugins = None;
+                            let prev = reverted.then(|| active.pre_turn_settings.take()).flatten();
+                            // A null key never serves another turn.
+                            let key = active.launch_key.clone().or_else(|| {
+                                (!session.background.is_empty()).then_some(Value::Null)
                             });
+                            (key, prev)
+                        })
+                        .unwrap_or((None, None));
+                    if let Some(settings) = pre_turn_settings
+                        && let Some(record) = self.records.get_mut(&thread_id)
+                    {
+                        record.settings = settings;
+                        record.touch();
+                    }
                     match key {
                         Some(key) => self.park(thread_id, key, session),
                         None => self.close_in_background(&thread_id, session.close()),
@@ -1248,6 +1270,7 @@ impl Server {
                 fast_mode: turn.fast_mode,
                 compaction: turn.compaction,
                 prediction_parent,
+                pre_turn_settings: turn.pre_turn_settings,
                 worker,
                 cancel,
             },
@@ -1324,6 +1347,7 @@ impl Server {
                 owner,
                 fast_mode,
                 compaction: false,
+                pre_turn_settings: None,
             },
         );
         self.records.insert(id.clone(), record);
@@ -4122,6 +4146,8 @@ impl Server {
                 ));
             }
         }
+        let pre_turn_settings =
+            (record.ephemeral() && record.has_session).then(|| record.settings.clone());
         if record.prediction_mode {
             supported_fields(
                 p,
@@ -4205,20 +4231,12 @@ impl Server {
         };
         let needs_ephemeral_process = record.ephemeral() && record.has_session;
         if needs_ephemeral_process {
-            let parked = self
-                .idle_sessions
-                .get(id)
-                .filter(|p| p.is_open())
-                .ok_or_else(|| {
-                    RpcError::invalid(
-                        "This temporary chat's Claude process ended; open a new side chat",
-                    )
-                })?;
-            if let Some(reason) = crate::warm::mismatch(parked, &options, launch_key.as_ref()) {
-                return Err(RpcError::invalid(format!(
-                    "Cannot restart a temporary chat without losing its history: {reason}"
-                )));
+            if self.idle_sessions.get(id).filter(|p| p.is_open()).is_none() {
+                return Err(RpcError::invalid(
+                    "This temporary chat's Claude process ended; open a new side chat",
+                ));
             }
+            self.check_ephemeral_compatibility(id, &record)?;
         }
         record.tracks_turn_anchors = true;
         // Claude recognizes `/compact` only as the whole message, so context
@@ -4287,6 +4305,7 @@ impl Server {
                 owner: Some(client),
                 fast_mode,
                 compaction,
+                pre_turn_settings,
             },
         );
         self.records.insert(id.to_owned(), record);
@@ -6579,6 +6598,7 @@ struct LaunchedTurn {
     owner: Option<u64>,
     fast_mode: bool,
     compaction: bool,
+    pre_turn_settings: Option<Settings>,
 }
 
 /// What a new turn submits to Claude.
@@ -6873,7 +6893,10 @@ async fn run_backend(turn: BackendTurn) {
                         if restored && restore_model {
                             restored &= warm.backend.set_model(&initial_model).await.is_ok();
                         }
-                        if restored && restore_effort {
+                        if restored
+                            && (restore_effort
+                                || (restore_model && config.protocol == BackendProtocol::Acp))
+                        {
                             restored &= warm
                                 .backend
                                 .set_effort(initial_effort.as_deref())
@@ -6900,6 +6923,7 @@ async fn run_backend(turn: BackendTurn) {
                                     thread_id: thread_id.clone(),
                                     turn_id: turn_id.clone(),
                                     session: warm,
+                                    reverted: true,
                                 })
                                 .await
                                 .is_err()
@@ -7023,26 +7047,31 @@ async fn run_backend(turn: BackendTurn) {
                     .await
                     .map_err(|_| anyhow::anyhow!("Facade event loop closed"))?;
             }
+            let mut assembled_prompt_hash = None;
             if config.protocol == BackendProtocol::Claude {
-                let assembled_hash = prompt_hash(
+                let hash = prompt_hash(
                     options.system_prompt.as_deref(),
                     options.append_system_prompt.as_deref(),
                 );
                 if let Some(expected) = &expected_prompt_hash {
-                    if *expected != assembled_hash {
+                    if *expected != hash {
                         options.system_prompt_snapshot = false;
                     }
-                } else if !options.resume && options.fork_from.is_none() {
-                    let _ = events
-                        .send(Event::PromptSnapshotHash {
-                            thread_id: thread_id.clone(),
-                            hash: assembled_hash,
-                        })
-                        .await;
+                } else if options.system_prompt_snapshot {
+                    assembled_prompt_hash = Some(hash);
                 }
             }
             let (mut backend, output) =
                 Backend::spawn_cancellable(&config, &options, startup_cancel.clone()).await?;
+            if let Some(hash) = assembled_prompt_hash {
+                let _ = events
+                    .send(Event::PromptSnapshotHash {
+                        thread_id: thread_id.clone(),
+                        session_id: options.session_id.clone(),
+                        hash,
+                    })
+                    .await;
+            }
             tokio::select! {
                 _ = backend.wait_for_mcp(MCP_CONNECT_DEADLINE) => {}
                 _ = startup_cancel.cancelled() => {
@@ -7108,6 +7137,7 @@ async fn run_backend(turn: BackendTurn) {
                                             thread_id: thread_id.clone(),
                                             turn_id: turn_id.clone(),
                                             session,
+                                            reverted: false,
                                         })
                                         .await;
                                 } else {
@@ -7276,6 +7306,7 @@ async fn run_backend(turn: BackendTurn) {
                     thread_id: thread_id.clone(),
                     turn_id: turn_id.clone(),
                     session,
+                    reverted: false,
                 });
                 if let Some(event) = terminal {
                     send(event).await;
