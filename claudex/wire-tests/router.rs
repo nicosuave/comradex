@@ -5737,3 +5737,201 @@ async fn delegation_interrupted_parent_preserves_dirty_worktree_and_does_not_res
         "interrupted parent must not be restarted by child interruption: {parent_read}"
     );
 }
+
+#[tokio::test]
+async fn acp_queue_auto_resumes_and_attaches_delegation_tools_on_start() {
+    let facade = Facade::start_with_acp(|root| Facade::fake_acp(root, "agy")).await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    let acp_socket_path = claude_codex_server::local_acp::LocalAcp::socket(facade._state.path());
+    async fn direct_rpc(
+        socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+        id: i64,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        use tokio_tungstenite::tungstenite::Message;
+        socket
+            .send(Message::Text(
+                json!({"id":id,"method":method,"params":params})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        loop {
+            let msg = tokio::time::timeout(DEADLINE, socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Message::Text(text) = msg else { continue };
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["id"] == id {
+                assert!(value.get("error").is_none(), "{value}");
+                return value["result"].clone();
+            }
+        }
+    }
+
+    let delegate_prompt = format!(
+        "delegate:{}",
+        json!([
+            {"tool":"spawn_agent","arguments":{"harness":"codex","model":"gpt-fake","message":"from queued acp"}},
+            {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10000}}
+        ])
+    );
+
+    // 1. Unloaded idle ACP thread: thread/queue/{add,update,start} without a prior
+    // thread/resume must auto-resume the thread and attach comradex_agents before start.
+    let stream = tokio::net::UnixStream::connect(&acp_socket_path)
+        .await
+        .unwrap();
+    let (mut socket, _) = tokio_tungstenite::client_async("ws://localhost/", stream)
+        .await
+        .unwrap();
+    direct_rpc(
+        &mut socket,
+        1,
+        "initialize",
+        json!({"clientInfo":{"name":"legacy-acp-queue","version":"1"}}),
+    )
+    .await;
+    let unloaded = direct_rpc(
+        &mut socket,
+        2,
+        "thread/start",
+        json!({"model":"fake-b","cwd":facade._state.path(),"sandbox":"danger-full-access",
+            "approvalPolicy":"never","approvalsReviewer":"user"}),
+    )
+    .await["thread"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _ = socket.close(None).await;
+
+    let added = desktop
+        .ok(
+            "thread/queue/add",
+            json!({
+                "threadId": unloaded,
+                "clientUserMessageId": "router-acp-q1",
+                "input": [{"type": "text", "text": "initial draft", "text_elements": []}],
+                "responsesapiClientMetadata": {"origin": "composer"}
+            }),
+        )
+        .await["queuedSubmission"]
+        .clone();
+    desktop
+        .ok(
+            "thread/queue/update",
+            json!({
+                "threadId": unloaded,
+                "queuedSubmissionId": added["id"],
+                "input": [{"type": "text", "text": delegate_prompt, "text_elements": []}],
+                "responsesapiClientMetadata": {"origin": "composer-edit"}
+            }),
+        )
+        .await;
+    desktop
+        .ok("thread/queue/start", json!({"threadId": unloaded}))
+        .await;
+    let unloaded_done = desktop.completed(&unloaded).await;
+    assert_eq!(
+        unloaded_done["params"]["turn"]["status"], "completed",
+        "{unloaded_done}"
+    );
+    let unloaded_reply = unloaded_done["params"]["turn"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "agentMessage")
+        .and_then(|item| item["text"].as_str())
+        .unwrap();
+    let unloaded_results: Vec<Value> =
+        serde_json::from_str(unloaded_reply.strip_prefix("DELEGATE_RESULTS:").unwrap()).unwrap();
+    assert_eq!(result(&unloaded_results[1])["status"], "completed");
+
+    // 2. Active ACP thread resumed via thread/resume (which defers delegation attach):
+    // starting the queued follow-up after the active turn ends must attach comradex_agents.
+    let stream = tokio::net::UnixStream::connect(&acp_socket_path)
+        .await
+        .unwrap();
+    let (mut socket, _) = tokio_tungstenite::client_async("ws://localhost/", stream)
+        .await
+        .unwrap();
+    direct_rpc(
+        &mut socket,
+        1,
+        "initialize",
+        json!({"clientInfo":{"name":"legacy-acp-active","version":"1"}}),
+    )
+    .await;
+    let active_thread = direct_rpc(
+        &mut socket,
+        2,
+        "thread/start",
+        json!({"model":"fake-b","cwd":facade._state.path(),"sandbox":"danger-full-access",
+            "approvalPolicy":"never","approvalsReviewer":"user"}),
+    )
+    .await["thread"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let active_turn = direct_rpc(
+        &mut socket,
+        3,
+        "turn/start",
+        json!({"threadId": active_thread,
+            "input":[{"type":"text","text":"slow","text_elements":[]}]}),
+    )
+    .await["turn"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _ = socket.close(None).await;
+
+    let resumed = desktop
+        .ok("thread/resume", json!({"threadId": active_thread}))
+        .await;
+    assert_eq!(resumed["thread"]["status"]["type"], "active", "{resumed}");
+    desktop
+        .ok(
+            "thread/queue/add",
+            json!({
+                "threadId": active_thread,
+                "clientUserMessageId": "router-acp-q2",
+                "input": [{"type": "text", "text": delegate_prompt, "text_elements": []}]
+            }),
+        )
+        .await;
+    desktop
+        .ok(
+            "turn/interrupt",
+            json!({"threadId": active_thread, "turnId": active_turn}),
+        )
+        .await;
+    let interrupted = desktop.completed(&active_thread).await;
+    assert_eq!(
+        interrupted["params"]["turn"]["status"], "interrupted",
+        "{interrupted}"
+    );
+
+    desktop
+        .ok("thread/queue/start", json!({"threadId": active_thread}))
+        .await;
+    let queued_done = desktop.completed(&active_thread).await;
+    assert_eq!(
+        queued_done["params"]["turn"]["status"], "completed",
+        "{queued_done}"
+    );
+    let queued_reply = queued_done["params"]["turn"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "agentMessage")
+        .and_then(|item| item["text"].as_str())
+        .unwrap();
+    let queued_results: Vec<Value> =
+        serde_json::from_str(queued_reply.strip_prefix("DELEGATE_RESULTS:").unwrap()).unwrap();
+    assert_eq!(result(&queued_results[1])["status"], "completed");
+}

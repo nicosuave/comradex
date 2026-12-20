@@ -1306,7 +1306,17 @@ impl Router {
         if side != Side::Codex
             && matches!(
                 message["method"].as_str(),
-                Some("turn/start" | "turn/steer" | "turn/interrupt" | "thread/compact/start")
+                Some(
+                    "turn/start"
+                        | "turn/steer"
+                        | "turn/interrupt"
+                        | "thread/compact/start"
+                        | "thread/queue/add"
+                        | "thread/queue/update"
+                        | "thread/queue/delete"
+                        | "thread/queue/reorder"
+                        | "thread/queue/start"
+                )
             )
             && let Some(thread) = message["params"]["threadId"].as_str()
             && !self.facade_loaded.contains(thread)
@@ -1336,7 +1346,10 @@ impl Router {
             return;
         }
         if side != Side::Codex
-            && message["method"] == "turn/start"
+            && matches!(
+                message["method"].as_str(),
+                Some("turn/start" | "thread/queue/start")
+            )
             && let Some(thread) = message["params"]["threadId"].as_str()
             && self.deferred_attach.remove(thread)
         {
@@ -1354,7 +1367,10 @@ impl Router {
             return;
         }
         if side != Side::Codex
-            && message["method"] == "turn/start"
+            && matches!(
+                message["method"].as_str(),
+                Some("turn/start" | "thread/queue/start")
+            )
             && let Some(thread) = message["params"]["threadId"].as_str()
             && self.cua_take_deferred_attach(thread)
         {
@@ -2767,7 +2783,10 @@ impl Router {
             if result
                 .as_ref()
                 .is_ok_and(|result| result["turn"]["status"] == "inProgress")
-                && forwarded.method == "turn/start"
+                && matches!(
+                    forwarded.method.as_str(),
+                    "turn/start" | "thread/queue/start"
+                )
             {
                 self.agent_notification(side,&json!({"method":"turn/started","params":{"threadId":forwarded.params["threadId"],"turn":message["result"]["turn"]}}));
             }
@@ -3036,7 +3055,10 @@ impl Router {
                             if resumed["thread"]["status"]["type"] == "active" {
                                 self.deferred_attach.insert(thread_id.clone());
                                 self.cua_mark_deferred_attach(&thread_id);
-                            } else if request["method"] == "turn/start" {
+                            } else if matches!(
+                                request["method"].as_str(),
+                                Some("turn/start" | "thread/queue/start")
+                            ) {
                                 self.deferred_attach.remove(&thread_id);
                                 self.cua_mark_deferred_attach(&thread_id);
                                 self.internal_request(
@@ -3049,6 +3071,9 @@ impl Router {
                                     },
                                 );
                                 return;
+                            } else {
+                                self.deferred_attach.insert(thread_id.clone());
+                                self.cua_mark_deferred_attach(&thread_id);
                             }
                         }
                         self.forward(side, request);

@@ -3846,7 +3846,15 @@ impl Server {
         }
         let result = match method {
             "thread/queue/add" => {
-                supported_fields(p, &["threadId", "input", "clientUserMessageId"])?;
+                supported_fields(
+                    p,
+                    &[
+                        "threadId",
+                        "input",
+                        "clientUserMessageId",
+                        "responsesapiClientMetadata",
+                    ],
+                )?;
                 let client_id = required_str(p, "clientUserMessageId")?;
                 let (input, _) = translate::user_input(&p["input"]).await?;
                 if let Some(existing) = record
@@ -3878,7 +3886,15 @@ impl Server {
                 json!({"queuedSubmission":entry})
             }
             "thread/queue/update" => {
-                supported_fields(p, &["threadId", "queuedSubmissionId", "input"])?;
+                supported_fields(
+                    p,
+                    &[
+                        "threadId",
+                        "queuedSubmissionId",
+                        "input",
+                        "responsesapiClientMetadata",
+                    ],
+                )?;
                 let queued_id = required_str(p, "queuedSubmissionId")?;
                 let (input, _) = translate::user_input(&p["input"]).await?;
                 let entry = record
