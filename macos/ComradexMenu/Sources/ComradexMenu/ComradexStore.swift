@@ -6,8 +6,10 @@ import OSLog
 @MainActor
 final class ComradexStore: ObservableObject {
     @Published private(set) var snapshot: UIStatusSnapshot?
+    @Published private(set) var agyUsage: AgyUsageState = .notInstalled
     @Published private(set) var login: LoginSnapshot?
     @Published private(set) var isRefreshing = false
+    @Published private(set) var isRefreshingAgy = false
     @Published private(set) var updatingPool: String?
     @Published private(set) var connectingAccount: String?
     @Published private(set) var updatingCredits: String?
@@ -22,22 +24,45 @@ final class ComradexStore: ObservableObject {
     @Published private(set) var claudeUsage: ClaudeUsageWindow
     private let logger = Logger(subsystem: "com.nicosuave.comradex.menu", category: "connection")
 
+    static let agyRefreshInterval: TimeInterval = 5 * 60
+    static let agyMenuOpenMinInterval: TimeInterval = 60
+
     var isLoginRunning: Bool { login?.state == .running }
 
     private let client: any ControlServing
+    private let agyClient: (any AgyUsageServing)?
     private let widgetPublisher: WidgetUsagePublisher
     private let defaults: UserDefaults
+    private let now: () -> Date
     private var loginTask: Task<Void, Never>?
     private var statusGeneration: UInt64 = 0
+    private var lastAgyCheck: Date?
+    private var agyRefreshPending = false
 
-    init(
-        client: any ControlServing = ControlSocketClient(),
+    convenience init(
         widgetPublisher: WidgetUsagePublisher? = nil,
         defaults: UserDefaults = .standard
     ) {
+        self.init(
+            client: ControlSocketClient(),
+            agyClient: AgyUsageClient(),
+            widgetPublisher: widgetPublisher,
+            defaults: defaults
+        )
+    }
+
+    init(
+        client: any ControlServing,
+        agyClient: (any AgyUsageServing)? = nil,
+        widgetPublisher: WidgetUsagePublisher? = nil,
+        defaults: UserDefaults = .standard,
+        now: @escaping () -> Date = Date.init
+    ) {
         self.client = client
+        self.agyClient = agyClient
         self.widgetPublisher = widgetPublisher ?? WidgetUsagePublisher()
         self.defaults = defaults
+        self.now = now
         claudeUsage = defaults.string(forKey: ClaudeUsageWindow.defaultsKey).flatMap(ClaudeUsageWindow.init) ?? .fiveHour
     }
 
@@ -72,6 +97,76 @@ final class ComradexStore: ObservableObject {
             }
         }
         await readStatus(generation: generation)
+    }
+
+    /// Refreshes local Antigravity (`agy`) usage independently of the Comradex daemon.
+    /// When `minInterval` is positive, recent checks are reused so 5-second daemon polls
+    /// do not spawn `agy usage --json` repeatedly.
+    func refreshAgyUsage(minInterval: TimeInterval = 0) async {
+        guard let agyClient else { return }
+        if isRefreshingAgy {
+            if minInterval == 0 { agyRefreshPending = true }
+            return
+        }
+        let currentTime = now()
+        if minInterval > 0, let lastCheck = lastAgyCheck, currentTime.timeIntervalSince(lastCheck) < minInterval {
+            return
+        }
+
+        isRefreshingAgy = true
+        defer { isRefreshingAgy = false }
+
+        while true {
+            agyRefreshPending = false
+            guard let executablePath = agyClient.resolveExecutable() else {
+                lastAgyCheck = now()
+                agyUsage = .notInstalled
+                return
+            }
+
+            if case .notInstalled = agyUsage {
+                agyUsage = .loading
+            }
+
+            do {
+                let fetched = try await agyClient.fetchUsage(executablePath: executablePath)
+                lastAgyCheck = now()
+                agyUsage = .loaded(fetched, staleError: nil)
+            } catch is CancellationError {
+                return
+            } catch let error as AgyUsageError {
+                lastAgyCheck = now()
+                applyAgyError(error)
+            } catch {
+                lastAgyCheck = now()
+                applyAgyError(.commandFailed(error.localizedDescription))
+            }
+
+            guard agyRefreshPending, !Task.isCancelled else { return }
+        }
+    }
+
+    private func applyAgyError(_ error: AgyUsageError) {
+        let message = error.localizedDescription
+        if case .signInRequired = error {
+            agyUsage = .signInRequired(message)
+            return
+        }
+        if case .loaded(let previous, let previousError) = agyUsage {
+            if previousError != message {
+                logger.error("Agy usage refresh failed: \(message, privacy: .private)")
+            }
+            agyUsage = .loaded(previous, staleError: message)
+            return
+        }
+        if agyUsage != .failed(message) {
+            logger.error("Agy usage refresh failed: \(message, privacy: .private)")
+        }
+        agyUsage = .failed(message)
+    }
+
+    func apply(agyUsage state: AgyUsageState) {
+        agyUsage = state
     }
 
     private func readStatus(generation: UInt64) async {
