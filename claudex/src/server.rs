@@ -185,9 +185,9 @@ struct ActiveTurn {
     /// Whether this turn runs a manual compaction, which cannot be steered.
     compaction: bool,
     prediction_parent: Option<String>,
-    /// Saved pre-turn settings for an ephemeral chat so a rejected or
-    /// cancelled live update restores the record to match the reparked process.
-    pre_turn_settings: Option<Settings>,
+    /// Saved pre-turn settings and context window for an ephemeral chat so a
+    /// rejected or cancelled live update restores the record to match the reparked process.
+    pre_turn_settings: Option<(Settings, Value)>,
     worker: tokio::task::JoinHandle<()>,
     cancel: CancellationToken,
 }
@@ -460,10 +460,11 @@ impl Server {
                             (key, prev)
                         })
                         .unwrap_or((None, None));
-                    if let Some(settings) = pre_turn_settings
+                    if let Some((settings, context_window)) = pre_turn_settings
                         && let Some(record) = self.records.get_mut(&thread_id)
                     {
                         record.settings = settings;
+                        record.token_usage["modelContextWindow"] = context_window;
                         record.touch();
                     }
                     match key {
@@ -1371,19 +1372,18 @@ impl Server {
         }
     }
 
-    /// Refuse launch-incompatible mutations on a running/parked ephemeral chat
-    /// before saving so we never destroy its sole in-memory process.
-    fn check_ephemeral_compatibility(&self, id: &str, record: &Record) -> RpcResult<()> {
-        if !(record.ephemeral() && record.has_session) {
-            return Ok(());
-        }
+    /// Validate a concrete launch's `options` and `launch_key` against a parked
+    /// ephemeral process so we never destroy its sole in-memory history.
+    fn check_ephemeral_options(
+        &self,
+        id: &str,
+        options: &SessionOptions,
+        key: Option<&Value>,
+    ) -> RpcResult<()> {
         let Some(parked) = self.idle_sessions.get(id).filter(|p| p.is_open()) else {
             return Ok(());
         };
-        let fast_mode = parked.fast_mode;
-        let options = self.session_options(record, None, fast_mode)?;
-        let key = crate::warm::launch_key(self.config.backend.protocol, &options);
-        if let Some(reason) = crate::warm::mismatch(parked, &options, key.as_ref()) {
+        if let Some(reason) = crate::warm::mismatch(parked, options, key) {
             return Err(RpcError::invalid(format!(
                 "Cannot restart a temporary chat without losing its history: {reason}"
             )));
@@ -1397,6 +1397,20 @@ impl Server {
             ));
         }
         Ok(())
+    }
+
+    /// Refuse launch-incompatible mutations on a running/parked ephemeral chat
+    /// before saving so we never destroy its sole in-memory process.
+    fn check_ephemeral_compatibility(&self, id: &str, record: &Record) -> RpcResult<()> {
+        if !(record.ephemeral() && record.has_session) {
+            return Ok(());
+        }
+        let Some(parked) = self.idle_sessions.get(id).filter(|p| p.is_open()) else {
+            return Ok(());
+        };
+        let options = self.session_options(record, None, parked.fast_mode)?;
+        let key = crate::warm::launch_key(self.config.backend.protocol, &options);
+        self.check_ephemeral_options(id, &options, key.as_ref())
     }
 
     /// Close a parked process only when its launch settings no longer match the
@@ -4146,8 +4160,12 @@ impl Server {
                 ));
             }
         }
-        let pre_turn_settings =
-            (record.ephemeral() && record.has_session).then(|| record.settings.clone());
+        let pre_turn_settings = (record.ephemeral() && record.has_session).then(|| {
+            (
+                record.settings.clone(),
+                record.token_usage["modelContextWindow"].clone(),
+            )
+        });
         if record.prediction_mode {
             supported_fields(
                 p,
@@ -4236,7 +4254,7 @@ impl Server {
                     "This temporary chat's Claude process ended; open a new side chat",
                 ));
             }
-            self.check_ephemeral_compatibility(id, &record)?;
+            self.check_ephemeral_options(id, &options, launch_key.as_ref())?;
         }
         record.tracks_turn_anchors = true;
         // Claude recognizes `/compact` only as the whole message, so context
@@ -6598,7 +6616,7 @@ struct LaunchedTurn {
     owner: Option<u64>,
     fast_mode: bool,
     compaction: bool,
-    pre_turn_settings: Option<Settings>,
+    pre_turn_settings: Option<(Settings, Value)>,
 }
 
 /// What a new turn submits to Claude.
