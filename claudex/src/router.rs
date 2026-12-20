@@ -400,6 +400,8 @@ pub struct Router {
     fresh: HashMap<String, FreshThread>,
     initialize_params: Option<Value>,
     facade_loaded: HashSet<String>,
+    /// Legacy facade threads resumed while active that still need delegation attached once idle.
+    deferred_attach: HashSet<String>,
     /// Actual providers behind the desktop prediction compatibility alias.
     prediction_providers: HashMap<String, String>,
     /// Facade turns the desktop saw start and not yet finish, by thread. The
@@ -1116,6 +1118,7 @@ impl Router {
             fresh: HashMap::new(),
             initialize_params: None,
             facade_loaded: HashSet::new(),
+            deferred_attach: HashSet::new(),
             prediction_providers: HashMap::new(),
             facade_turns: HashMap::new(),
             facade_requests: HashMap::new(),
@@ -1249,10 +1252,28 @@ impl Router {
             self.internal_request(
                 side,
                 "thread/resume",
-                json!({"threadId":thread_id,"excludeTurns":true}),
+                json!({"threadId":thread_id,"excludeTurns":true,"initialTurnsPage":{"limit":1}}),
                 Continuation::Resume {
                     thread_id: thread_id.clone(),
                     request: message,
+                },
+            );
+            return;
+        }
+        if side != Side::Codex
+            && message["method"] == "turn/start"
+            && let Some(thread) = message["params"]["threadId"].as_str()
+            && self.deferred_attach.remove(thread)
+        {
+            let thread_id = thread.to_owned();
+            self.block_thread(&thread_id, Block::Resume);
+            self.internal_request(
+                side,
+                "claudex/delegation/attach",
+                json!({"threadId": thread_id}),
+                Continuation::AttachDelegation {
+                    thread_id,
+                    request: Some(message),
                 },
             );
             return;
@@ -1892,6 +1913,7 @@ impl Router {
         self.threads.remove(thread);
         self.fresh.remove(thread);
         self.facade_loaded.remove(thread);
+        self.deferred_attach.remove(thread);
         self.prediction_providers.remove(thread);
         self.facade_turns.remove(thread);
         self.agent_thread_deleted(thread);
@@ -2618,19 +2640,21 @@ impl Router {
                 self.agents.scopes.insert(scope.clone(), thread.to_owned());
                 self.agents.attached.insert(thread.to_owned());
             }
-            if side != Side::Codex
-                && forwarded.method == "thread/resume"
-                && result["thread"]["status"]["type"] != "active"
-            {
-                self.internal_request(
-                    side,
-                    "claudex/delegation/attach",
-                    json!({"threadId":thread}),
-                    Continuation::AttachDelegation {
-                        thread_id: thread.to_owned(),
-                        request: None,
-                    },
-                );
+            if side != Side::Codex && forwarded.method == "thread/resume" {
+                if result["thread"]["status"]["type"] == "active" {
+                    self.deferred_attach.insert(thread.to_owned());
+                } else {
+                    self.deferred_attach.remove(thread);
+                    self.internal_request(
+                        side,
+                        "claudex/delegation/attach",
+                        json!({"threadId":thread}),
+                        Continuation::AttachDelegation {
+                            thread_id: thread.to_owned(),
+                            request: None,
+                        },
+                    );
+                }
             }
             self.threads.insert(thread.to_owned(), side);
             if side != Side::Codex
@@ -2806,20 +2830,22 @@ impl Router {
                         self.remember_agent_snapshot(&resumed);
                         self.restore_active_turn(side, &resumed);
                         self.facade_loaded.insert(thread_id.clone());
-                        if side != Side::Codex
-                            && request["method"] == "turn/start"
-                            && resumed["thread"]["status"]["type"] != "active"
-                        {
-                            self.internal_request(
-                                side,
-                                "claudex/delegation/attach",
-                                json!({"threadId": thread_id}),
-                                Continuation::AttachDelegation {
-                                    thread_id: blocked,
-                                    request: Some(request),
-                                },
-                            );
-                            return;
+                        if side != Side::Codex {
+                            if resumed["thread"]["status"]["type"] == "active" {
+                                self.deferred_attach.insert(thread_id.clone());
+                            } else if request["method"] == "turn/start" {
+                                self.deferred_attach.remove(&thread_id);
+                                self.internal_request(
+                                    side,
+                                    "claudex/delegation/attach",
+                                    json!({"threadId": thread_id}),
+                                    Continuation::AttachDelegation {
+                                        thread_id: blocked,
+                                        request: Some(request),
+                                    },
+                                );
+                                return;
+                            }
                         }
                         self.forward(side, request);
                     }

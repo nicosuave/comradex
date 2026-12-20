@@ -69,6 +69,11 @@ pub(super) enum Step {
         child: String,
         scope: Option<String>,
     },
+    FollowupSnapshot {
+        call: String,
+        child: String,
+        agent_side: Side,
+    },
     Recovered {
         child: String,
     },
@@ -515,25 +520,47 @@ impl Router {
                 },
             );
         } else {
-            let mut message = json!({"method":"thread/resume","params":{"threadId":agent.id}});
-            let scope = match self.prepare_agent_tools(agent_side, &mut message) {
-                Ok(scope) => scope,
-                Err(error) => {
-                    self.finish_agent_call(&id, Err(error.to_string()));
-                    return;
+            let parent_confirmed = self.agents.snapshots.contains_key(&parent)
+                && !self.agents.stale_snapshots.contains(&parent);
+            if !parent_confirmed {
+                if side != Side::Codex {
+                    self.agent_request(
+                        side,
+                        "thread/resume",
+                        json!({"threadId":parent,"excludeTurns":true}),
+                        Step::FollowupSnapshot {
+                            call: id,
+                            child: agent.id,
+                            agent_side,
+                        },
+                    );
+                } else {
+                    self.finish_agent_call(
+                        &id,
+                        Err("The native server has not confirmed the parent's current permissions; refresh its settings between turns before delegating".into()),
+                    );
                 }
-            };
-            self.agent_request(
-                agent_side,
-                "thread/resume",
-                message["params"].clone(),
-                Step::Resumed {
-                    call: id,
-                    child: agent.id,
-                    scope,
-                },
-            );
+                return;
+            }
+            self.resume_child_for_followup(id, agent.id, agent_side);
         }
+    }
+
+    fn resume_child_for_followup(&mut self, call: String, child: String, agent_side: Side) {
+        let mut message = json!({"method":"thread/resume","params":{"threadId":child}});
+        let scope = match self.prepare_agent_tools(agent_side, &mut message) {
+            Ok(scope) => scope,
+            Err(error) => {
+                self.finish_agent_call(&call, Err(error.to_string()));
+                return;
+            }
+        };
+        self.agent_request(
+            agent_side,
+            "thread/resume",
+            message["params"].clone(),
+            Step::Resumed { call, child, scope },
+        );
     }
 
     pub(super) fn agent_continue(&mut self, side: Side, step: Step, result: Result<Value, Value>) {
@@ -827,6 +854,22 @@ impl Router {
                     self.finish_agent_call(&call, Err(error));
                 }
             },
+            Step::FollowupSnapshot {
+                call,
+                child,
+                agent_side,
+            } => {
+                if !self.agents.pending.contains_key(&call) {
+                    return;
+                }
+                match result {
+                    Ok(snapshot) => {
+                        self.remember_agent_snapshot(&snapshot);
+                        self.resume_child_for_followup(call, child, agent_side);
+                    }
+                    Err(error) => self.finish_agent_call(&call, Err(error)),
+                }
+            }
             Step::Resumed { call, child, scope } => {
                 let Some(parent) = self
                     .agents
@@ -849,21 +892,28 @@ impl Router {
                         return;
                     }
                 };
-                if let Some(parent_snapshot) = self
+                let parent_snapshot = self
                     .agents
                     .snapshots
                     .get(&parent)
-                    .filter(|_| !self.agents.stale_snapshots.contains(&parent))
-                    && delegation::permissions(&snapshot).ok()
-                        != delegation::permissions(parent_snapshot).ok()
-                {
+                    .filter(|_| !self.agents.stale_snapshots.contains(&parent));
+                let matched = matches!(
+                    (
+                        delegation::permissions(&snapshot),
+                        parent_snapshot.map(delegation::permissions),
+                    ),
+                    (Ok(child_perms), Some(Ok(parent_perms))) if child_perms == parent_perms
+                );
+                if !matched {
                     if let Some(scope) = scope {
                         self.agents.bridges.remove(&scope);
                     }
-                    self.finish_agent_call(
-                        &call,
-                        Err("Native child settings differ from the parent's effective permissions; follow-up was not submitted".into()),
-                    );
+                    let message = if parent_snapshot.is_none() {
+                        "The native server has not confirmed the parent's current permissions; refresh its settings between turns before delegating"
+                    } else {
+                        "Native child settings differ from the parent's effective permissions; follow-up was not submitted"
+                    };
+                    self.finish_agent_call(&call, Err(message.into()));
                     return;
                 }
                 let Some(pending) = self.agents.pending.get_mut(&call) else {
@@ -1469,14 +1519,16 @@ impl Router {
         };
         let active_turn = result["thread"]["turns"]
             .as_array()
-            .and_then(|turns| turns.last())
-            .or_else(|| {
+            .into_iter()
+            .flatten()
+            .chain(
                 result
                     .pointer("/initialTurnsPage/data")
                     .and_then(Value::as_array)
-                    .and_then(|turns| turns.last())
-            })
-            .filter(|turn| turn["status"] == "inProgress");
+                    .into_iter()
+                    .flatten(),
+            )
+            .find(|turn| turn["status"] == "inProgress");
         if let Some(turn) = active_turn {
             self.agent_notification(
                 side,

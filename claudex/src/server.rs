@@ -1177,6 +1177,28 @@ impl Server {
         }
     }
 
+    /// Close a parked process only when its launch settings no longer match the
+    /// updated record (preserving ephemeral chats and compatible parked sessions).
+    fn close_incompatible_idle_session(&mut self, id: &str, record: &Record) {
+        let Some(parked) = self.idle_sessions.get(id) else {
+            return;
+        };
+        if parked.running_background() != 0 {
+            return;
+        }
+        let fast_mode = parked.key["nativeSettings"]["fastMode"] == true;
+        let compatible = self
+            .session_options(record, None, fast_mode)
+            .ok()
+            .is_some_and(|options| {
+                let key = crate::warm::launch_key(&options);
+                crate::warm::mismatch(parked, &options, key.as_ref()).is_none()
+            });
+        if !compatible {
+            self.close_idle_session(id);
+        }
+    }
+
     /// Closing a process kills its background work, and with it any later answer.
     fn warn_stopped_background(&self, id: &str, parked: &crate::warm::Parked, cause: &str) {
         let running = parked.running_background();
@@ -1760,13 +1782,7 @@ impl Server {
                     self.check_backend_settings(&record.settings)?;
                     if !changed_settings(&self.records[id].settings, &record.settings)?.is_empty() {
                         self.cancel_predictions(id);
-                        if self
-                            .idle_sessions
-                            .get(id)
-                            .is_some_and(|parked| parked.running_background() == 0)
-                        {
-                            self.close_idle_session(id);
-                        }
+                        self.close_incompatible_idle_session(id, &record);
                     }
                 }
                 // The next turn reuses the thread's idle Claude process only if
@@ -2259,13 +2275,7 @@ impl Server {
                 self.store.save(&record).map_err(RpcError::internal)?;
                 if !changed_settings(&self.records[id].settings, &record.settings)?.is_empty() {
                     self.cancel_predictions(id);
-                    if self
-                        .idle_sessions
-                        .get(id)
-                        .is_some_and(|parked| parked.running_background() == 0)
-                    {
-                        self.close_idle_session(id);
-                    }
+                    self.close_incompatible_idle_session(id, &record);
                 } else {
                     self.cancel_predictions(id);
                 }
