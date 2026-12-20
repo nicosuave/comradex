@@ -7484,20 +7484,22 @@ mod tests {
     async fn continuous_upload_progress_is_not_a_total_request_deadline() {
         let (progress, receiver) = watch::channel(UploadProgress::default());
         let request = async move {
-            for sequence in 1..=4 {
-                tokio::time::sleep(Duration::from_millis(15)).await;
+            for sequence in 1..=5 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
                 progress.send_modify(|state| state.sequence = sequence);
             }
             progress.send_modify(|state| state.complete = true);
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
             Ok::<_, anyhow::Error>("headers")
         };
 
+        // 5 * 40ms = 200ms upload exceeds the 150ms per-chunk idle deadline,
+        // while leaving >100ms of timer-jitter margin per step on busy CI VMs.
         let result = await_upstream_headers(
             request,
             receiver,
-            Duration::from_millis(25),
-            Duration::from_millis(25),
+            Duration::from_millis(150),
+            Duration::from_millis(150),
         )
         .await
         .unwrap();
