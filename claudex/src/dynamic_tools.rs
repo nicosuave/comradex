@@ -13,10 +13,31 @@ pub struct Tool {
     pub input_schema: Value,
 }
 
+/// Raised so Claude Code does not truncate large bridged desktop/plugin outputs.
+const CLAUDE_MAX_RESULT_SIZE_CHARS: usize = 500_000;
+
 impl Tool {
     pub fn mcp_spec(&self) -> Value {
         json!({"name": self.mcp_name, "description": self.description,
             "inputSchema": self.input_schema})
+    }
+
+    /// MCP tool descriptor for Claude Code's in-process SDK MCP server.
+    /// `always_load` keeps core desktop tools eagerly loaded even when Claude's
+    /// deferred `ToolSearch` is enabled.
+    pub fn claude_mcp_spec(&self, always_load: bool) -> Value {
+        let mut spec = self.mcp_spec();
+        spec["_meta"] = if always_load {
+            json!({
+                "anthropic/alwaysLoad": true,
+                "anthropic/maxResultSizeChars": CLAUDE_MAX_RESULT_SIZE_CHARS,
+            })
+        } else {
+            json!({
+                "anthropic/maxResultSizeChars": CLAUDE_MAX_RESULT_SIZE_CHARS,
+            })
+        };
+        spec
     }
 
     pub fn validate_arguments(&self, arguments: &Value) -> RpcResult<()> {
@@ -191,4 +212,33 @@ pub(crate) fn text_result(text: String, success: bool) -> ToolResult {
 
 pub fn failure(message: &str) -> Value {
     json!({"success":false,"contentItems":[{"type":"inputText","text":message}]})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_mcp_spec_adds_anthropic_meta_without_polluting_generic_spec() {
+        let tool = Tool {
+            name: "spawn_agent".into(),
+            namespace: Some("comradex_agents".into()),
+            mcp_name: "comradex_agents__spawn_agent".into(),
+            description: "Spawn a child agent".into(),
+            input_schema: json!({"type":"object"}),
+        };
+        assert!(tool.mcp_spec().get("_meta").is_none());
+        let eager = tool.claude_mcp_spec(true);
+        assert_eq!(eager["_meta"]["anthropic/alwaysLoad"], json!(true));
+        assert_eq!(
+            eager["_meta"]["anthropic/maxResultSizeChars"],
+            json!(CLAUDE_MAX_RESULT_SIZE_CHARS)
+        );
+        let deferred = tool.claude_mcp_spec(false);
+        assert!(deferred["_meta"].get("anthropic/alwaysLoad").is_none());
+        assert_eq!(
+            deferred["_meta"]["anthropic/maxResultSizeChars"],
+            json!(CLAUDE_MAX_RESULT_SIZE_CHARS)
+        );
+    }
 }

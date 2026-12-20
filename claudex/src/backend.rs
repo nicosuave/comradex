@@ -46,6 +46,10 @@ pub(crate) const FACADE_ENVIRONMENT: &[&str] = &[
     "COMRADEX_SERVICE_NONCE",
     "COMRADEX_APP_SERVER",
 ];
+// Shell overrides that would silently fight the facade's live effort picker or
+// prematurely time out long-running codex_desktop MCP tools (wait_agent, CUA,
+// approval-gated plugins). Explicit native_settings.env entries still apply.
+const CLAUDE_CONFLICTING_ENVIRONMENT: &[&str] = &["MCP_TOOL_TIMEOUT", "CLAUDE_CODE_EFFORT_LEVEL"];
 type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>>;
 type SharedStdin = Arc<tokio::sync::Mutex<Option<ChildStdin>>>;
 
@@ -138,7 +142,10 @@ fn prepare_launch(config: &BackendConfig, options: &SessionOptions) -> Result<Pr
         None
     };
     let mut cmd = Command::new(&config.executable);
-    for key in FACADE_ENVIRONMENT {
+    for key in FACADE_ENVIRONMENT
+        .iter()
+        .chain(CLAUDE_CONFLICTING_ENVIRONMENT.iter())
+    {
         cmd.env_remove(key);
     }
     let (extra_args, mut settings) = launch_settings(config, options, profile.as_ref())?;
@@ -254,6 +261,13 @@ fn prepare_launch(config: &BackendConfig, options: &SessionOptions) -> Result<Pr
         .kill_on_drop(true);
     // The official SDK waits for idle before closing a bidirectional session.
     cmd.env("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1");
+    // Identify Comradex honestly rather than inheriting headless `-p`'s default
+    // `sdk-cli` entrypoint label.
+    cmd.env("CLAUDE_CODE_ENTRYPOINT", "comradex");
+    // With `--system-prompt-snapshot off`, desktop instructions and plugins can
+    // change on resume; drop thinking blocks bound to an older prompt instead of
+    // letting the API reject them with HTTP 400.
+    cmd.env("CLAUDE_CODE_POLISHED_DEWDROP", "drop");
     #[cfg(unix)]
     cmd.process_group(0);
     Ok(PreparedLaunch {
@@ -926,6 +940,40 @@ impl ClaudeBackend {
             .map(|_| ())
     }
 
+    pub async fn set_model(&self, model: &str) -> Result<()> {
+        self.control(
+            json!({"subtype":"set_model","model":model}),
+            Duration::from_secs(10),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn set_effort(&self, effort: Option<&str>) -> Result<()> {
+        self.control(
+            json!({"subtype":"apply_flag_settings","settings":{"effortLevel":effort}}),
+            Duration::from_secs(10),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Ask Claude Code for the active model's raw context window without
+    /// running a model turn.
+    pub async fn context_window(&self) -> Result<u64> {
+        let response = self
+            .control(
+                json!({"subtype":"get_context_usage","detail":"summary"}),
+                Duration::from_secs(5),
+            )
+            .await?;
+        response["rawMaxTokens"]
+            .as_u64()
+            .or_else(|| response["maxTokens"].as_u64())
+            .filter(|&tokens| tokens > 0)
+            .context("Claude Code did not report a valid context window")
+    }
+
     pub async fn shutdown(&mut self) -> Result<()> {
         // EOF gives Claude a chance to persist its transcript before termination.
         if let Ok(mut stdin) =
@@ -1131,6 +1179,27 @@ impl Backend {
         }
     }
 
+    pub async fn set_model(&self, model: &str) -> Result<()> {
+        match self {
+            Self::Claude(backend) => backend.set_model(model).await,
+            Self::Acp(backend) => backend.set_model(model).await,
+        }
+    }
+
+    pub async fn set_effort(&self, effort: Option<&str>) -> Result<()> {
+        match self {
+            Self::Claude(backend) => backend.set_effort(effort).await,
+            Self::Acp(backend) => backend.set_effort(effort).await,
+        }
+    }
+
+    pub async fn context_window(&self) -> Result<Option<u64>> {
+        match self {
+            Self::Claude(backend) => backend.context_window().await.map(Some),
+            Self::Acp(_) => Ok(None),
+        }
+    }
+
     pub async fn shutdown(&mut self) -> Result<()> {
         match self {
             Self::Claude(backend) => backend.shutdown().await,
@@ -1300,9 +1369,32 @@ mod tests {
             .filter(|(_, value)| value.is_none())
             .map(|(key, _)| key.to_string_lossy().into_owned())
             .collect();
-        for key in FACADE_ENVIRONMENT {
+        for key in FACADE_ENVIRONMENT
+            .iter()
+            .chain(CLAUDE_CONFLICTING_ENVIRONMENT.iter())
+        {
             assert!(removed.iter().any(|k| k == key), "{key} is inherited");
         }
+        let added: HashMap<_, _> = command
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            added.get("CLAUDE_CODE_ENTRYPOINT").map(String::as_str),
+            Some("comradex")
+        );
+        assert_eq!(
+            added
+                .get("CLAUDE_CODE_POLISHED_DEWDROP")
+                .map(String::as_str),
+            Some("drop")
+        );
     }
 
     #[cfg(unix)]

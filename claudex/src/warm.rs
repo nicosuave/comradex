@@ -33,6 +33,9 @@ pub struct WarmSession {
     pub background: HashSet<String>,
     /// Frames read while idle that the next turn must still process.
     pub replay: Vec<Value>,
+    /// Live model and effort active on this process (mutable without restart).
+    pub model: String,
+    pub effort: Option<String>,
 }
 
 /// After a background task finishes, Claude may take a moment to answer it.
@@ -68,10 +71,19 @@ pub fn track_background(background: &mut HashSet<String>, frame: &Value) {
 }
 
 impl WarmSession {
-    pub async fn close(mut self) {
-        // Shutdown sends EOF first so Claude persists its transcript.
-        let _ = self.backend.shutdown().await;
-        if let Some(runtime) = self.plugins {
+    pub async fn close(self) {
+        let Self {
+            mut backend,
+            output,
+            plugins,
+            ..
+        } = self;
+        // Drop the event receiver before shutdown so a full bounded channel
+        // cannot block the backend driver while shutdown waits for it to exit.
+        drop(output);
+        // Shutdown sends EOF first so the backend persists its transcript.
+        let _ = backend.shutdown().await;
+        if let Some(runtime) = plugins {
             runtime.client.shutdown().await;
         }
     }
@@ -81,6 +93,10 @@ impl WarmSession {
 pub struct Parked {
     pub key: Value,
     pub session_id: String,
+    pub model: String,
+    pub effort: Option<String>,
+    /// True for delegated/subagent threads, which must not evict warm user threads.
+    pub subagent: bool,
     pub parked_at: Instant,
     pub(crate) prediction: Option<crate::backend::PredictionClient>,
     running: Arc<AtomicUsize>,
@@ -99,6 +115,7 @@ impl Parked {
     pub fn new(
         key: Value,
         session_id: String,
+        subagent: bool,
         session: WarmSession,
         timeout: Option<Duration>,
         wake: Wake,
@@ -107,6 +124,8 @@ impl Parked {
         let running = Arc::new(AtomicUsize::new(session.background.len()));
         let woke = Arc::new(AtomicBool::new(false));
         let prediction = session.backend.prediction_client();
+        let model = session.model.clone();
+        let effort = session.effort.clone();
         Self {
             watcher: tokio::spawn(watch(
                 session,
@@ -121,6 +140,9 @@ impl Parked {
             woke,
             key,
             session_id,
+            model,
+            effort,
+            subagent,
             parked_at: Instant::now(),
             prediction,
             reclaim,
@@ -249,7 +271,8 @@ fn quiet(event: &BackendEvent) -> bool {
 }
 
 /// Launch settings a later turn must match to reuse the process. None when the
-/// launch is turn-specific.
+/// launch is turn-specific. Model and effort are omitted because warm processes
+/// update them live via control RPCs, falling back to a restart only on error.
 pub fn launch_key(options: &SessionOptions) -> Option<Value> {
     if options.output_schema.is_some() || options.sandbox.is_read_only() {
         return None;
@@ -257,11 +280,9 @@ pub fn launch_key(options: &SessionOptions) -> Option<Value> {
     Some(json!({
         "cwd": options.cwd,
         "ephemeral": options.ephemeral,
-        "model": options.model,
         "permissionMode": options.permission_mode,
         "systemPrompt": options.system_prompt,
         "appendSystemPrompt": options.append_system_prompt,
-        "effort": options.effort,
         "dynamicTools": options.dynamic_tools,
         "nativeSettings": options.native_settings,
         "sandbox": options.sandbox,

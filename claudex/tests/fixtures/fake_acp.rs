@@ -629,6 +629,13 @@ fn run_prompt(
                 session.effort
             )
         }
+        "process-state" => format!(
+            "pid={} turns={} model={} effort={}",
+            std::process::id(),
+            session.prompts.len() + 1,
+            session.model,
+            session.effort
+        ),
         "think" => {
             agent.update(
                 session_id,
