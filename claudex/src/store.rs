@@ -218,6 +218,11 @@ pub struct Record {
     /// system prompt prefix stays frozen for prompt caching.
     #[serde(default)]
     pub snapshot_prompt_fingerprint: Option<String>,
+    /// Hash of the fully assembled `(system_prompt, append_system_prompt)`
+    /// (including discovered plugin skills and connector guidance) sent when
+    /// the native session first ran.
+    #[serde(default)]
+    pub snapshot_assembled_prompt_hash: Option<String>,
     #[serde(default)]
     pub tracks_prompt_snapshot: bool,
     /// One-shot, read-only question against the parent's warm native process.
@@ -332,6 +337,7 @@ impl Record {
             has_session: false,
             fork_from: None,
             snapshot_prompt_fingerprint: None,
+            snapshot_assembled_prompt_hash: None,
             tracks_prompt_snapshot: true,
             prediction_mode: false,
             backend_message_id: None,
@@ -397,6 +403,11 @@ impl Record {
         self.has_session = false;
         self.fork_from = plan.anchor.as_ref().map(|anchor| anchor.session_id.clone());
         self.backend_message_id = plan.anchor.map(|anchor| anchor.message_id);
+        if self.fork_from.is_none() {
+            self.snapshot_prompt_fingerprint = Some(self.prompt_snapshot_fingerprint());
+            self.snapshot_assembled_prompt_hash = None;
+            self.tracks_prompt_snapshot = true;
+        }
         self.thread["preview"] = json!(
             self.turns
                 .iter()
@@ -839,6 +850,7 @@ impl Store {
             // makes a syscall per byte and delays readiness for large histories.
             let mut record: Record = serde_json::from_slice(&fs::read(&path)?)
                 .with_context(|| format!("Cannot load {}", path.display()))?;
+            crate::dynamic_tools::normalize_reserved_names(&mut record.settings.dynamic_tools);
             if !record.tracks_request_usage {
                 // Older records stored an entire turn's billing total as context.
                 // Preserve billing; leave occupancy unknown until a native request.

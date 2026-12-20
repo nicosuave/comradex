@@ -341,18 +341,6 @@ impl Runtime {
                     }) {
                         continue;
                     }
-                    if let Some(description) = spec["_meta"]["connector_description"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                    {
-                        let key = spec["_meta"]["connector_id"]
-                            .as_str()
-                            .unwrap_or(server_name);
-                        let label = spec["_meta"]["connector_name"].as_str().unwrap_or(key);
-                        connector_guidance
-                            .entry(key.into())
-                            .or_insert_with(|| (label.into(), description.into()));
-                    }
                     raw_tools.push((server_name.to_owned(), name.to_owned(), spec.clone()));
                 }
             }
@@ -375,6 +363,18 @@ impl Runtime {
         let mut tools = BTreeMap::new();
         let mut descriptors = BTreeMap::new();
         for (server_name, name, spec) in raw_tools {
+            if let Some(description) = spec["_meta"]["connector_description"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                let key = spec["_meta"]["connector_id"]
+                    .as_str()
+                    .unwrap_or(&server_name);
+                let label = spec["_meta"]["connector_name"].as_str().unwrap_or(key);
+                connector_guidance
+                    .entry(key.into())
+                    .or_insert_with(|| (label.into(), description.into()));
+            }
             let base = deterministic_plugin_mcp_name(&server_name, &name);
             let mut mcp_name = base.clone();
             let mut suffix = 2usize;

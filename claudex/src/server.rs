@@ -56,6 +56,9 @@ pub enum Event {
         thread_id: String,
         turn_id: String,
         session: crate::warm::WarmSession,
+        /// True when an ephemeral turn rolled back its live settings before
+        /// sending input and the thread record should restore its pre-turn settings.
+        reverted: bool,
     },
     /// An idle Claude process started work by itself.
     Woke {
@@ -68,6 +71,11 @@ pub enum Event {
         thread_id: String,
         turn_id: String,
         runtime: crate::plugin_runtime::Runtime,
+    },
+    PromptSnapshotHash {
+        thread_id: String,
+        session_id: String,
+        hash: String,
     },
     PluginToolFinished {
         thread_id: String,
@@ -177,6 +185,9 @@ struct ActiveTurn {
     /// Whether this turn runs a manual compaction, which cannot be steered.
     compaction: bool,
     prediction_parent: Option<String>,
+    /// Saved pre-turn settings and context window for an ephemeral chat so a
+    /// rejected or cancelled live update restores the record to match the reparked process.
+    pre_turn_settings: Option<(Settings, Value)>,
     worker: tokio::task::JoinHandle<()>,
     cancel: CancellationToken,
 }
@@ -415,23 +426,47 @@ impl Server {
                         tokio::spawn(async move { runtime.client.shutdown().await });
                     }
                 }
+                Event::PromptSnapshotHash {
+                    thread_id,
+                    session_id,
+                    hash,
+                } => {
+                    if let Some(record) = self.records.get_mut(&thread_id)
+                        && record.session_id == session_id
+                        && record.snapshot_assembled_prompt_hash.is_none()
+                    {
+                        record.snapshot_assembled_prompt_hash = Some(hash);
+                        self.persist_soon(&thread_id);
+                    }
+                }
                 Event::Parked {
                     thread_id,
                     turn_id,
                     session,
+                    reverted,
                 } => {
-                    let key =
-                        self.active
-                            .get_mut(&thread_id)
-                            .filter(|active| active.id == turn_id)
-                            .and_then(|active| {
-                                // The parked session owns the plugin runtime from now on.
-                                active.plugins = None;
-                                // A null key never serves another turn.
-                                active.launch_key.clone().or_else(|| {
-                                    (!session.background.is_empty()).then_some(Value::Null)
-                                })
+                    let (key, pre_turn_settings) = self
+                        .active
+                        .get_mut(&thread_id)
+                        .filter(|active| active.id == turn_id)
+                        .map(|active| {
+                            // The parked session owns the plugin runtime from now on.
+                            active.plugins = None;
+                            let prev = reverted.then(|| active.pre_turn_settings.take()).flatten();
+                            // A null key never serves another turn.
+                            let key = active.launch_key.clone().or_else(|| {
+                                (!session.background.is_empty()).then_some(Value::Null)
                             });
+                            (key, prev)
+                        })
+                        .unwrap_or((None, None));
+                    if let Some((settings, context_window)) = pre_turn_settings
+                        && let Some(record) = self.records.get_mut(&thread_id)
+                    {
+                        record.settings = settings;
+                        record.token_usage["modelContextWindow"] = context_window;
+                        record.touch();
+                    }
                     match key {
                         Some(key) => self.park(thread_id, key, session),
                         None => self.close_in_background(&thread_id, session.close()),
@@ -1203,6 +1238,7 @@ impl Server {
                         )
                     }),
                 options: turn.options,
+                expected_prompt_hash: record.snapshot_assembled_prompt_hash.clone(),
                 warm: turn.warm,
                 park: turn.launch_key.is_some(),
                 thread_id: id.clone(),
@@ -1235,6 +1271,7 @@ impl Server {
                 fast_mode: turn.fast_mode,
                 compaction: turn.compaction,
                 prediction_parent,
+                pre_turn_settings: turn.pre_turn_settings,
                 worker,
                 cancel,
             },
@@ -1311,6 +1348,7 @@ impl Server {
                 owner,
                 fast_mode,
                 compaction: false,
+                pre_turn_settings: None,
             },
         );
         self.records.insert(id.clone(), record);
@@ -1334,6 +1372,33 @@ impl Server {
         }
     }
 
+    /// Validate a concrete launch's `options` and `launch_key` against a parked
+    /// ephemeral process so we never destroy its sole in-memory history.
+    fn check_ephemeral_options(
+        &self,
+        id: &str,
+        options: &SessionOptions,
+        key: Option<&Value>,
+    ) -> RpcResult<()> {
+        let Some(parked) = self.idle_sessions.get(id).filter(|p| p.is_open()) else {
+            return Ok(());
+        };
+        if let Some(reason) = crate::warm::mismatch(parked, options, key) {
+            return Err(RpcError::invalid(format!(
+                "Cannot restart a temporary chat without losing its history: {reason}"
+            )));
+        }
+        if parked.running_background() > 0
+            && !self.acp()
+            && parked.permission_mode != options.permission_mode
+        {
+            return Err(RpcError::invalid(
+                "Cannot change permission mode on a temporary chat while background work is running",
+            ));
+        }
+        Ok(())
+    }
+
     /// Refuse launch-incompatible mutations on a running/parked ephemeral chat
     /// before saving so we never destroy its sole in-memory process.
     fn check_ephemeral_compatibility(&self, id: &str, record: &Record) -> RpcResult<()> {
@@ -1343,15 +1408,9 @@ impl Server {
         let Some(parked) = self.idle_sessions.get(id).filter(|p| p.is_open()) else {
             return Ok(());
         };
-        let fast_mode = parked.fast_mode;
-        let options = self.session_options(record, None, fast_mode)?;
+        let options = self.session_options(record, None, parked.fast_mode)?;
         let key = crate::warm::launch_key(self.config.backend.protocol, &options);
-        if let Some(reason) = crate::warm::mismatch(parked, &options, key.as_ref()) {
-            return Err(RpcError::invalid(format!(
-                "Cannot restart a temporary chat without losing its history: {reason}"
-            )));
-        }
-        Ok(())
+        self.check_ephemeral_options(id, &options, key.as_ref())
     }
 
     /// Close a parked process only when its launch settings no longer match the
@@ -1597,6 +1656,7 @@ impl Server {
                 ));
             }
             record.settings.dynamic_tools.extend(expected);
+            self.check_ephemeral_compatibility(id, &record)?;
             self.store.save(&record).map_err(RpcError::internal)?;
             self.records.insert(id.to_owned(), record);
             Ok(Some(json!({})))
@@ -1652,6 +1712,7 @@ impl Server {
                 .dynamic_tools
                 .retain(|tool| tool.namespace.as_deref() != Some("cua_repl"));
             record.settings.dynamic_tools.extend(expected);
+            self.check_ephemeral_compatibility(id, &record)?;
             self.store.save(&record).map_err(RpcError::internal)?;
             self.records.insert(id.to_owned(), record);
             Ok(Some(json!({})))
@@ -2223,6 +2284,8 @@ impl Server {
                 } else {
                     Some(source.prompt_snapshot_fingerprint())
                 };
+                record.snapshot_assembled_prompt_hash =
+                    source.snapshot_assembled_prompt_hash.clone();
                 record.tracks_prompt_snapshot = true;
                 record.backend_message_id = source.backend_message_id.clone();
                 record.recover_history(&boundary)?;
@@ -4097,6 +4160,12 @@ impl Server {
                 ));
             }
         }
+        let pre_turn_settings = (record.ephemeral() && record.has_session).then(|| {
+            (
+                record.settings.clone(),
+                record.token_usage["modelContextWindow"].clone(),
+            )
+        });
         if record.prediction_mode {
             supported_fields(
                 p,
@@ -4180,20 +4249,12 @@ impl Server {
         };
         let needs_ephemeral_process = record.ephemeral() && record.has_session;
         if needs_ephemeral_process {
-            let parked = self
-                .idle_sessions
-                .get(id)
-                .filter(|p| p.is_open())
-                .ok_or_else(|| {
-                    RpcError::invalid(
-                        "This temporary chat's Claude process ended; open a new side chat",
-                    )
-                })?;
-            if let Some(reason) = crate::warm::mismatch(parked, &options, launch_key.as_ref()) {
-                return Err(RpcError::invalid(format!(
-                    "Cannot restart a temporary chat without losing its history: {reason}"
-                )));
+            if self.idle_sessions.get(id).filter(|p| p.is_open()).is_none() {
+                return Err(RpcError::invalid(
+                    "This temporary chat's Claude process ended; open a new side chat",
+                ));
             }
+            self.check_ephemeral_options(id, &options, launch_key.as_ref())?;
         }
         record.tracks_turn_anchors = true;
         // Claude recognizes `/compact` only as the whole message, so context
@@ -4262,6 +4323,7 @@ impl Server {
                 owner: Some(client),
                 fast_mode,
                 compaction,
+                pre_turn_settings,
             },
         );
         self.records.insert(id.to_owned(), record);
@@ -6554,6 +6616,7 @@ struct LaunchedTurn {
     owner: Option<u64>,
     fast_mode: bool,
     compaction: bool,
+    pre_turn_settings: Option<(Settings, Value)>,
 }
 
 /// What a new turn submits to Claude.
@@ -6577,6 +6640,9 @@ struct BackendTurn {
         Vec<crate::dynamic_tools::Tool>,
     )>,
     options: SessionOptions,
+    /// Hash of the assembled prompt recorded on the native session's initial
+    /// turn, used to detect plugin/guidance drift on cold resume.
+    expected_prompt_hash: Option<String>,
     /// The thread's idle process from an earlier turn with identical launch settings.
     warm: Option<crate::warm::WarmSession>,
     /// Keep the process for the next turn after a clean finish.
@@ -6614,12 +6680,30 @@ fn validate_acp_tool_args(
     validation
 }
 
+fn prompt_hash(system_prompt: Option<&str>, append_system_prompt: Option<&str>) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for part in [system_prompt, append_system_prompt] {
+        hash ^= u64::from(part.is_some());
+        hash = hash.wrapping_mul(0x100000001b3);
+        if let Some(text) = part {
+            for &byte in text.as_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
 async fn run_backend(turn: BackendTurn) {
     let BackendTurn {
         mut previous_process,
         config,
         plugins,
         mut options,
+        expected_prompt_hash,
         warm,
         park,
         thread_id,
@@ -6680,6 +6764,7 @@ async fn run_backend(turn: BackendTurn) {
         }
     };
     let startup_cancel = cancel.child_token();
+    let is_ephemeral = options.ephemeral;
     let mut queued_input = Vec::new();
     let spawned = {
         let future = async {
@@ -6697,19 +6782,26 @@ async fn run_backend(turn: BackendTurn) {
                 let mut active_effort = warm.effort.clone();
                 let mut active_fast_mode = warm.fast_mode;
                 let mut active_permission_mode = warm.permission_mode.clone();
-                let mut attempted_model = false;
-                let mut attempted_effort = false;
-                let mut attempted_fast_mode = false;
-                let mut attempted_permission_mode = false;
+                // Track fields whose live state changed OR may have changed
+                // (timed-out or cancelled RPCs). Definitive backend error
+                // replies did not mutate state and need no redundant rollback.
+                let mut restore_model = false;
+                let mut restore_effort = false;
+                let mut restore_fast_mode = false;
+                let mut restore_permission_mode = false;
+                let is_ambiguous = |error: &anyhow::Error| {
+                    let text = format!("{error:#}");
+                    text.contains("timed out") || text.contains("channel closed")
+                };
                 let mut live_update_error = None;
                 let mut cancelled_during_update = false;
                 let mut model_switched = false;
                 if !input.is_empty() {
                     if active_model != options.model {
-                        attempted_model = true;
                         let result = tokio::select! {
                             _ = startup_cancel.cancelled() => {
                                 cancelled_during_update = true;
+                                restore_model = true;
                                 None
                             }
                             result = warm.backend.set_model(&options.model) => Some(result),
@@ -6717,9 +6809,15 @@ async fn run_backend(turn: BackendTurn) {
                         match result {
                             Some(Ok(())) => {
                                 active_model = options.model.clone();
+                                restore_model = true;
                                 model_switched = true;
                             }
-                            Some(Err(error)) => live_update_error = Some(error),
+                            Some(Err(error)) => {
+                                if is_ambiguous(&error) {
+                                    restore_model = true;
+                                }
+                                live_update_error = Some(error);
+                            }
                             None => {}
                         }
                     }
@@ -6728,17 +6826,25 @@ async fn run_backend(turn: BackendTurn) {
                     let needs_effort = active_effort != options.effort
                         || (model_switched && config.protocol == BackendProtocol::Acp);
                     if live_update_error.is_none() && !cancelled_during_update && needs_effort {
-                        attempted_effort = true;
                         let result = tokio::select! {
                             _ = startup_cancel.cancelled() => {
                                 cancelled_during_update = true;
+                                restore_effort = true;
                                 None
                             }
                             result = warm.backend.set_effort(options.effort.as_deref()) => Some(result),
                         };
                         match result {
-                            Some(Ok(())) => active_effort = options.effort.clone(),
-                            Some(Err(error)) => live_update_error = Some(error),
+                            Some(Ok(())) => {
+                                active_effort = options.effort.clone();
+                                restore_effort = true;
+                            }
+                            Some(Err(error)) => {
+                                if is_ambiguous(&error) {
+                                    restore_effort = true;
+                                }
+                                live_update_error = Some(error);
+                            }
                             None => {}
                         }
                     }
@@ -6747,17 +6853,25 @@ async fn run_backend(turn: BackendTurn) {
                         && config.protocol == BackendProtocol::Claude
                         && active_fast_mode != desired_fast_mode
                     {
-                        attempted_fast_mode = true;
                         let result = tokio::select! {
                             _ = startup_cancel.cancelled() => {
                                 cancelled_during_update = true;
+                                restore_fast_mode = true;
                                 None
                             }
                             result = warm.backend.set_fast_mode(desired_fast_mode) => Some(result),
                         };
                         match result {
-                            Some(Ok(())) => active_fast_mode = desired_fast_mode,
-                            Some(Err(error)) => live_update_error = Some(error),
+                            Some(Ok(())) => {
+                                active_fast_mode = desired_fast_mode;
+                                restore_fast_mode = true;
+                            }
+                            Some(Err(error)) => {
+                                if is_ambiguous(&error) {
+                                    restore_fast_mode = true;
+                                }
+                                live_update_error = Some(error);
+                            }
                             None => {}
                         }
                     }
@@ -6766,44 +6880,51 @@ async fn run_backend(turn: BackendTurn) {
                         && config.protocol == BackendProtocol::Claude
                         && active_permission_mode != options.permission_mode
                     {
-                        attempted_permission_mode = true;
                         let result = tokio::select! {
                             _ = startup_cancel.cancelled() => {
                                 cancelled_during_update = true;
+                                restore_permission_mode = true;
                                 None
                             }
                             result = warm.backend.set_permission_mode(&options.permission_mode) => Some(result),
                         };
                         match result {
                             Some(Ok(())) => {
-                                active_permission_mode = options.permission_mode.clone()
+                                active_permission_mode = options.permission_mode.clone();
+                                restore_permission_mode = true;
                             }
-                            Some(Err(error)) => live_update_error = Some(error),
+                            Some(Err(error)) => {
+                                if is_ambiguous(&error) {
+                                    restore_permission_mode = true;
+                                }
+                                live_update_error = Some(error);
+                            }
                             None => {}
                         }
                     }
                 }
                 if live_update_error.is_some() || cancelled_during_update {
                     if options.ephemeral {
-                        // Unconditionally restore every attempted live setting
-                        // (including timed-out or cancelled RPCs whose side
-                        // effect may have applied without an ack). Only repark
-                        // if every restoration succeeded cleanly.
+                        // Restore every applied or ambiguous live setting. Only
+                        // repark if every required restoration succeeded cleanly.
                         let mut restored = warm.backend.is_running();
-                        if restored && attempted_model {
+                        if restored && restore_model {
                             restored &= warm.backend.set_model(&initial_model).await.is_ok();
                         }
-                        if restored && attempted_effort {
+                        if restored
+                            && (restore_effort
+                                || (restore_model && config.protocol == BackendProtocol::Acp))
+                        {
                             restored &= warm
                                 .backend
                                 .set_effort(initial_effort.as_deref())
                                 .await
                                 .is_ok();
                         }
-                        if restored && attempted_fast_mode {
+                        if restored && restore_fast_mode {
                             restored &= warm.backend.set_fast_mode(initial_fast_mode).await.is_ok();
                         }
-                        if restored && attempted_permission_mode {
+                        if restored && restore_permission_mode {
                             restored &= warm
                                 .backend
                                 .set_permission_mode(&initial_permission_mode)
@@ -6820,6 +6941,7 @@ async fn run_backend(turn: BackendTurn) {
                                     thread_id: thread_id.clone(),
                                     turn_id: turn_id.clone(),
                                     session: warm,
+                                    reverted: true,
                                 })
                                 .await
                                 .is_err()
@@ -6943,8 +7065,31 @@ async fn run_backend(turn: BackendTurn) {
                     .await
                     .map_err(|_| anyhow::anyhow!("Facade event loop closed"))?;
             }
+            let mut assembled_prompt_hash = None;
+            if config.protocol == BackendProtocol::Claude {
+                let hash = prompt_hash(
+                    options.system_prompt.as_deref(),
+                    options.append_system_prompt.as_deref(),
+                );
+                if let Some(expected) = &expected_prompt_hash {
+                    if *expected != hash {
+                        options.system_prompt_snapshot = false;
+                    }
+                } else if options.system_prompt_snapshot {
+                    assembled_prompt_hash = Some(hash);
+                }
+            }
             let (mut backend, output) =
                 Backend::spawn_cancellable(&config, &options, startup_cancel.clone()).await?;
+            if let Some(hash) = assembled_prompt_hash {
+                let _ = events
+                    .send(Event::PromptSnapshotHash {
+                        thread_id: thread_id.clone(),
+                        session_id: options.session_id.clone(),
+                        hash,
+                    })
+                    .await;
+            }
             tokio::select! {
                 _ = backend.wait_for_mcp(MCP_CONNECT_DEADLINE) => {}
                 _ = startup_cancel.cancelled() => {
@@ -6978,8 +7123,45 @@ async fn run_backend(turn: BackendTurn) {
                         Some(Control::Interrupt) | None => {
                             input_admission.lock().unwrap().closed = true;
                             startup_cancel.cancel();
-                            // Reap the spawning child before exposing a terminal state.
-                            let _ = future.await;
+                            // If startup finished right as interrupt arrived on an
+                            // ephemeral chat, repark the live session instead of
+                            // dropping temporary history.
+                            if let Ok((
+                                backend,
+                                output,
+                                plugins,
+                                background,
+                                replay,
+                                model,
+                                effort,
+                                fast_mode,
+                                permission_mode,
+                            )) = future.await
+                            {
+                                let session = crate::warm::WarmSession {
+                                    backend,
+                                    output,
+                                    plugins,
+                                    background,
+                                    replay,
+                                    model,
+                                    effort,
+                                    fast_mode,
+                                    permission_mode,
+                                };
+                                if is_ephemeral && !cancel.is_cancelled() {
+                                    let _ = events
+                                        .send(Event::Parked {
+                                            thread_id: thread_id.clone(),
+                                            turn_id: turn_id.clone(),
+                                            session,
+                                            reverted: false,
+                                        })
+                                        .await;
+                                } else {
+                                    session.close().await;
+                                }
+                            }
                             send(BackendEvent::Exited { success: false, message: "Turn interrupted during Claude startup".into() }).await;
                             return;
                         }
@@ -7142,6 +7324,7 @@ async fn run_backend(turn: BackendTurn) {
                     thread_id: thread_id.clone(),
                     turn_id: turn_id.clone(),
                     session,
+                    reverted: false,
                 });
                 if let Some(event) = terminal {
                     send(event).await;

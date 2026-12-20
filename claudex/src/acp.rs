@@ -537,7 +537,7 @@ impl AcpBackend {
             in_flight_prompts,
             active_prompts: HashSet::new(),
             latest_prompt_id: None,
-            latest_prompt_cancelled: false,
+            latest_prompt_stop: None,
             prompt_activity: false,
             deferred_error: None,
             cancelled: false,
@@ -1062,10 +1062,10 @@ struct Driver {
     /// yet observed via `Incoming::PromptFinished`).
     active_prompts: HashSet<i64>,
     /// JSON-RPC id of the most recently dispatched `session/prompt` in the
-    /// current turn, plus whether it reported `cancelled` while an earlier
-    /// prompt was still settling.
+    /// current turn, plus its stop reason once observed so turn completion is
+    /// independent of out-of-order responses from superseded prompts.
     latest_prompt_id: Option<i64>,
-    latest_prompt_cancelled: bool,
+    latest_prompt_stop: Option<String>,
     /// True once the agent has emitted its first activity for the current
     /// prompt batch, ensuring concurrent steers never overtake the opening prompt.
     prompt_activity: bool,
@@ -1429,7 +1429,7 @@ impl Driver {
         }
         self.active_prompts.insert(id);
         self.latest_prompt_id = Some(id);
-        self.latest_prompt_cancelled = false;
+        self.latest_prompt_stop = None;
         if !was_running {
             self.prompt_activity = false;
         }
@@ -1444,26 +1444,36 @@ impl Driver {
             Ok(response) => {
                 self.record_usage(&response["usage"]);
                 let stop = response["stopReason"].as_str().unwrap_or("end_turn");
-                if stop == "cancelled" && self.latest_prompt_id == Some(id) {
-                    self.latest_prompt_cancelled = true;
+                if self.latest_prompt_id == Some(id) {
+                    self.latest_prompt_stop = Some(stop.to_owned());
+                }
+                if !matches!(stop, "end_turn" | "cancelled") {
+                    let reason = match stop {
+                        "max_tokens" => "The agent stopped at its maximum token limit".to_owned(),
+                        "max_turn_requests" => {
+                            "The agent stopped at its maximum number of model requests".to_owned()
+                        }
+                        "refusal" => "The agent refused to continue".to_owned(),
+                        other => format!("The agent stopped: {other}"),
+                    };
+                    self.deferred_error.get_or_insert(reason);
                 }
                 if self.is_running() {
-                    // A concurrent steer prompt is still carrying this turn.
-                    // Wait until the last in-flight prompt returns before
-                    // emitting the terminal result frame.
-                    if !matches!(stop, "end_turn" | "cancelled") {
-                        self.deferred_error
-                            .get_or_insert_with(|| format!("The agent stopped: {stop}"));
-                    }
+                    // A concurrent prompt is still in flight. Wait until every
+                    // in-flight prompt finishes before emitting the single
+                    // terminal result frame.
                     return Ok(true);
                 }
                 self.prompt_activity = false;
-                let latest_cancelled = std::mem::take(&mut self.latest_prompt_cancelled);
+                let final_stop = self
+                    .latest_prompt_stop
+                    .take()
+                    .unwrap_or_else(|| stop.to_owned());
                 self.latest_prompt_id = None;
-                let interrupted = self.cancelled || stop == "cancelled" || latest_cancelled;
+                let interrupted = self.cancelled || final_stop == "cancelled";
                 if self.deferred_error.is_none()
                     && !interrupted
-                    && stop == "end_turn"
+                    && final_stop == "end_turn"
                     && let Some(next) = self.queue.pop_front()
                 {
                     self.start_prompt(next).await?;
@@ -1473,16 +1483,14 @@ impl Driver {
                 self.active_tools.clear();
                 self.woken = false;
                 self.woken_idle_deadline = None;
-                let effective_stop = if interrupted { "cancelled" } else { stop };
-                let error = self.deferred_error.take().or_else(|| match effective_stop {
-                    "end_turn" => None,
-                    "cancelled" => Some("The agent cancelled the turn".to_owned()),
-                    "max_tokens" => Some("The agent stopped at its maximum token limit".to_owned()),
-                    "max_turn_requests" => {
-                        Some("The agent stopped at its maximum number of model requests".to_owned())
-                    }
-                    "refusal" => Some("The agent refused to continue".to_owned()),
-                    other => Some(format!("The agent stopped: {other}")),
+                let effective_stop = if interrupted {
+                    "cancelled"
+                } else {
+                    final_stop.as_str()
+                };
+                let error = self.deferred_error.take().or_else(|| {
+                    (effective_stop == "cancelled")
+                        .then(|| "The agent cancelled the turn".to_owned())
                 });
                 self.cancelled = false;
                 let mut result = result_frame(
@@ -1501,7 +1509,8 @@ impl Driver {
                     return Ok(true);
                 }
                 self.prompt_activity = false;
-                let latest_cancelled = std::mem::take(&mut self.latest_prompt_cancelled);
+                let latest_cancelled =
+                    self.latest_prompt_stop.take().as_deref() == Some("cancelled");
                 self.latest_prompt_id = None;
                 self.queue.clear();
                 self.active_tools.clear();
