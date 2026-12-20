@@ -2,14 +2,20 @@
 //! control-lane classification, shared cross-connection launch reservations,
 //! and pool-aware fan-out pacing.
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
+
+use crate::delegation::Agent;
 
 pub const MAX_RUNNING_DEFAULT: usize = 10;
 const DEFAULT_PRESSURE_COOLDOWN: Duration = Duration::from_secs(15);
@@ -496,13 +502,32 @@ impl Drop for WorktreeCleanupGuard {
     }
 }
 
+/// RAII guard tracking an in-flight delegated `thread/start` RPC on a harness.
+/// While held, routers sharing the same backend hold raw `thread/started`
+/// notifications for that harness so undecorated top-level events never leak to
+/// Desktop/iOS before the child is registered (or rejected).
+#[derive(Debug)]
+pub struct InFlightStartGuard {
+    shared: SharedOrchestration,
+    harness: PacingHarness,
+}
+
+impl Drop for InFlightStartGuard {
+    fn drop(&mut self) {
+        self.shared.finish_agent_start(self.harness);
+    }
+}
+
 /// Process-wide live coordination shared across all hosted Desktop router
 /// connections in the daemon (and local to a standalone router). Prevents
-/// cross-window duplicate idempotency launches, stale admission counts, and
-/// concurrent worktree deletion races.
+/// cross-window duplicate idempotency launches, stale admission counts,
+/// cross-connection stale delegation registries, and concurrent worktree
+/// deletion races.
 #[derive(Clone, Debug, Default)]
 pub struct SharedOrchestration {
     inner: Arc<Mutex<SharedState>>,
+    agents_version: Arc<AtomicU64>,
+    start_completed: Arc<Notify>,
 }
 
 #[derive(Clone, Debug)]
@@ -510,6 +535,24 @@ enum IdempotencyEntry {
     InFlight { owner_id: String },
     Accepted { agent_id: String },
 }
+
+#[derive(Clone, Debug)]
+pub(crate) struct SharedAgentEntry {
+    pub agent: Agent,
+    pub revision: u64,
+    pub owner_connection_id: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SharedNotificationSnapshot {
+    pub version: u64,
+    pub agents: Vec<SharedAgentEntry>,
+    pub removed_agents: HashSet<String>,
+    pub rejected_threads: HashSet<String>,
+    pub active_start_harnesses: HashSet<PacingHarness>,
+}
+
+const MAX_REJECTED_AGENT_THREADS: usize = 256;
 
 #[derive(Debug, Default)]
 struct SharedState {
@@ -525,6 +568,19 @@ struct SharedState {
     worktree_consumers: HashMap<PathBuf, HashSet<String>>,
     /// Worktree paths currently undergoing async deletion by one connection.
     deleting_worktrees: HashSet<PathBuf>,
+    /// Live delegated agent records shared across all hosted router connections.
+    agents: BTreeMap<String, SharedAgentEntry>,
+    /// Agent IDs explicitly deleted across hosted connections so peer routers
+    /// drop stale in-memory copies without wiping test-local entries or
+    /// resurrecting deleted agents.
+    removed_agents: HashSet<String>,
+    /// Count of in-flight delegated `thread/start` calls per harness across all
+    /// connections sharing this daemon.
+    in_flight_starts: HashMap<PacingHarness, usize>,
+    /// Bounded queue of child thread IDs whose delegated `thread/start` was
+    /// rejected (e.g. cancelled parent or permission mismatch) so held
+    /// `thread/started` notifications and queries drop them while async delete runs.
+    rejected_agent_threads: VecDeque<String>,
     pacer: LaunchPacer,
 }
 
@@ -832,6 +888,179 @@ impl SharedOrchestration {
         let limit = state.pacer.effective_limit(harness, pool, now);
         let status = state.pacer.status_json(harness, occupied, pool, now);
         (limit > 0, status)
+    }
+
+    /// Begin tracking an in-flight delegated `thread/start` on `harness`.
+    pub fn begin_agent_start(&self, harness: PacingHarness) -> InFlightStartGuard {
+        let mut state = self.inner.lock().unwrap();
+        *state.in_flight_starts.entry(harness).or_insert(0) += 1;
+        InFlightStartGuard {
+            shared: self.clone(),
+            harness,
+        }
+    }
+
+    fn finish_agent_start(&self, harness: PacingHarness) {
+        {
+            let mut state = self.inner.lock().unwrap();
+            if let Some(count) = state.in_flight_starts.get_mut(&harness) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    state.in_flight_starts.remove(&harness);
+                }
+            }
+        }
+        self.start_completed.notify_waiters();
+    }
+
+    pub fn has_in_flight_agent_start(&self, harness: PacingHarness) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .in_flight_starts
+            .get(&harness)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    pub fn has_any_in_flight_agent_start(&self) -> bool {
+        !self.inner.lock().unwrap().in_flight_starts.is_empty()
+    }
+
+    /// Atomically inspect rejection and in-flight start state under one lock.
+    pub fn check_notification_gate(&self, harness: PacingHarness, ids: &[String]) -> (bool, bool) {
+        let state = self.inner.lock().unwrap();
+        let rejected = ids
+            .iter()
+            .any(|id| state.rejected_agent_threads.iter().any(|r| r == id));
+        let in_flight = state.in_flight_starts.get(&harness).copied().unwrap_or(0) > 0;
+        (rejected, in_flight)
+    }
+
+    pub fn start_completed_notifier(&self) -> Arc<Notify> {
+        self.start_completed.clone()
+    }
+
+    pub fn record_rejected_agent_thread(&self, thread_id: String) {
+        let mut state = self.inner.lock().unwrap();
+        if !state
+            .rejected_agent_threads
+            .iter()
+            .any(|id| id == &thread_id)
+        {
+            if state.rejected_agent_threads.len() >= MAX_REJECTED_AGENT_THREADS {
+                state.rejected_agent_threads.pop_front();
+            }
+            state.rejected_agent_threads.push_back(thread_id);
+        }
+    }
+
+    pub fn is_rejected_agent_thread(&self, thread_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .rejected_agent_threads
+            .iter()
+            .any(|id| id == thread_id)
+    }
+
+    /// Publish or update a delegated agent record so every hosted router
+    /// connection immediately recognizes it on listings, search, and events.
+    /// Refuses to resurrect an explicitly deleted agent ID. When
+    /// `owner_connection_id` is `Some(conn)`, transfers authoritative turn
+    /// ownership to `conn`; otherwise preserves any existing owner.
+    pub(crate) fn publish_agent(
+        &self,
+        agent: Agent,
+        owner_connection_id: Option<u64>,
+    ) -> Option<u64> {
+        let mut state = self.inner.lock().unwrap();
+        if state.removed_agents.contains(&agent.id) {
+            return None;
+        }
+        let (prev_rev, prev_owner) = state
+            .agents
+            .get(&agent.id)
+            .map_or((0, 0), |entry| (entry.revision, entry.owner_connection_id));
+        let revision = prev_rev.saturating_add(1);
+        let owner = owner_connection_id.unwrap_or(prev_owner);
+        state.agents.insert(
+            agent.id.clone(),
+            SharedAgentEntry {
+                agent,
+                revision,
+                owner_connection_id: owner,
+            },
+        );
+        self.agents_version.fetch_add(1, Ordering::Release);
+        Some(revision)
+    }
+
+    /// Seed persisted agents from disk without overwriting fresher in-memory
+    /// updates or resurrecting agents already deleted on another connection.
+    pub(crate) fn seed_agents(&self, agents: impl IntoIterator<Item = Agent>) {
+        let mut changed = false;
+        let mut state = self.inner.lock().unwrap();
+        for agent in agents {
+            if !state.removed_agents.contains(&agent.id) && !state.agents.contains_key(&agent.id) {
+                state.agents.insert(
+                    agent.id.clone(),
+                    SharedAgentEntry {
+                        agent,
+                        revision: 1,
+                        owner_connection_id: 0,
+                    },
+                );
+                changed = true;
+            }
+        }
+        if changed {
+            self.agents_version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn remove_agent(&self, id: &str) {
+        let mut state = self.inner.lock().unwrap();
+        let existed = state.agents.remove(id).is_some();
+        let marked = state.removed_agents.insert(id.to_owned());
+        if existed || marked {
+            self.agents_version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn agents_version(&self) -> u64 {
+        self.agents_version.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn has_agents(&self) -> bool {
+        !self.inner.lock().unwrap().agents.is_empty()
+    }
+
+    pub(crate) fn snapshot_agents(&self) -> (u64, Vec<SharedAgentEntry>, HashSet<String>) {
+        let state = self.inner.lock().unwrap();
+        let version = self.agents_version.load(Ordering::Acquire);
+        (
+            version,
+            state.agents.values().cloned().collect(),
+            state.removed_agents.clone(),
+        )
+    }
+
+    pub(crate) fn notification_snapshot(&self) -> SharedNotificationSnapshot {
+        let state = self.inner.lock().unwrap();
+        SharedNotificationSnapshot {
+            version: self.agents_version.load(Ordering::Acquire),
+            agents: state.agents.values().cloned().collect(),
+            removed_agents: state.removed_agents.clone(),
+            rejected_threads: state.rejected_agent_threads.iter().cloned().collect(),
+            active_start_harnesses: state
+                .in_flight_starts
+                .iter()
+                .filter(|(_, count)| **count > 0)
+                .map(|(harness, _)| *harness)
+                .collect(),
+        }
     }
 }
 

@@ -662,7 +662,7 @@ pub fn permissions_within(child: &Value, parent: &Value, worktree_cwd: Option<&P
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Agent {
     pub id: String,
     pub parent: String,

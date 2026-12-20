@@ -3,8 +3,9 @@ use super::*;
 use crate::{
     delegation::{self, Agent, Bridge, Harness, McpCall, Registry, SpawnOptions},
     orchestrator::{
-        ChildSummary, IdempotencyConflict, IdempotencyGuard, LaunchGuard, LaunchRequest,
-        PacingHarness, ServerRequestInfo, SharedOrchestration, WakeDispatch, WakeMailbox,
+        ChildSummary, IdempotencyConflict, IdempotencyGuard, InFlightStartGuard, LaunchGuard,
+        LaunchRequest, PacingHarness, ServerRequestInfo, SharedAgentEntry, SharedOrchestration,
+        WakeDispatch, WakeMailbox,
     },
     worktree::{AbandonedWorktreeGuard, WorktreeRecord},
 };
@@ -13,6 +14,9 @@ use tokio::time::Instant;
 
 const MAX_IDEMPOTENT_WAITERS: usize = 32;
 const CAPABILITIES_DEADLINE: Duration = Duration::from_secs(10);
+const MAX_HELD_NOTIFICATIONS: usize = 512;
+const MAX_HELD_QUERIES: usize = 64;
+const AGENT_LIST_CURSOR_PREFIX: &str = "claudex-agents-list:";
 
 #[derive(Clone)]
 enum Reply {
@@ -39,6 +43,7 @@ struct SpawnPhase {
     idem_guard: Option<IdempotencyGuard>,
     launch_guard: Option<LaunchGuard>,
     worktree_guard: Option<AbandonedWorktreeGuard>,
+    start_guard: Option<InFlightStartGuard>,
     pending_worktree: Option<PendingWorktreeSpawn>,
 }
 
@@ -190,6 +195,20 @@ pub(super) struct State {
     in_flight_followups: HashSet<String>,
     early: Vec<EarlyCall>,
     owned: HashSet<String>,
+    /// Delegated child IDs for which this router already emitted a decorated
+    /// `thread/started` via `emit_agent_spawn`, so the raw backend
+    /// `thread/started` notification is suppressed instead of duplicated.
+    emitted_spawn_started: HashSet<String>,
+    /// Backend notifications temporarily held while a delegated `thread/start`
+    /// is in flight on that harness so undecorated top-level `thread/started`
+    /// events never reach the client ahead of child registration.
+    held_notifications: Vec<(Side, Value)>,
+    /// Incoming `thread/list` / `thread/search` / `thread/search/stream`
+    /// requests deferred while any delegated `thread/start` is in flight so
+    /// listings and streaming search partials never expose an unregistered child.
+    pub held_queries: Vec<Value>,
+    seen_shared_agents_version: u64,
+    seen_revisions: HashMap<String, u64>,
     shutting_down: HashSet<String>,
     dynamic_replies: VecDeque<(Side, Value, Value)>,
     recovered: bool,
@@ -200,10 +219,17 @@ impl State {
         !self.shutting_down.is_empty()
     }
 
-    /// Seed persisted accepted idempotency keys and worktree consumers from the
-    /// opened registry into `SharedOrchestration` so all hosted connections
-    /// share an authoritative view.
+    pub fn has_held_work(&self) -> bool {
+        !self.held_notifications.is_empty() || !self.held_queries.is_empty()
+    }
+
+    /// Seed persisted accepted idempotency keys, worktree consumers, and
+    /// delegated agent records from the opened registry into
+    /// `SharedOrchestration` so all hosted connections share an authoritative
+    /// view.
     pub fn sync_registry_into_shared(&self) {
+        self.shared
+            .seed_agents(self.registry.agents.values().cloned());
         for agent in self.registry.agents.values() {
             if let Some(key) = agent.idempotency_key.as_deref()
                 && (agent.spawn_accepted || agent.turn_id.is_some() || agent.status == "completed")
@@ -538,9 +564,15 @@ impl Router {
     fn finish_agent_call(&mut self, id: &str, result: Result<Value, String>) {
         // Removing `Call` automatically drops its `CallPhase` RAII guards
         // (`IdempotencyGuard`, uncommitted `LaunchGuard`, uncommitted
-        // `AbandonedWorktreeGuard`), guaranteeing leak-free cleanup on every
-        // error, timeout, or cancellation path.
-        if let Some(call) = self.agents.pending.remove(id) {
+        // `AbandonedWorktreeGuard`, `InFlightStartGuard`), guaranteeing
+        // leak-free cleanup on every error, timeout, or cancellation path.
+        let mut released_start_guard = false;
+        if let Some(mut call) = self.agents.pending.remove(id) {
+            if let CallPhase::Spawn(ref mut spawn_phase) = call.phase
+                && spawn_phase.start_guard.take().is_some()
+            {
+                released_start_guard = true;
+            }
             if let CallPhase::Followup { ref child, .. } = call.phase {
                 self.agents.in_flight_followups.remove(child);
             }
@@ -565,6 +597,9 @@ impl Router {
                     self.agent_reply(waiter.reply, dedup_result.clone());
                 }
             }
+        }
+        if released_start_guard {
+            self.flush_held_agent_work();
         }
     }
 
@@ -877,6 +912,7 @@ impl Router {
                     idem_guard,
                     launch_guard: None,
                     worktree_guard: None,
+                    start_guard: None,
                     pending_worktree: None,
                 }));
             let depth = self
@@ -983,7 +1019,10 @@ impl Router {
                 .agents
                 .registry
                 .save(&updated)
-                .map(|_| json!({"agent_id":agent.id,"queued":true}))
+                .map(|_| {
+                    self.publish_agent_update(updated, false);
+                    json!({"agent_id":agent.id,"queued":true})
+                })
                 .map_err(|e| e.to_string());
             self.finish_agent_call(&id, result);
             return;
@@ -1386,12 +1425,8 @@ impl Router {
                     if let Some(scope) = scope {
                         self.agents.bridges.remove(&scope);
                     }
-                    self.internal_request(
-                        side,
-                        "thread/unsubscribe",
-                        json!({"threadId": thread}),
-                        Continuation::Ignore,
-                    );
+                    self.reject_unstarted_child(side, thread);
+                    self.flush_held_agent_work();
                     return;
                 }
                 let actual = delegation::permissions(&snapshot).ok();
@@ -1404,6 +1439,7 @@ impl Router {
                     if let Some(scope) = scope {
                         self.agents.bridges.remove(&scope);
                     }
+                    self.reject_unstarted_child(side, thread);
                     self.finish_agent_call(
                         &call,
                         Err("Native child settings differ from the expected effective permissions; no task was submitted".into()),
@@ -1426,6 +1462,7 @@ impl Router {
                 }
                 let child = agent.id.clone();
                 if let Err(error) = self.agents.registry.save(&agent) {
+                    self.reject_unstarted_child(side, &child);
                     self.finish_agent_call(&call, Err(error.to_string()));
                     return;
                 }
@@ -1435,6 +1472,7 @@ impl Router {
                     if let Some(guard) = spawn_phase.launch_guard.as_mut()
                         && !guard.rekey(&child)
                     {
+                        self.reject_unstarted_child(side, &child);
                         self.finish_agent_call(
                             &call,
                             Err("Delegated child launch slot conflict".into()),
@@ -1458,9 +1496,19 @@ impl Router {
                         .shared
                         .register_cwd_consumer(Path::new(cwd), &child);
                 }
-                self.agents.registry.agents.insert(child.clone(), agent);
+                self.agents
+                    .registry
+                    .agents
+                    .insert(child.clone(), agent.clone());
                 self.agents.owned.insert(child.clone());
+                self.publish_agent_update(agent, true);
                 self.emit_agent_spawn(&child);
+                if let Some(pending) = self.agents.pending.get_mut(&call)
+                    && let CallPhase::Spawn(spawn_phase) = &mut pending.phase
+                {
+                    drop(spawn_phase.start_guard.take());
+                }
+                self.flush_held_agent_work();
                 self.internal_request(
                     side,
                     "thread/name/set",
@@ -1529,8 +1577,9 @@ impl Router {
                         if let Some(agent) = self.agents.registry.agents.get_mut(&child) {
                             agent.queued.drain(..pending.queued_count);
                         }
-                        if let Some(agent) = self.agents.registry.agents.get(&child) {
-                            let _ = self.agents.registry.save(agent);
+                        if let Some(agent) = self.agents.registry.agents.get(&child).cloned() {
+                            let _ = self.agents.registry.save(&agent);
+                            self.publish_agent_update(agent, true);
                         }
                     }
                     if self.agents.pending.contains_key(&call) {
@@ -1653,8 +1702,11 @@ impl Router {
                 agent.report = None;
                 agent.turn_id = None;
                 agent.owner_pid = self.owner_pid;
+                let updated = agent.clone();
                 let params = pending.child_turn(&child, &messages.join("\n\n"));
                 self.agents.owned.insert(child.clone());
+                let _ = self.agents.registry.save(&updated);
+                self.publish_agent_update(updated, true);
                 self.agent_request(
                     side,
                     "turn/start",
@@ -1887,6 +1939,15 @@ impl Router {
             }
         };
         self.prepare_cua_tools(spawn.target, &mut message);
+        let start_guard = self
+            .agents
+            .shared
+            .begin_agent_start(spawn.target.pacing_harness());
+        if let Some(pending) = self.agents.pending.get_mut(&call)
+            && let CallPhase::Spawn(spawn_phase) = &mut pending.phase
+        {
+            spawn_phase.start_guard = Some(start_guard);
+        }
         self.agent_request(
             spawn.target,
             "thread/start",
@@ -2068,6 +2129,7 @@ impl Router {
     }
 
     fn emit_agent_spawn(&mut self, id: &str) {
+        self.agents.emitted_spawn_started.insert(id.to_owned());
         let agent = &self.agents.registry.agents[id];
         let mut thread = agent.thread.clone();
         agent.decorate(&mut thread);
@@ -2076,6 +2138,28 @@ impl Router {
             "item":agent.spawn_item,"startedAtMs":crate::protocol::now_ms()}}));
         self.send_client(json!({"method":"item/completed","params":{"threadId":agent.parent,"turnId":agent.spawn_parent_turn,
             "item":agent.spawn_item,"completedAtMs":crate::protocol::now_ms()}}));
+    }
+
+    fn publish_agent_update(&mut self, agent: Agent, claim_ownership: bool) {
+        let id = agent.id.clone();
+        let owner = claim_ownership.then_some(self.agents.connection_id);
+        if let Some(revision) = self.agents.shared.publish_agent(agent, owner) {
+            self.agents.seen_revisions.insert(id, revision);
+        }
+    }
+
+    fn reject_unstarted_child(&mut self, side: Side, thread: &str) {
+        self.agents
+            .shared
+            .record_rejected_agent_thread(thread.to_owned());
+        // Clean up the empty native thread so a rejected child cannot reappear
+        // in top-level listings, search results, or after a restart.
+        self.internal_request(
+            side,
+            "thread/delete",
+            json!({"threadId": thread}),
+            Continuation::Ignore,
+        );
     }
 
     fn mark_agent(&mut self, id: &str, status: &str, report: Option<String>) {
@@ -2092,6 +2176,7 @@ impl Router {
         if let Err(error) = self.agents.registry.save(&snapshot) {
             note!("Cannot persist delegation state: {error:#}");
         }
+        self.publish_agent_update(snapshot.clone(), false);
         if !snapshot.running() {
             self.agents.shared.release_launch(&snapshot.id);
             self.agents.in_flight_followups.remove(&snapshot.id);
@@ -2200,13 +2285,16 @@ impl Router {
                             call.reply,
                         );
                     }
-                    if let Some(agent) = self.agents.registry.agents.get_mut(thread) {
-                        agent.turn_id = Some(turn.into());
-                        agent.status = "running".into();
-                        agent.spawn_accepted = true;
-                    }
-                    if let Some(agent) = self.agents.registry.agents.get(thread) {
-                        let _ = self.agents.registry.save(agent);
+                    if self.agents.owned.contains(thread) {
+                        if let Some(agent) = self.agents.registry.agents.get_mut(thread) {
+                            agent.turn_id = Some(turn.into());
+                            agent.status = "running".into();
+                            agent.spawn_accepted = true;
+                        }
+                        if let Some(agent) = self.agents.registry.agents.get(thread).cloned() {
+                            let _ = self.agents.registry.save(&agent);
+                            self.publish_agent_update(agent, false);
+                        }
                     }
                 }
             }
@@ -2224,7 +2312,9 @@ impl Router {
                     self.agents.remote_turns.remove(thread);
                     self.agents.roots.remove(thread);
                 }
-                if let Some(agent) = self.agents.registry.agents.get(thread) {
+                if self.agents.owned.contains(thread)
+                    && let Some(agent) = self.agents.registry.agents.get(thread)
+                {
                     let agent_turn_matches = match (agent.turn_id.as_deref(), turn_id) {
                         (Some(current), Some(completed_id)) => current == completed_id,
                         _ => true,
@@ -2264,28 +2354,287 @@ impl Router {
                 }
             }
             Some("thread/started") => {
-                if let Some(agent) = self.agents.registry.agents.get_mut(thread) {
+                if self.agents.owned.contains(thread)
+                    && let Some(agent) = self.agents.registry.agents.get_mut(thread)
+                {
                     agent.thread = p["thread"].clone();
+                    let snapshot = agent.clone();
+                    self.publish_agent_update(snapshot, false);
                 }
             }
             Some("thread/status/changed") => {
-                if let Some(agent) = self.agents.registry.agents.get_mut(thread) {
+                if self.agents.owned.contains(thread)
+                    && let Some(agent) = self.agents.registry.agents.get_mut(thread)
+                {
                     agent.thread["status"] = p["status"].clone();
+                    let snapshot = agent.clone();
+                    self.publish_agent_update(snapshot, false);
                 }
             }
             Some(method @ ("thread/archived" | "thread/unarchived")) => {
                 if let Some(agent) = self.agents.registry.agents.get_mut(thread) {
                     agent.archived = method == "thread/archived";
                 }
-                if let Some(agent) = self.agents.registry.agents.get(thread) {
-                    let _ = self.agents.registry.save(agent);
+                if let Some(agent) = self.agents.registry.agents.get(thread).cloned() {
+                    let _ = self.agents.registry.save(&agent);
+                    self.publish_agent_update(agent, false);
                 }
             }
             _ => {}
         }
     }
 
-    pub(super) fn decorate_agent_message(&self, message: &mut Value) {
+    pub(super) fn has_known_agents(&self) -> bool {
+        !self.agents.registry.agents.is_empty()
+            || self.agents.shared.has_agents()
+            || self.agents.shared.has_any_in_flight_agent_start()
+    }
+
+    fn apply_shared_agents_snapshot(
+        &mut self,
+        snapshot_version: u64,
+        agents: Vec<SharedAgentEntry>,
+        removed: &HashSet<String>,
+    ) {
+        for id in removed {
+            self.agents.registry.agents.remove(id);
+            self.agents.owned.remove(id);
+            self.agents.emitted_spawn_started.remove(id);
+            self.agents.seen_revisions.remove(id);
+        }
+        for entry in agents {
+            let id = entry.agent.id.clone();
+            if entry.owner_connection_id != 0
+                && entry.owner_connection_id != self.agents.connection_id
+            {
+                self.agents.owned.remove(&id);
+            }
+            let seen = self.agents.seen_revisions.get(&id).copied().unwrap_or(0);
+            if entry.revision > seen || !self.agents.registry.agents.contains_key(&id) {
+                if let Some(side) = self.recorded_agent_side(&entry.agent) {
+                    self.threads.entry(id.clone()).or_insert(side);
+                }
+                self.agents
+                    .seen_revisions
+                    .insert(id.clone(), entry.revision);
+                self.agents.registry.agents.insert(id, entry.agent);
+            }
+        }
+        self.agents.seen_shared_agents_version = snapshot_version;
+    }
+
+    /// Sync delegated agent additions, updates, and deletions published by
+    /// other hosted router connections (e.g. iOS Remote Control or another
+    /// Desktop window) into this router's in-memory registry.
+    pub(super) fn sync_shared_agents(&mut self) {
+        let version = self.agents.shared.agents_version();
+        if version == self.agents.seen_shared_agents_version {
+            return;
+        }
+        let (snapshot_version, agents, removed) = self.agents.shared.snapshot_agents();
+        self.apply_shared_agents_snapshot(snapshot_version, agents, &removed);
+    }
+
+    /// Hold raw `thread/started` (and any follow-up events for a held thread)
+    /// while a delegated `thread/start` is in flight on `side`'s harness, and
+    /// drop rejected or already-emitted spawn `thread/started` notifications.
+    pub(super) fn hold_or_suppress_agent_notification(
+        &mut self,
+        side: Side,
+        method: &str,
+        message: &Value,
+    ) -> bool {
+        self.sync_shared_agents();
+        let ids = thread_ids(message);
+        let (rejected, in_flight) = self
+            .agents
+            .shared
+            .check_notification_gate(side.pacing_harness(), &ids);
+        if rejected {
+            return true;
+        }
+        if method == "thread/started"
+            && let Some(id) = message["params"]["thread"]["id"].as_str()
+        {
+            if self.agents.emitted_spawn_started.contains(id) {
+                if self.agents.owned.contains(id)
+                    && let Some(agent) = self.agents.registry.agents.get_mut(id)
+                {
+                    agent.thread = message["params"]["thread"].clone();
+                    let snapshot = agent.clone();
+                    self.publish_agent_update(snapshot, false);
+                }
+                return true;
+            }
+            // Exempt threads already confirmed as normal client threads (e.g.
+            // when a user's `thread/start` response arrived before `thread/started`).
+            let confirmed_user_thread =
+                self.threads.contains_key(id) && !self.agents.registry.agents.contains_key(id);
+            if !confirmed_user_thread
+                && !self.agents.registry.agents.contains_key(id)
+                && in_flight
+                && self.agents.held_notifications.len() < MAX_HELD_NOTIFICATIONS
+            {
+                self.agents.held_notifications.push((side, message.clone()));
+                return true;
+            }
+        } else if !self.agents.held_notifications.is_empty()
+            && self.agents.held_notifications.len() < MAX_HELD_NOTIFICATIONS
+            && ids.iter().any(|id| {
+                self.agents
+                    .held_notifications
+                    .iter()
+                    .any(|(held_side, held_msg)| {
+                        *held_side == side && thread_ids(held_msg).contains(id)
+                    })
+            })
+        {
+            self.agents.held_notifications.push((side, message.clone()));
+            return true;
+        }
+        false
+    }
+
+    /// Defer `thread/list`, `thread/search`, and `thread/search/stream`
+    /// requests while any delegated `thread/start` is in flight so listings
+    /// and streaming search partials never expose an unregistered child.
+    pub(super) fn hold_agent_query(&mut self, message: &Value) -> bool {
+        if self.agents.shared.has_any_in_flight_agent_start()
+            && self.agents.held_queries.len() < MAX_HELD_QUERIES
+        {
+            self.agents.held_queries.push(message.clone());
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn flush_held_agent_work(&mut self) {
+        self.flush_held_agent_notifications();
+        self.flush_held_agent_queries();
+    }
+
+    fn flush_held_agent_queries(&mut self) {
+        if self.agents.held_queries.is_empty() || self.agents.shared.has_any_in_flight_agent_start()
+        {
+            return;
+        }
+        self.sync_shared_agents();
+        let queries = std::mem::take(&mut self.agents.held_queries);
+        for query in queries {
+            self.dispatch(query);
+        }
+    }
+
+    /// Release held notifications whose harness no longer has an in-flight
+    /// delegated `thread/start` (or whose thread ID is now resolved), using a
+    /// single consistent shared snapshot and strict per-thread FIFO ordering.
+    pub(super) fn flush_held_agent_notifications(&mut self) {
+        if self.agents.held_notifications.is_empty() {
+            return;
+        }
+        let snapshot = self.agents.shared.notification_snapshot();
+        if snapshot.version != self.agents.seen_shared_agents_version {
+            self.apply_shared_agents_snapshot(
+                snapshot.version,
+                snapshot.agents,
+                &snapshot.removed_agents,
+            );
+        }
+        let pending = std::mem::take(&mut self.agents.held_notifications);
+        let mut ready = Vec::new();
+        let mut keep = Vec::new();
+        let mut kept_threads: HashSet<(Side, String)> = HashSet::new();
+        for (side, message) in pending {
+            let ids = thread_ids(&message);
+            let already_kept = ids
+                .iter()
+                .any(|id| kept_threads.contains(&(side, id.clone())));
+            let resolved = ids.iter().any(|id| {
+                self.agents.registry.agents.contains_key(id)
+                    || snapshot.rejected_threads.contains(id)
+            });
+            let must_keep = already_kept
+                || (!resolved
+                    && snapshot
+                        .active_start_harnesses
+                        .contains(&side.pacing_harness()));
+            if must_keep {
+                for id in ids {
+                    kept_threads.insert((side, id));
+                }
+                keep.push((side, message));
+            } else {
+                ready.push((side, message));
+            }
+        }
+        self.agents.held_notifications = keep;
+        for (side, message) in ready {
+            self.deliver_released_agent_notification(side, message, &snapshot.rejected_threads);
+        }
+    }
+
+    /// Immediately release held notifications belonging to a client's own
+    /// `thread/start` once its RPC response confirms the thread ID.
+    pub(super) fn flush_held_agent_notifications_for_thread(
+        &mut self,
+        side: Side,
+        thread_id: &str,
+    ) {
+        if self.agents.held_notifications.is_empty() {
+            return;
+        }
+        let snapshot = self.agents.shared.notification_snapshot();
+        let pending = std::mem::take(&mut self.agents.held_notifications);
+        let mut ready = Vec::new();
+        let mut keep = Vec::new();
+        for (held_side, message) in pending {
+            if held_side == side && thread_ids(&message).iter().any(|id| id == thread_id) {
+                ready.push((held_side, message));
+            } else {
+                keep.push((held_side, message));
+            }
+        }
+        self.agents.held_notifications = keep;
+        for (held_side, message) in ready {
+            self.deliver_released_agent_notification(
+                held_side,
+                message,
+                &snapshot.rejected_threads,
+            );
+        }
+    }
+
+    fn deliver_released_agent_notification(
+        &mut self,
+        side: Side,
+        message: Value,
+        rejected_threads: &HashSet<String>,
+    ) {
+        let Some(method) = message["method"].as_str().map(str::to_owned) else {
+            return;
+        };
+        let ids = thread_ids(&message);
+        if ids.iter().any(|id| rejected_threads.contains(id)) {
+            return;
+        }
+        if method == "thread/started"
+            && let Some(id) = message["params"]["thread"]["id"].as_str()
+            && self.agents.emitted_spawn_started.contains(id)
+        {
+            if self.agents.owned.contains(id)
+                && let Some(agent) = self.agents.registry.agents.get_mut(id)
+            {
+                agent.thread = message["params"]["thread"].clone();
+                let snapshot = agent.clone();
+                self.publish_agent_update(snapshot, false);
+            }
+            return;
+        }
+        self.deliver_backend_notification(side, method, message);
+    }
+
+    pub(super) fn decorate_agent_message(&mut self, message: &mut Value) {
+        self.sync_shared_agents();
         if let Some(turn) = message.pointer_mut("/params/turn") {
             self.decorate_agent_turn(turn);
         }
@@ -2324,7 +2673,13 @@ impl Router {
         }
     }
 
-    pub(super) fn decorate_agent_pages(&self, method: &str, _params: &Value, message: &mut Value) {
+    pub(super) fn decorate_agent_pages(
+        &mut self,
+        method: &str,
+        _params: &Value,
+        message: &mut Value,
+    ) {
+        self.sync_shared_agents();
         if method == "thread/turns/list"
             && let Some(turns) = message["result"]["data"].as_array_mut()
         {
@@ -2342,7 +2697,8 @@ impl Router {
         }
     }
 
-    pub(super) fn decorate_agent_listing(&self, params: &Value, result: &mut Value) {
+    pub(super) fn decorate_agent_listing(&mut self, params: &Value, result: &mut Value) {
+        self.sync_shared_agents();
         let parent = params["parentThreadId"].as_str();
         let ancestor = params["ancestorThreadId"].as_str();
         let kinds = params["sourceKinds"]
@@ -2366,12 +2722,11 @@ impl Router {
         }
         data.retain(|item| {
             let thread = list_thread(item);
-            !self
-                .agents
-                .registry
-                .agents
-                .contains_key(thread["id"].as_str().unwrap_or(""))
-                || include_children
+            let id = thread["id"].as_str().unwrap_or("");
+            if self.agents.shared.is_rejected_agent_thread(id) {
+                return false;
+            }
+            !self.agents.registry.agents.contains_key(id) || include_children
         });
         if !include_children {
             return;
@@ -2518,6 +2873,7 @@ impl Router {
     }
 
     pub(super) fn agent_tick(&mut self) {
+        self.flush_held_agent_work();
         let now = Instant::now();
         let (expired, waiting) = std::mem::take(&mut self.agents.early)
             .into_iter()
@@ -2632,6 +2988,9 @@ impl Router {
     }
 
     pub(super) fn agent_backend_failed(&mut self, side: Side) {
+        self.agents
+            .held_notifications
+            .retain(|(held_side, _)| *held_side != side);
         let affected: Vec<String> = self
             .agents
             .registry
@@ -2690,11 +3049,15 @@ impl Router {
     }
 
     pub(super) fn agent_thread_deleted(&mut self, thread: &str) {
+        self.sync_shared_agents();
         self.agent_thread_unloaded(thread);
         self.agents.mailbox.on_thread_removed(thread);
         self.agents.shared.release_launch(thread);
         self.agents.shared.forget_idempotency_for_agent(thread);
         self.agents.in_flight_followups.remove(thread);
+        self.agents.emitted_spawn_started.remove(thread);
+        self.agents.owned.remove(thread);
+        self.agents.seen_revisions.remove(thread);
         self.agents.remote_turns.remove(thread);
         self.agents.snapshots.remove(thread);
         self.agents.stale_snapshots.remove(thread);
@@ -2747,6 +3110,7 @@ impl Router {
             if let Err(error) = self.agents.registry.remove(thread) {
                 note!("Cannot forget deleted agent {thread}: {error:#}");
             }
+            self.agents.shared.remove_agent(thread);
         } else {
             self.agents.shared.unregister_worktree_consumer(thread);
         }
@@ -2893,6 +3257,10 @@ impl Call {
     }
 }
 
+pub(super) fn is_agent_list_cursor(cursor: &str) -> bool {
+    cursor.starts_with(AGENT_LIST_CURSOR_PREFIX)
+}
+
 pub(super) fn shared_listing(params: &Value) -> bool {
     params["includedThreadIds"].is_array()
         || !params["parentThreadId"].is_null()
@@ -2907,7 +3275,6 @@ pub(super) fn shared_listing(params: &Value) -> bool {
 /// Page bounded ID queries and cross-harness relations after combining them,
 /// using timestamp + identity so equal timestamps work.
 pub(super) fn paginate_listing(params: &Value, result: &mut Value) -> Result<()> {
-    const PREFIX: &str = "claudex-agents-list:";
     let mut query = params.clone();
     query.as_object_mut().unwrap().remove("cursor");
     query.as_object_mut().unwrap().remove("limit");
@@ -2929,7 +3296,7 @@ pub(super) fn paginate_listing(params: &Value, result: &mut Value) -> Result<()>
     }
     if let Some(cursor) = params["cursor"].as_str() {
         let encoded = cursor
-            .strip_prefix(PREFIX)
+            .strip_prefix(AGENT_LIST_CURSOR_PREFIX)
             .context("Invalid shared child-list cursor")?;
         let cursor: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded)?)?;
         if cursor["query"] != query {
@@ -2973,7 +3340,7 @@ pub(super) fn paginate_listing(params: &Value, result: &mut Value) -> Result<()>
         data.truncate(limit);
         let last = data.last().unwrap();
         Some(format!(
-            "{PREFIX}{}",
+            "{AGENT_LIST_CURSOR_PREFIX}{}",
             URL_SAFE_NO_PAD.encode(
                 json!({"query":query,"time":sort_value(last,field),"id":list_thread(last)["id"]})
                     .to_string()
@@ -3126,5 +3493,767 @@ mod tests {
         assert_eq!(persisted.agents[&owned].status, "errored");
         assert_eq!(persisted.agents[&foreign].status, "running");
         assert_eq!(persisted.agents[&foreign].turn_id.as_deref(), Some("turn"));
+    }
+
+    fn drain_messages(rx: &mut mpsc::Receiver<Value>) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            out.push(msg);
+        }
+        out
+    }
+
+    fn full_access_snapshot(thread_id: &str, cwd: &str) -> Value {
+        json!({
+            "thread": {
+                "id": thread_id,
+                "cwd": cwd,
+                "source": "vscode",
+                "parentThreadId": null,
+                "modelProvider": "openai",
+                "ephemeral": false,
+                "createdAt": 1700000000,
+                "updatedAt": 1700000000,
+                "status": {"type": "idle"}
+            },
+            "cwd": cwd,
+            "model": "gpt-test",
+            "reasoningEffort": "medium",
+            "approvalPolicy": "on-request",
+            "approvalsReviewer": "user",
+            "activePermissionProfile": null,
+            "sandbox": {"type": "dangerFullAccess"}
+        })
+    }
+
+    #[test]
+    fn in_flight_codex_spawn_holds_raw_thread_started_and_emits_only_decorated_subagent() {
+        let (client, mut client_rx) = mpsc::channel(64);
+        let (codex, mut codex_rx) = mpsc::channel(64);
+        let mut router = Router::new(client, codex, HashMap::new(), Vec::new());
+
+        let cwd = "/tmp";
+        let parent = "parent-1";
+        let parent_turn = "turn-1";
+        let parent_snap = full_access_snapshot(parent, cwd);
+        router.remember_agent_snapshot(&parent_snap);
+        router.agent_notification(
+            Side::Codex,
+            &json!({"method": "turn/started", "params": {"threadId": parent, "turn": {"id": parent_turn}}}),
+        );
+
+        // Trigger a delegated Codex spawn via dynamic tool call.
+        router.agent_call(
+            Side::Codex,
+            parent.into(),
+            "spawn_agent".into(),
+            json!({"harness": "codex", "model": "gpt-test", "name": "worker", "message": "do work"}),
+            Reply::Dynamic {
+                side: Side::Codex,
+                id: json!("call-1"),
+            },
+        );
+        let models_req = codex_rx
+            .try_recv()
+            .expect("router should query model/list before thread/start");
+        assert_eq!(models_req["method"], "model/list");
+        router.backend_message(
+            Side::Codex,
+            json!({"id": models_req["id"], "result": {"data": [{"id": "gpt-test"}]}}),
+        );
+        let start_req = codex_rx
+            .try_recv()
+            .expect("router should send thread/start to codex");
+        assert_eq!(start_req["method"], "thread/start");
+        let start_id = start_req["id"].clone();
+
+        // Codex emits raw top-level `thread/started` BEFORE replying to `thread/start`.
+        let child = "child-codex-1";
+        let child_snap = full_access_snapshot(child, cwd);
+        router.backend_message(
+            Side::Codex,
+            json!({"method": "thread/started", "params": {"thread": child_snap["thread"]}}),
+        );
+
+        // Nothing undecorated should have been forwarded to the client yet.
+        assert!(
+            drain_messages(&mut client_rx).is_empty(),
+            "raw top-level thread/started leaked before Step::Started completed"
+        );
+
+        // Now deliver the `thread/start` response.
+        router.backend_message(Side::Codex, json!({"id": start_id, "result": child_snap}));
+
+        let emitted = drain_messages(&mut client_rx);
+        let started_events: Vec<&Value> = emitted
+            .iter()
+            .filter(|m| m["method"] == "thread/started")
+            .collect();
+        assert_eq!(
+            started_events.len(),
+            1,
+            "expected exactly one decorated thread/started, got {started_events:?}"
+        );
+        assert_eq!(started_events[0]["params"]["thread"]["id"], child);
+        assert_eq!(
+            started_events[0]["params"]["thread"]["parentThreadId"],
+            parent
+        );
+        assert_eq!(
+            started_events[0]["params"]["thread"]["source"]["subAgent"]["thread_spawn"]["parent_thread_id"],
+            parent
+        );
+    }
+
+    #[test]
+    fn in_flight_acp_and_claude_spawn_suppresses_raw_and_duplicate_thread_started() {
+        let (client, mut client_rx) = mpsc::channel(64);
+        let (codex, _codex_rx) = mpsc::channel(64);
+        let (claude_tx, mut claude_rx) = mpsc::channel(64);
+        let (acp_tx, mut acp_rx) = mpsc::channel(64);
+        let acp_config = crate::local_acp::LocalAcp {
+            executable: PathBuf::from("/opt/homebrew/bin/agy"),
+            args: vec!["acp".into()],
+            provider_id: "agy".into(),
+            provider_name: "Antigravity".into(),
+            model: "gemini-4-neon*".into(),
+            include_models: Vec::new(),
+            initialize_timeout_seconds: 60,
+            paused: false,
+        };
+        let mut facades = HashMap::new();
+        facades.insert(
+            Side::Claude,
+            Facade {
+                sender: Some(claude_tx),
+                initialized: true,
+                models: Some(vec![json!({"id": "claude-opus-4-6"})]),
+                ..Facade::default()
+            },
+        );
+        facades.insert(
+            Side::Acp(0),
+            Facade {
+                sender: Some(acp_tx),
+                initialized: true,
+                models: Some(vec![json!({"id": "gemini-4-neon-high"})]),
+                ..Facade::default()
+            },
+        );
+        let mut router = Router::new(
+            client,
+            codex,
+            facades,
+            vec![crate::local_acp::HostedAcp::local(acp_config)],
+        );
+
+        let cwd = "/tmp";
+        let parent = "parent-acp";
+        let parent_turn = "turn-acp";
+        router.remember_agent_snapshot(&full_access_snapshot(parent, cwd));
+        router.agent_notification(
+            Side::Codex,
+            &json!({"method": "turn/started", "params": {"threadId": parent, "turn": {"id": parent_turn}}}),
+        );
+
+        for (harness, model, target_side, rx, child_id, provider) in [
+            (
+                "claude",
+                "claude-opus-4-6",
+                Side::Claude,
+                &mut claude_rx,
+                "child-claude-1",
+                "anthropic",
+            ),
+            (
+                "acp",
+                "gemini-4-neon-high",
+                Side::Acp(0),
+                &mut acp_rx,
+                "child-agy-1",
+                "agy",
+            ),
+        ] {
+            router.agent_call(
+                Side::Codex,
+                parent.into(),
+                "spawn_agent".into(),
+                json!({"harness": harness, "model": model, "name": format!("worker-{harness}"), "message": "check"}),
+                Reply::Dynamic {
+                    side: Side::Codex,
+                    id: json!(format!("call-{harness}")),
+                },
+            );
+            let models_req = rx
+                .try_recv()
+                .expect("router should query model/list on target facade");
+            assert_eq!(models_req["method"], "model/list");
+            router.backend_message(
+                target_side,
+                json!({"id": models_req["id"], "result": {"data": [{"id": model}]}}),
+            );
+            let start_req = rx
+                .try_recv()
+                .expect("router should send thread/start to target facade");
+            assert_eq!(start_req["method"], "thread/start");
+            let start_id = start_req["id"].clone();
+
+            let mut snap = full_access_snapshot(child_id, cwd);
+            snap["thread"]["source"] = json!("appServer");
+            snap["thread"]["modelProvider"] = json!(provider);
+            snap["model"] = json!(model);
+
+            // Simulate server.rs returning `thread/start` response first and
+            // then emitting a raw `thread/started` notification immediately after.
+            router.backend_message(target_side, json!({"id": start_id, "result": snap}));
+            router.backend_message(
+                target_side,
+                json!({"method": "thread/started", "params": {"thread": snap["thread"]}}),
+            );
+
+            let emitted = drain_messages(&mut client_rx);
+            let started_events: Vec<&Value> = emitted
+                .iter()
+                .filter(|m| {
+                    m["method"] == "thread/started" && m["params"]["thread"]["id"] == child_id
+                })
+                .collect();
+            assert_eq!(
+                started_events.len(),
+                1,
+                "{harness} should emit exactly one decorated thread/started, got {started_events:?}"
+            );
+            assert_eq!(
+                started_events[0]["params"]["thread"]["parentThreadId"],
+                parent
+            );
+            assert_eq!(
+                started_events[0]["params"]["thread"]["source"]["subAgent"]["thread_spawn"]["parent_thread_id"],
+                parent
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_user_thread_start_flushes_immediately_while_agent_spawn_in_flight() {
+        let (client, mut client_rx) = mpsc::channel(64);
+        let (codex, mut codex_rx) = mpsc::channel(64);
+        let mut router = Router::new(client, codex, HashMap::new(), Vec::new());
+
+        // Hold an in-flight delegated Codex start (simulating another spawn in progress).
+        let _guard = router.agents.shared.begin_agent_start(PacingHarness::Codex);
+
+        // User starts a regular Codex thread while the delegated spawn is still in flight.
+        router.client_message(json!({
+            "id": 42,
+            "method": "thread/start",
+            "params": {"model": "gpt-test", "cwd": "/tmp"}
+        }));
+        let forwarded = codex_rx
+            .try_recv()
+            .expect("user thread/start should forward to codex");
+        assert_eq!(forwarded["method"], "thread/start");
+
+        // Codex sends raw `thread/started` for both the user thread and an unrelated child.
+        let user_snap = full_access_snapshot("user-thread-1", "/tmp");
+        let child_snap = full_access_snapshot("child-still-starting", "/tmp");
+        router.backend_message(
+            Side::Codex,
+            json!({"method": "thread/started", "params": {"thread": user_snap["thread"]}}),
+        );
+        router.backend_message(
+            Side::Codex,
+            json!({"method": "thread/started", "params": {"thread": child_snap["thread"]}}),
+        );
+        assert!(drain_messages(&mut client_rx).is_empty());
+
+        // Once the user's `thread/start` response returns, the user's `thread/started`
+        // flushes right before the response, while the child's stays held.
+        router.backend_message(Side::Codex, json!({"id": 42, "result": user_snap}));
+        let emitted = drain_messages(&mut client_rx);
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0]["method"], "thread/started");
+        assert_eq!(emitted[0]["params"]["thread"]["id"], "user-thread-1");
+        assert_eq!(emitted[1]["id"], 42);
+        assert_eq!(emitted[1]["result"]["thread"]["id"], "user-thread-1");
+        assert!(router.agents.has_held_work());
+    }
+
+    #[test]
+    fn peer_router_syncs_shared_agents_for_notifications_listings_and_search() {
+        let shared = SharedOrchestration::new();
+
+        // Desktop router has NO facades connected (tests Bug #2 and Bug #3 together).
+        let (desktop_client, mut desktop_client_rx) = mpsc::channel(64);
+        let (desktop_codex, mut desktop_codex_rx) = mpsc::channel(64);
+        let mut desktop = Router::new(desktop_client, desktop_codex, HashMap::new(), Vec::new());
+        desktop.agents.shared = shared.clone();
+
+        // Peer (iOS) starts a Codex subagent on the shared backend.
+        let guard = shared.begin_agent_start(PacingHarness::Codex);
+        let child_id = "peer-child-1";
+        let child_snap = full_access_snapshot(child_id, "/tmp");
+
+        // Shared codex app-server broadcasts raw `thread/started` to Desktop first.
+        desktop.backend_message(
+            Side::Codex,
+            json!({"method": "thread/started", "params": {"thread": child_snap["thread"]}}),
+        );
+        assert!(
+            drain_messages(&mut desktop_client_rx).is_empty(),
+            "desktop must hold broadcast thread/started while peer spawn is in flight"
+        );
+
+        // Peer publishes the agent and finishes its start guard.
+        let peer_agent = Agent {
+            id: child_id.into(),
+            parent: "parent-ios".into(),
+            root: "parent-ios".into(),
+            harness: Harness::Codex,
+            name: "ios-worker".into(),
+            depth: 1,
+            thread: child_snap["thread"].clone(),
+            turn_id: None,
+            status: "running".into(),
+            report: None,
+            queued: vec![],
+            spawn_parent_turn: "parent-turn-1".into(),
+            spawn_item: json!({}),
+            owner_pid: std::process::id(),
+            archived: false,
+            notify_parent: true,
+            idempotency_key: None,
+            spawn_accepted: true,
+            worktree: None,
+        };
+        shared.publish_agent(peer_agent, Some(99));
+        drop(guard);
+
+        // Desktop wakes up and flushes held work -> receives decorated subAgent event.
+        desktop.flush_held_agent_work();
+        let emitted = drain_messages(&mut desktop_client_rx);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0]["method"], "thread/started");
+        assert_eq!(emitted[0]["params"]["thread"]["id"], child_id);
+        assert_eq!(
+            emitted[0]["params"]["thread"]["parentThreadId"],
+            "parent-ios"
+        );
+        assert_eq!(
+            emitted[0]["params"]["thread"]["source"]["subAgent"]["thread_spawn"]["parent_thread_id"],
+            "parent-ios"
+        );
+
+        // Top-level `thread/list` on Desktop (even with zero facades!) must route through
+        // merge/filtering and hide the peer-spawned Codex subagent.
+        desktop.client_message(json!({
+            "id": 7,
+            "method": "thread/list",
+            "params": {"limit": 25}
+        }));
+        let list_req = desktop_codex_rx
+            .try_recv()
+            .expect("thread/list should query codex via merge");
+        assert_eq!(list_req["method"], "thread/list");
+        let list_id = list_req["id"].clone();
+        desktop.backend_message(
+            Side::Codex,
+            json!({
+                "id": list_id,
+                "result": {
+                    "data": [
+                        full_access_snapshot("regular-chat", "/tmp")["thread"],
+                        child_snap["thread"]
+                    ],
+                    "nextCursor": null
+                }
+            }),
+        );
+        let list_replies = drain_messages(&mut desktop_client_rx);
+        let list_reply = list_replies
+            .iter()
+            .find(|m| m["id"] == 7)
+            .expect("desktop should receive filtered thread/list reply");
+        let ids: Vec<&str> = list_reply["result"]["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["regular-chat"]);
+
+        // Top-level `thread/search` on Desktop must also hide the peer-spawned subagent.
+        desktop.client_message(json!({
+            "id": 8,
+            "method": "thread/search",
+            "params": {"searchTerm": "worker", "limit": 25}
+        }));
+        let search_req = desktop_codex_rx
+            .try_recv()
+            .expect("thread/search should query codex via search merge");
+        assert_eq!(search_req["method"], "thread/search");
+        let search_id = search_req["id"].clone();
+        desktop.backend_message(
+            Side::Codex,
+            json!({
+                "id": search_id,
+                "result": {
+                    "data": [
+                        full_access_snapshot("regular-chat", "/tmp")["thread"],
+                        child_snap["thread"]
+                    ],
+                    "nextCursor": null
+                }
+            }),
+        );
+        let search_replies = drain_messages(&mut desktop_client_rx);
+        let search_reply = search_replies
+            .iter()
+            .find(|m| m["id"] == 8)
+            .expect("desktop should receive filtered thread/search reply");
+        let search_ids: Vec<&str> = search_reply["result"]["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| list_thread(t)["id"].as_str())
+            .collect();
+        assert_eq!(search_ids, vec!["regular-chat"]);
+    }
+
+    #[test]
+    fn rejected_agent_spawn_drops_held_thread_started() {
+        let (client, mut client_rx) = mpsc::channel(64);
+        let (codex, mut codex_rx) = mpsc::channel(64);
+        let mut router = Router::new(client, codex, HashMap::new(), Vec::new());
+
+        let cwd = "/tmp";
+        let parent = "parent-reject";
+        router.remember_agent_snapshot(&full_access_snapshot(parent, cwd));
+        router.agent_notification(
+            Side::Codex,
+            &json!({"method": "turn/started", "params": {"threadId": parent, "turn": {"id": "turn-r"}}}),
+        );
+
+        router.agent_call(
+            Side::Codex,
+            parent.into(),
+            "spawn_agent".into(),
+            json!({"harness": "codex", "model": "gpt-test", "name": "worker", "message": "do work"}),
+            Reply::Dynamic {
+                side: Side::Codex,
+                id: json!("call-reject"),
+            },
+        );
+        let models_req = codex_rx.try_recv().unwrap();
+        assert_eq!(models_req["method"], "model/list");
+        router.backend_message(
+            Side::Codex,
+            json!({"id": models_req["id"], "result": {"data": [{"id": "gpt-test"}]}}),
+        );
+        let start_req = codex_rx.try_recv().unwrap();
+        assert_eq!(start_req["method"], "thread/start");
+        let start_id = start_req["id"].clone();
+
+        // Backend emits raw `thread/started`, then returns mismatched permissions so Step::Started rejects it.
+        let mut mismatched = full_access_snapshot("child-rejected", cwd);
+        mismatched["approvalPolicy"] = json!("never");
+        router.backend_message(
+            Side::Codex,
+            json!({"method": "thread/started", "params": {"thread": mismatched["thread"]}}),
+        );
+        router.backend_message(Side::Codex, json!({"id": start_id, "result": mismatched}));
+
+        let emitted = drain_messages(&mut client_rx);
+        assert!(
+            !emitted.iter().any(|m| m["method"] == "thread/started"),
+            "rejected child thread/started must be dropped, got {emitted:?}"
+        );
+        // The router must also delete the empty unstarted native thread so it
+        // cannot remain discoverable on disk or after restart.
+        let codex_msgs = drain_messages(&mut codex_rx);
+        assert!(
+            codex_msgs
+                .iter()
+                .any(|m| m["method"] == "thread/delete"
+                    && m["params"]["threadId"] == "child-rejected"),
+            "expected thread/delete for rejected child, got {codex_msgs:?}"
+        );
+    }
+
+    #[test]
+    fn in_flight_start_defers_list_and_search_until_resolved_and_timeout_releases_guard() {
+        let shared = SharedOrchestration::new();
+        let (client, mut client_rx) = mpsc::channel(64);
+        let (codex, mut codex_rx) = mpsc::channel(64);
+        let mut router = Router::new(client, codex, HashMap::new(), Vec::new());
+        router.agents.shared = shared.clone();
+
+        let cwd = "/tmp";
+        let parent = "parent-defer";
+        router.remember_agent_snapshot(&full_access_snapshot(parent, cwd));
+        router.agent_notification(
+            Side::Codex,
+            &json!({"method": "turn/started", "params": {"threadId": parent, "turn": {"id": "turn-d"}}}),
+        );
+        router.agent_call(
+            Side::Codex,
+            parent.into(),
+            "spawn_agent".into(),
+            json!({"harness": "codex", "model": "gpt-test", "name": "worker", "message": "do work"}),
+            Reply::Dynamic {
+                side: Side::Codex,
+                id: json!("call-defer"),
+            },
+        );
+        let models_req = codex_rx.try_recv().unwrap();
+        router.backend_message(
+            Side::Codex,
+            json!({"id": models_req["id"], "result": {"data": [{"id": "gpt-test"}]}}),
+        );
+        let start_req = codex_rx.try_recv().unwrap();
+        assert_eq!(start_req["method"], "thread/start");
+        assert!(shared.has_in_flight_agent_start(PacingHarness::Codex));
+
+        // While the delegated start is in flight, thread/list and thread/search/stream
+        // must be deferred instead of querying Codex before child registration.
+        router.client_message(json!({"id": 100, "method": "thread/list", "params": {"limit": 25}}));
+        router.client_message(json!({
+            "id": 101,
+            "method": "thread/search/stream",
+            "params": {"searchTerm": "worker", "limit": 25}
+        }));
+        assert!(
+            codex_rx.try_recv().is_err(),
+            "list/search must stay deferred while delegated thread/start is in flight"
+        );
+
+        // User thread whose `thread/start` response arrives BEFORE its `thread/started`
+        // notification must NOT have its `thread/started` held.
+        router.client_message(json!({
+            "id": 102,
+            "method": "thread/start",
+            "params": {"model": "gpt-test", "cwd": cwd}
+        }));
+        let user_start = codex_rx.try_recv().unwrap();
+        assert_eq!(user_start["method"], "thread/start");
+        let user_snap = full_access_snapshot("user-fast-reply", cwd);
+        router.backend_message(Side::Codex, json!({"id": 102, "result": user_snap}));
+        router.backend_message(
+            Side::Codex,
+            json!({"method": "thread/started", "params": {"thread": user_snap["thread"]}}),
+        );
+        let user_events = drain_messages(&mut client_rx);
+        assert!(
+            user_events.iter().any(|m| m["method"] == "thread/started"
+                && m["params"]["thread"]["id"] == "user-fast-reply"),
+            "confirmed user thread/started must not be held, got {user_events:?}"
+        );
+
+        // Simulate the delegated spawn call timing out without a backend reply:
+        // dropping the Call must immediately release `start_guard` and flush held queries.
+        for call in router.agents.pending.values_mut() {
+            call.deadline = Instant::now() - Duration::from_secs(1);
+        }
+        router.agent_tick();
+        assert!(
+            !shared.has_in_flight_agent_start(PacingHarness::Codex),
+            "timed-out spawn must immediately release in_flight_starts guard"
+        );
+        let flushed_reqs = drain_messages(&mut codex_rx);
+        assert!(flushed_reqs.iter().any(|m| m["method"] == "thread/list"));
+        assert!(
+            flushed_reqs
+                .iter()
+                .any(|m| m["method"] == "thread/search/stream")
+        );
+    }
+
+    #[test]
+    fn peer_observer_skips_duplicate_completion_and_honors_deletions_without_resurrection() {
+        let shared = SharedOrchestration::new();
+
+        let (owner_client, _owner_client_rx) = mpsc::channel(64);
+        let (owner_codex, _owner_codex_rx) = mpsc::channel(64);
+        let mut owner = Router::new(owner_client, owner_codex, HashMap::new(), Vec::new());
+        owner.agents.shared = shared.clone();
+        owner.agents.connection_id = shared.next_connection_id();
+
+        let (peer_client, _peer_client_rx) = mpsc::channel(64);
+        let (peer_codex, mut peer_codex_rx) = mpsc::channel(64);
+        let mut peer = Router::new(peer_client, peer_codex, HashMap::new(), Vec::new());
+        peer.agents.shared = shared.clone();
+        peer.agents.connection_id = shared.next_connection_id();
+
+        let child_id = "child-owned-1";
+        let agent = Agent {
+            id: child_id.into(),
+            parent: "parent-shared".into(),
+            root: "parent-shared".into(),
+            harness: Harness::Codex,
+            name: "worker".into(),
+            depth: 1,
+            thread: full_access_snapshot(child_id, "/tmp")["thread"].clone(),
+            turn_id: Some("turn-c1".into()),
+            status: "running".into(),
+            report: None,
+            queued: vec![],
+            spawn_parent_turn: "turn-p1".into(),
+            spawn_item: json!({}),
+            owner_pid: std::process::id(),
+            archived: false,
+            notify_parent: true,
+            idempotency_key: None,
+            spawn_accepted: true,
+            worktree: None,
+        };
+        owner
+            .agents
+            .registry
+            .agents
+            .insert(child_id.into(), agent.clone());
+        owner.agents.owned.insert(child_id.into());
+        owner.publish_agent_update(agent.clone(), true);
+
+        // Peer syncs the running child and has parent tracked as idle.
+        peer.sync_shared_agents();
+        peer.threads.insert("parent-shared".into(), Side::Codex);
+        assert!(peer.agents.registry.agents.contains_key(child_id));
+        assert!(!peer.agents.owned.contains(child_id));
+
+        // Peer observes `turn/completed` on the shared backend: it must NOT mark
+        // the agent completed or dispatch a duplicate parent wake.
+        peer.agent_notification(
+            Side::Codex,
+            &json!({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": child_id,
+                    "turn": {"id": "turn-c1", "status": "completed", "items": []}
+                }
+            }),
+        );
+        assert_eq!(peer.agents.registry.agents[child_id].status, "running");
+        assert!(
+            peer_codex_rx.try_recv().is_err(),
+            "peer observer must not dispatch duplicate wake turns"
+        );
+
+        // Owner marks it completed; then peer deletes it -> owner must honor deletion,
+        // and a stale publish cannot resurrect the deleted agent.
+        owner.mark_agent(child_id, "completed", Some("done".into()));
+        peer.agent_thread_deleted(child_id);
+        owner.sync_shared_agents();
+        assert!(!owner.agents.registry.agents.contains_key(child_id));
+        assert!(!owner.agents.owned.contains(child_id));
+        assert!(
+            shared
+                .publish_agent(agent, Some(owner.agents.connection_id))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn delegated_facade_resume_and_native_search_cursor_work_after_shared_sync() {
+        let shared = SharedOrchestration::new();
+        let (client, mut client_rx) = mpsc::channel(64);
+        let (codex, mut codex_rx) = mpsc::channel(64);
+        let (acp_tx, mut acp_rx) = mpsc::channel(64);
+        let acp_config = crate::local_acp::LocalAcp {
+            executable: PathBuf::from("/opt/homebrew/bin/agy"),
+            args: vec!["acp".into()],
+            provider_id: "agy".into(),
+            provider_name: "Antigravity".into(),
+            model: "gemini-4-neon*".into(),
+            include_models: Vec::new(),
+            initialize_timeout_seconds: 60,
+            paused: false,
+        };
+        let mut facades = HashMap::new();
+        facades.insert(
+            Side::Acp(0),
+            Facade {
+                sender: Some(acp_tx),
+                initialized: true,
+                models: Some(vec![json!({"id": "gemini-4-neon-high"})]),
+                ..Facade::default()
+            },
+        );
+        let mut desktop = Router::new(
+            client,
+            codex,
+            facades,
+            vec![crate::local_acp::HostedAcp::local(acp_config)],
+        );
+        desktop.agents.shared = shared.clone();
+        desktop.agents.connection_id = shared.next_connection_id();
+        desktop.request_cua_catalog();
+        let cua_status = codex_rx.try_recv().unwrap();
+        assert_eq!(cua_status["method"], "mcpServerStatus/list");
+        desktop.backend_message(
+            Side::Codex,
+            json!({"id": cua_status["id"], "result": {"data": [], "nextCursor": null}}),
+        );
+
+        // Peer spawns an ACP (`agy`) child; Desktop hasn't seen it yet.
+        let child_id = "child-agy-peer";
+        let mut child_thread = full_access_snapshot(child_id, "/tmp")["thread"].clone();
+        child_thread["modelProvider"] = json!("agy");
+        let acp_agent = Agent {
+            id: child_id.into(),
+            parent: "parent-1".into(),
+            root: "parent-1".into(),
+            harness: Harness::Acp,
+            name: "neon-worker".into(),
+            depth: 1,
+            thread: child_thread,
+            turn_id: None,
+            status: "completed".into(),
+            report: Some("ok".into()),
+            queued: vec![],
+            spawn_parent_turn: "turn-1".into(),
+            spawn_item: json!({}),
+            owner_pid: std::process::id(),
+            archived: false,
+            notify_parent: true,
+            idempotency_key: None,
+            spawn_accepted: true,
+            worktree: None,
+        };
+        shared.publish_agent(acp_agent, Some(999));
+
+        // Desktop opens the ACP child via `thread/resume` carrying Desktop's
+        // default Codex model: router must sync shared agents first, skip
+        // cross-provider model rejection, strip Desktop's model, and route to ACP.
+        desktop.client_message(json!({
+            "id": 55,
+            "method": "thread/resume",
+            "params": {"threadId": child_id, "model": "gpt-6.3-astra", "cwd": "/tmp"}
+        }));
+        let forwarded = acp_rx
+            .try_recv()
+            .expect("delegated ACP thread/resume must route to ACP without model mismatch");
+        assert_eq!(forwarded["method"], "thread/resume");
+        assert_eq!(forwarded["params"]["threadId"], child_id);
+        assert!(forwarded["params"].get("model").is_none());
+        assert!(drain_messages(&mut client_rx).is_empty());
+
+        // Zero-facade router with a known agent must accept a pre-existing raw
+        // native Codex search cursor rather than failing with invalid merged cursor.
+        let (c2, _c2_rx) = mpsc::channel(64);
+        let (codex2, mut codex2_rx) = mpsc::channel(64);
+        let mut codex_only = Router::new(c2, codex2, HashMap::new(), Vec::new());
+        codex_only.agents.shared = shared;
+        codex_only.client_message(json!({
+            "id": 56,
+            "method": "thread/search",
+            "params": {"searchTerm": "hello", "cursor": "raw-native-cursor-1", "limit": 25}
+        }));
+        let search_req = codex2_rx
+            .try_recv()
+            .expect("raw native search cursor should pass through to Codex");
+        assert_eq!(search_req["method"], "thread/search");
+        assert_eq!(search_req["params"]["cursor"], "raw-native-cursor-1");
+        assert!(is_agent_list_cursor("claudex-agents-list:abc"));
+        let _ = codex_rx.try_recv();
     }
 }
