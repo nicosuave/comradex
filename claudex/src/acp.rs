@@ -479,9 +479,9 @@ impl AcpBackend {
             desktop_calls: HashSet::new(),
             context_window: None,
         };
-        backend.tasks.push(tokio::spawn(
-            driver.run(input, incoming, bridge_rx, cancel),
-        ));
+        backend
+            .tasks
+            .push(tokio::spawn(driver.run(input, incoming, bridge_rx, cancel)));
         Ok((backend, events))
     }
 

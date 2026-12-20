@@ -1221,7 +1221,10 @@ async fn acp_parent_delegates_to_codex_claude_and_acp_children() {
     assert!(child_ids.contains(&acp_id));
 
     let read = desktop
-        .ok("thread/read", json!({"threadId": parent, "includeTurns": true}))
+        .ok(
+            "thread/read",
+            json!({"threadId": parent, "includeTurns": true}),
+        )
         .await;
     let spawn_items: Vec<_> = read["thread"]["turns"][0]["items"]
         .as_array()

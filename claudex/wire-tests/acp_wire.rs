@@ -1335,7 +1335,9 @@ async fn reactive_wakeup_handles_denied_cancelled_and_steered_turns() {
     let approval = client
         .server_request("item/commandExecution/requestApproval", &woken_id)
         .await;
-    client.answer(&approval, json!({"decision": "decline"})).await;
+    client
+        .answer(&approval, json!({"decision": "decline"}))
+        .await;
     let denied_turn = client.completed(&woken_id).await;
     assert_eq!(denied_turn["status"], "completed", "{denied_turn}");
     assert_eq!(Client::reply(&denied_turn), "woke denied choice=no");
@@ -1360,7 +1362,9 @@ async fn reactive_wakeup_handles_denied_cancelled_and_steered_turns() {
                 "input": [{"type": "text", "text": "steered after wake", "text_elements": []}]}),
         )
         .await;
-    client.answer(&approval, json!({"decision": "accept"})).await;
+    client
+        .answer(&approval, json!({"decision": "accept"}))
+        .await;
     let steered_turn = client.completed(&steered_id).await;
     assert_eq!(steered_turn["status"], "completed", "{steered_turn}");
     let reply = Client::reply(&steered_turn);
@@ -1383,7 +1387,9 @@ async fn reactive_wakeup_handles_denied_cancelled_and_steered_turns() {
     let approval = client
         .server_request("item/commandExecution/requestApproval", &cancel_id)
         .await;
-    client.answer(&approval, json!({"decision": "cancel"})).await;
+    client
+        .answer(&approval, json!({"decision": "cancel"}))
+        .await;
     let cancelled_turn = client.completed(&cancel_id).await;
     assert_eq!(cancelled_turn["status"], "interrupted", "{cancelled_turn}");
     client.close().await;

@@ -547,7 +547,10 @@ fn run_prompt(
             }
             results.push(result);
         }
-        let reply = format!("DELEGATE_RESULTS:{}", serde_json::to_string(&results).unwrap());
+        let reply = format!(
+            "DELEGATE_RESULTS:{}",
+            serde_json::to_string(&results).unwrap()
+        );
         message(agent, session_id, &reply);
         return ("end_turn", reply, usage);
     }
@@ -1165,7 +1168,11 @@ fn main() {
                         json!({"sessionUpdate": "tool_call_update", "toolCallId": "call-woke-steer",
                             "status": "completed"}),
                     );
-                    self::message(&agent, &session_id, &format!("woke before steer choice={choice}"));
+                    self::message(
+                        &agent,
+                        &session_id,
+                        &format!("woke before steer choice={choice}"),
+                    );
                     agent.update(
                         &session_id,
                         json!({"sessionUpdate": "usage_update", "used": 220, "size": 200000}),
