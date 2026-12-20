@@ -358,11 +358,12 @@ pub(super) fn mcp_result_to_dynamic(result: &Value) -> Value {
 
 fn strip_cua_dynamic_tools(tools: &mut Vec<Value>) {
     tools.retain(|tool| {
-        !(tool["type"] == "namespace" && tool["name"] == NAMESPACE)
-            && !(tool["type"] == "function"
-                && tool["name"]
-                    .as_str()
-                    .is_some_and(|name| name.starts_with("cua_repl__")))
+        let is_cua_namespace = tool["type"] == "namespace" && tool["name"] == NAMESPACE;
+        let is_cua_function = tool["type"] == "function"
+            && tool["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("cua_repl__"));
+        !(is_cua_namespace || is_cua_function)
     });
 }
 
