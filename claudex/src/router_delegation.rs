@@ -127,14 +127,14 @@ impl Router {
     }
 
     /// Codex receives a real scoped stdio MCP server; Claude uses the existing
-    /// native SDK MCP transport. Neither path replaces native same-harness tools.
+    /// native SDK MCP transport; ACP agents receive the same catalog through
+    /// their `codex_desktop` stdio MCP bridge. Neither path replaces native tools.
     pub(super) fn prepare_agent_tools(
         &mut self,
         side: Side,
         message: &mut Value,
     ) -> Result<Option<String>> {
-        if side.is_acp()
-            || !self.facades.contains_key(&Side::Claude)
+        if self.facades.is_empty()
             || !matches!(
                 message["method"].as_str(),
                 Some("thread/start" | "thread/resume")
@@ -144,7 +144,7 @@ impl Router {
         }
         let resume = message["method"] == "thread/resume";
         let params = &mut message["params"];
-        if side == Side::Claude {
+        if side != Side::Codex {
             if params["permissions"] == ":read-only"
                 || params["sandbox"] == "read-only"
                 || params["sandboxPolicy"]["type"] == "readOnly"
@@ -251,8 +251,7 @@ impl Router {
     }
 
     pub(super) fn agent_dynamic_call(&mut self, side: Side, message: &Value) -> bool {
-        if side.is_acp()
-            || message["method"] != "item/tool/call"
+        if message["method"] != "item/tool/call"
             || message["params"]["namespace"] != delegation::NAMESPACE
         {
             return false;
@@ -341,8 +340,8 @@ impl Router {
             {
                 anyhow::bail!("Delegation caller belongs to another harness");
             }
-            if side == Side::Claude && !self.claude_available() {
-                anyhow::bail!("The Claude service is reconnecting");
+            if side != Side::Codex && !self.facade_available(side) {
+                anyhow::bail!("{} is reconnecting", side.service());
             }
             Ok(())
         });
@@ -594,7 +593,7 @@ impl Router {
                             .cloned()
                         {
                             self.agent_continue(source, step, Ok(snapshot));
-                        } else if source == Side::Claude {
+                        } else if source != Side::Codex {
                             self.agent_request(
                                 source,
                                 "thread/resume",

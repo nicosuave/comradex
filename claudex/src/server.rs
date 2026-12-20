@@ -4846,7 +4846,7 @@ impl Server {
         let rpc = &request["message"];
         let request_id = message["request_id"].as_str().unwrap_or("");
         let name = rpc["params"]["name"].as_str().unwrap_or("");
-        let arguments = rpc["params"]
+        let mut arguments = rpc["params"]
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
@@ -4858,7 +4858,14 @@ impl Server {
                 .filter(|runtime| runtime.tools.contains_key(name))
         {
             let runtime = runtime.clone();
-            let (_, server, tool) = &runtime.tools[name];
+            let (spec, server, tool) = &runtime.tools[name];
+            if self.acp()
+                && spec.input_schema["properties"].get("toolSummary").is_none()
+                && let Some(map) = arguments.as_object_mut()
+                && map.get("toolSummary").is_some_and(Value::is_string)
+            {
+                map.remove("toolSummary");
+            }
             let turn_id = self.active[id].id.clone();
             let started = now_ms();
             let mut item = json!({"type":"mcpToolCall","id":protocol::id(),"server":server,"tool":tool,
@@ -4924,6 +4931,14 @@ impl Server {
         let error = if request["server_name"] != "codex_desktop" || rpc["method"] != "tools/call" {
             Some("Unsupported desktop MCP request".to_owned())
         } else if let Some(tool) = &tool {
+            // Antigravity can inject a string toolSummary into MCP tool calls.
+            if self.acp()
+                && tool.input_schema["properties"].get("toolSummary").is_none()
+                && let Some(map) = arguments.as_object_mut()
+                && map.get("toolSummary").is_some_and(Value::is_string)
+            {
+                map.remove("toolSummary");
+            }
             tool.validate_arguments(&arguments)
                 .err()
                 .map(|e| e.to_string())
@@ -5096,10 +5111,18 @@ impl Server {
         let record = &self.records[id];
         // Claude implements Full Access in its runtime. ACP sends the same
         // action back to this facade for a per-invocation decision.
+        let registered_plugin = tool
+            .strip_prefix("mcp__codex_desktop__")
+            .is_some_and(|name| {
+                self.active[id]
+                    .plugins
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.tools.contains_key(name))
+            });
         let full_access = self.acp()
             && record.settings.native_permission_mode() == "bypassPermissions"
             && tool != "AskUserQuestion"
-            && !tool.starts_with("mcp__codex_desktop__");
+            && (!tool.starts_with("mcp__codex_desktop__") || registered_plugin);
         if full_access
             || record.session_grants.iter().any(|grant| {
                 grant.permits(
@@ -5121,6 +5144,11 @@ impl Server {
         let mut questions = None;
         let generic_tool =
             !["Bash", "Write", "Edit", "MultiEdit", "AskUserQuestion"].contains(&tool);
+        let agent_name = if self.acp() {
+            protocol::provider().name.clone()
+        } else {
+            "Claude".into()
+        };
         let (method, mut params) = match tool {
             "Bash" => (
                 "item/commandExecution/requestApproval",
@@ -5128,13 +5156,13 @@ impl Server {
                 "environmentId": null, "command": input["command"], "cwd": self.records[id].settings.cwd,
                 "reason": format!("{}{}. Session approval applies only to this exact tool input in this thread and working directory.",
                     if input["dangerouslyDisableSandbox"] == true { "This command will run outside the workspace sandbox. " } else { "" },
-                    request["decision_reason"].as_str().unwrap_or("Claude requests permission to run this command")),
+                    request["decision_reason"].as_str().map(str::to_owned).unwrap_or_else(|| format!("{agent_name} requests permission to run this command"))),
                 "availableDecisions": ["accept", "acceptForSession", "decline", "cancel"]}),
             ),
             "Write" | "Edit" | "MultiEdit" => (
                 "item/fileChange/requestApproval",
                 json!({"startedAtMs": now_ms(),
-                "reason": format!("Claude requests permission for {tool}: {}. Session approval applies only to this exact tool input in this thread and working directory.", input["file_path"].as_str().unwrap_or(""))}),
+                "reason": format!("{agent_name} requests permission for {tool}: {}. Session approval applies only to this exact tool input in this thread and working directory.", input["file_path"].as_str().unwrap_or(""))}),
             ),
             "Read" if input["file_path"].as_str().is_some() => {
                 let path = record
@@ -5145,7 +5173,7 @@ impl Server {
                     "item/permissions/requestApproval",
                     json!({"startedAtMs":now_ms(),"cwd":record.settings.cwd,
                         "permissions":{"fileSystem":{"read":[path]}},
-                        "reason":"Claude requests this file read. Session approval applies only to this exact tool input in this thread and working directory."}),
+                        "reason":format!("{agent_name} requests this file read. Session approval applies only to this exact tool input in this thread and working directory.")}),
                 )
             }
             "AskUserQuestion" => {
@@ -5167,7 +5195,7 @@ impl Server {
             }
             _ => (
                 "item/tool/requestUserInput",
-                json!({"questions": [{"id": "permission", "header": "Permission", "question": format!("Allow Claude tool {tool} with input {input}?"),
+                json!({"questions": [{"id": "permission", "header": "Permission", "question": format!("Allow {agent_name} tool {tool} with input {input}?"),
                 "isOther": false, "isSecret": false, "options": [{"label": "Allow", "description": "Allow this tool call once"}, {"label": "Allow for session", "description": "Allow this exact tool input for this thread"}, {"label": "Deny", "description": "Deny this tool call"}]}],
                 "isBlocking": true, "autoResolutionMs": null}),
             ),
@@ -6059,6 +6087,16 @@ async fn run_backend(turn: BackendTurn) {
     if config.protocol == BackendProtocol::Claude {
         options.append_system_prompt = Some(format!(
             "{}\nThis session runs in Codex through the Claude facade. If Claude's auto-mode classifier denies an action, report the denial and its reason. There is no pending approval to answer for that denied call. If the user subsequently gives explicit authorization for that specific denied action (for example, 'I allow that' in direct response to the denial), retry that same action once through the normal tool and native reviewer so the new authorization is considered. Preserve its destination and scope; do not substitute another remote, tool, or encoding to evade review. User authorization is context for a fresh review, not an automatic allow or a permission-mode change. If the fresh review denies it again, report that outcome and offer 'Ask for approval' in this chat's permissions menu as the manual review path. Do not require a permissions-menu change before trying newly authorized work. Do not claim global permissions.allow edits or Full Access are required, and do not change permission settings yourself. Explicit native deny rules and managed restrictions still apply.\n",
+            options.append_system_prompt.as_deref().unwrap_or("")
+        ));
+    } else if config.protocol == BackendProtocol::Acp
+        && options
+            .dynamic_tools
+            .iter()
+            .any(|tool| tool["name"] == "claudex_agents__spawn_agent")
+    {
+        options.append_system_prompt = Some(format!(
+            "{}\nThis session runs in Codex Desktop through the Comradex router. Native internal subagents (such as invoke_subagent or swarm) do not appear as Codex Desktop child threads and cannot target Codex or Claude models. When the user asks to spawn a subagent or delegate work, prefer the codex_desktop `claudex_agents` tools (`claudex_agents__spawn_agent`, `claudex_agents__wait_agent`, `claudex_agents__list_agents`, `claudex_agents__send_message`, `claudex_agents__followup_task`, `claudex_agents__interrupt_agent`) with harness `codex`, `claude`, or `acp`. Each spawned agent becomes a visible Codex child thread; call `claudex_agents__wait_agent` to collect its result instead of shelling out to another CLI.\n",
             options.append_system_prompt.as_deref().unwrap_or("")
         ));
     }

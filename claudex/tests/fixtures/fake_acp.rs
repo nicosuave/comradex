@@ -457,6 +457,100 @@ fn run_prompt(
         message(agent, session_id, &reply);
         return ("end_turn", reply, usage);
     }
+    if let Some(actions) = command.strip_prefix("delegate:") {
+        let server = session
+            .mcp_servers
+            .first()
+            .cloned()
+            .unwrap_or_else(|| fail("no MCP server configured"));
+        if server["name"] != "codex_desktop" {
+            fail("unexpected MCP server name");
+        }
+        let mut client = McpClient::start(&server);
+        let tools = client.desktop_catalog();
+        let mut results = Vec::new();
+        let mut agents: Vec<String> = Vec::new();
+        for (index, action) in serde_json::from_str::<Vec<Value>>(actions)
+            .unwrap()
+            .into_iter()
+            .enumerate()
+        {
+            let short = action["tool"].as_str().unwrap();
+            let mcp_name = format!("claudex_agents__{short}");
+            if !tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|spec| spec["name"] == mcp_name.as_str())
+            {
+                fail(&format!("missing delegation tool {mcp_name} in {tools}"));
+            }
+            let mut arguments = action["arguments"].clone();
+            if let Some(id) = arguments["agent_id"].as_str() {
+                if id == "$agent" {
+                    arguments["agent_id"] = json!(agents.last().unwrap());
+                } else if let Some(slot) = id
+                    .strip_prefix("$agent")
+                    .and_then(|n| n.parse::<usize>().ok())
+                {
+                    arguments["agent_id"] = json!(agents[slot]);
+                }
+            }
+            let call_id = format!("call-delegate-{index}");
+            let tool_name = format!("mcp_codex_desktop_{mcp_name}");
+            // Exercise both Antigravity's toolSummary injection and null rawInput
+            // on zero-argument tools like list_agents.
+            let preview_input = if short == "list_agents" {
+                Value::Null
+            } else {
+                let mut preview = arguments.clone();
+                preview["toolSummary"] = json!(format!("Delegate {short}"));
+                preview
+            };
+            let mut call_args = arguments.clone();
+            if let Some(map) = call_args.as_object_mut() {
+                map.insert("toolSummary".into(), json!(format!("Delegate {short}")));
+            }
+            agent.update(
+                session_id,
+                tool(
+                    &call_id,
+                    "other",
+                    &tool_name,
+                    json!({"name":tool_name,"rawInput":preview_input}),
+                ),
+            );
+            let choice = permission(
+                agent,
+                session_id,
+                json!({"toolCallId":call_id,"name":tool_name,"title":tool_name,"rawInput":preview_input}),
+            );
+            if choice != "yes" {
+                fail(&format!("delegation tool permission {choice}"));
+            }
+            let response = client
+                .call(json!({"jsonrpc":"2.0","id":index + 3,"method":"tools/call",
+                    "params":{"name":mcp_name,"arguments":call_args}}))
+                .unwrap();
+            agent.update(
+                session_id,
+                json!({"sessionUpdate":"tool_call_update","toolCallId":call_id,"status":"completed"}),
+            );
+            let result = response["result"].clone();
+            if short == "spawn_agent"
+                && result["isError"] != true
+                && let Some(text) = result["content"][0]["text"].as_str()
+                && let Ok(parsed) = serde_json::from_str::<Value>(text)
+                && let Some(id) = parsed["agent_id"].as_str()
+            {
+                agents.push(id.to_owned());
+            }
+            results.push(result);
+        }
+        let reply = format!("DELEGATE_RESULTS:{}", serde_json::to_string(&results).unwrap());
+        message(agent, session_id, &reply);
+        return ("end_turn", reply, usage);
+    }
     let reply = match command.as_str() {
         "history" => {
             let full = session
@@ -750,6 +844,24 @@ fn run_prompt(
             );
             format!("fs error {}", response["error"]["code"])
         }
+        "tool-raw-output" => {
+            agent.update(
+                session_id,
+                tool(
+                    "call-search",
+                    "search",
+                    "Search docs",
+                    json!({"rawInput": {"query": "acp"}}),
+                ),
+            );
+            agent.update(
+                session_id,
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": "call-search",
+                    "status": "completed", "rawOutput": {"output": "found 3 matches"}}),
+            );
+            "searched".into()
+        }
+        "wake-after-turn" => "launched background work".into(),
         "empty-report" => return ("end_turn", String::new(), None),
         "persistent-permission" => {
             let response = agent.request(
@@ -966,6 +1078,7 @@ fn main() {
                     .cloned()
                     .unwrap_or_else(|| fail("prompt for an unknown session"));
                 agent.cancelled = false;
+                let prompt_cmd = script(&params["prompt"]);
                 let (stop, reply, usage) =
                     run_prompt(&mut agent, &session_id, &mut session, &params["prompt"]);
                 if stop == "error" {
@@ -975,12 +1088,43 @@ fn main() {
                 session.prompts.push(params["prompt"].clone());
                 session.replies.push(reply);
                 save_session(&agent.flags.store, &session_id, &session);
-                sessions.insert(session_id, session);
+                sessions.insert(session_id.clone(), session);
                 let mut response = json!({"stopReason": stop});
                 if let Some(usage) = usage {
                     response["usage"] = usage;
                 }
                 agent.respond(&id, "session/prompt", response);
+                if prompt_cmd == "wake-after-turn" {
+                    // Simulate an ACP harness (like agy) waking reactively after
+                    // a background task completes, requesting tool permission and
+                    // streaming a follow-up answer with no in-flight session/prompt.
+                    std::thread::sleep(Duration::from_millis(150));
+                    let raw = json!({"command": "echo woke"});
+                    agent.update(
+                        &session_id,
+                        json!({"sessionUpdate": "tool_call", "toolCallId": "call-woke",
+                            "title": "Run background followup", "kind": "execute",
+                            "status": "pending", "rawInput": raw}),
+                    );
+                    let choice = permission(
+                        &mut agent,
+                        &session_id,
+                        json!({"toolCallId": "call-woke", "title": "Run background followup",
+                            "kind": "execute", "rawInput": raw}),
+                    );
+                    agent.update(
+                        &session_id,
+                        json!({"sessionUpdate": "tool_call_update", "toolCallId": "call-woke",
+                            "status": if choice == "yes" { "completed" } else { "failed" },
+                            "content": [{"type": "content", "content": {"type": "text", "text": "woke"}}],
+                            "rawOutput": {"exitCode": 0}}),
+                    );
+                    self::message(&agent, &session_id, &format!("woke choice={choice}"));
+                    agent.update(
+                        &session_id,
+                        json!({"sessionUpdate": "usage_update", "used": 200, "size": 200000}),
+                    );
+                }
             }
             "session/delete" => {
                 let session_id = params["sessionId"].as_str().unwrap();

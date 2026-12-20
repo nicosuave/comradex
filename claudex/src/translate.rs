@@ -817,8 +817,15 @@ impl Translator {
             }
             _ => {
                 let mut content = vec![];
-                if !text.is_empty() {
-                    content.push(json!({"type": "inputText", "text": text}));
+                let output = if !text.is_empty() {
+                    text
+                } else if status != "inProgress" {
+                    acp_raw_output_text(&call["rawOutput"])
+                } else {
+                    String::new()
+                };
+                if !output.is_empty() {
+                    content.push(json!({"type": "inputText", "text": output}));
                 }
                 json!({"type": "dynamicToolCall", "id": id, "namespace": crate::protocol::provider().id,
                     "tool": call["title"].as_str().or(call["name"].as_str()).unwrap_or("tool"),
@@ -884,6 +891,30 @@ pub(crate) fn normalize_visualization(text: &str) -> String {
             line.to_owned()
         })
         .collect()
+}
+
+/// Fallback display text from ACP `rawOutput` when `content` blocks are absent.
+fn acp_raw_output_text(raw: &Value) -> String {
+    match raw {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Object(map) => {
+            for key in ["output", "text", "result", "content"] {
+                if let Some(text) = map.get(key).and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    return text.to_owned();
+                }
+            }
+            if map.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string_pretty(raw).unwrap_or_default()
+            }
+        }
+        Value::Array(items) if items.is_empty() => String::new(),
+        _ => serde_json::to_string_pretty(raw).unwrap_or_default(),
+    }
 }
 
 /// Displayable text of one ACP content block.

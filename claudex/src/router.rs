@@ -361,7 +361,9 @@ fn remember_permissions(settings: &mut Value, update: &Value) {
 }
 
 fn explicit_full_access(params: &Value) -> bool {
-    params["permissions"] == ":danger-full-access" || params["sandbox"] == "danger-full-access"
+    params["permissions"] == ":danger-full-access"
+        || params["sandbox"] == "danger-full-access"
+        || params["sandboxPolicy"]["type"] == "dangerFullAccess"
 }
 
 #[derive(Default)]
@@ -2607,9 +2609,9 @@ impl Router {
                 self.agents.scopes.insert(scope.clone(), thread.to_owned());
                 self.agents.attached.insert(thread.to_owned());
             }
-            if side == Side::Claude && forwarded.method == "thread/resume" {
+            if side != Side::Codex && forwarded.method == "thread/resume" {
                 self.internal_request(
-                    Side::Claude,
+                    side,
                     "claudex/delegation/attach",
                     json!({"threadId":thread}),
                     Continuation::Ignore,
@@ -2763,7 +2765,8 @@ impl Router {
             Continuation::Adopt { thread_id, turn } => {
                 let blocked = thread_id.clone();
                 match result {
-                    Ok(_) => {
+                    Ok(adopted) => {
+                        self.remember_agent_snapshot(&adopted);
                         self.fresh.remove(&thread_id);
                         self.threads.insert(thread_id.clone(), side);
                         self.facade_loaded.insert(thread_id.clone());
