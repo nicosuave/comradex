@@ -74,6 +74,27 @@ build_package_notarize() {
 build_package_notarize aarch64-apple-darwin arm64
 build_package_notarize x86_64-apple-darwin x86_64
 
+staged_app=""
+lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+cleanup_staged_app() {
+  local app="$staged_app"
+  [[ -n "$app" ]] || return 0
+  staged_app=""
+  if [[ -x "$lsregister" ]]; then
+    if [[ -e "$app/Contents/PlugIns/ComradexWidgets.appex" ]]; then
+      "$lsregister" -u "$app/Contents/PlugIns/ComradexWidgets.appex" >/dev/null 2>&1 || true
+    fi
+    "$lsregister" -u "$app" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$app"
+  if [[ -x "$lsregister" && -d "/Applications/ComradexMenu.app" ]]; then
+    "$lsregister" -f "/Applications/ComradexMenu.app" >/dev/null 2>&1 || true
+  fi
+}
+
+trap cleanup_staged_app EXIT
+
 build_package_notarize_app() {
   local app_root="$root/macos/ComradexMenu"
   local app="$app_root/ComradexMenu.app"
@@ -81,6 +102,7 @@ build_package_notarize_app() {
   local notary_zip="$artifacts/comradex-menu-${version}-notarization.zip"
   local build_number
   build_number="$(git rev-list --count HEAD)"
+  staged_app="$app"
 
   (
     cd "$app_root"
@@ -105,6 +127,7 @@ build_package_notarize_app() {
   ditto --norsrc -c -k --keepParent "$app" "$artifacts/$artifact"
   (cd "$artifacts" && shasum -a 256 "$artifact" > "$artifact.sha256")
   rm -f "$notary_zip"
+  cleanup_staged_app
 }
 
 build_package_notarize_app
