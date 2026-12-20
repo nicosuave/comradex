@@ -1229,10 +1229,10 @@ impl WakeMailbox {
     /// Ignores late errors from obsolete attempts, revalidates entries against
     /// resolved requests/delivered reports, and re-queues for bounded retry.
     pub fn on_wake_failed(&mut self, parent: &str, attempt_id: u64, now: Instant) {
-        if !self
+        if self
             .in_flight_wakes
             .get(parent)
-            .is_some_and(|w| w.attempt_id == attempt_id)
+            .is_none_or(|w| w.attempt_id != attempt_id)
         {
             return;
         }
