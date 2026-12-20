@@ -1,7 +1,7 @@
 //! Actual facade RPC transport with an independent native CLI fixture. Every
 //! native write is confined to this test's CLAUDE_CONFIG_DIR.
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Stdio, time::Duration};
+use std::{fs, io::Write, path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -122,7 +122,18 @@ fn fixture() -> tempfile::TempDir {
         fs::write(native.join(if enabled {"enabled.json"} else {"disabled.json"}),json!({"installed":[{"id":"sample@fixture","scope":"user","enabled":enabled,"installPath":plugin,"version":"1"}],"available":[]}).to_string()).unwrap();
     }
     let executable = root.join("claude");
-    fs::write(&executable,r#"#!/bin/sh
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "write-script"])
+        .arg(&executable)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"#!/bin/sh
 set -eu
 test "$1" = plugin
 printf '%s\n' "$@" >> "$CLAUDE_CONFIG_DIR/calls"
@@ -141,8 +152,9 @@ disable|enable)
   ;;
 *) exit 9 ;;
 esac
-"#).unwrap();
-    fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).unwrap();
+"#)
+        .unwrap();
+    assert!(writer.wait().unwrap().success());
     dir
 }
 fn validate(name: &str, value: &Value) {

@@ -99,16 +99,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn login_shell_profile_path_is_captured() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let shell = dir.path().join("shell");
         // A stand-in shell: prints a banner, applies a "profile", runs -c.
-        std::fs::write(
+        crate::install::write_test_executable(
             &shell,
             "#!/bin/sh\necho banner\nPATH=\"/profile/bin:$PATH\"\nshift 3\neval \"$1\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+            "755",
+        );
         let path = login_path(&shell).unwrap();
         assert!(path.to_string_lossy().starts_with("/profile/bin:"));
     }

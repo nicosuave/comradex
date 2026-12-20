@@ -1910,6 +1910,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
         file.write_all(bytes)?;
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&temp, path)?;
         Ok(())
     })();
@@ -2041,10 +2042,68 @@ fn add_authorized_key(original: &str, line: &str, public: &str) -> Result<String
     ))
 }
 
+/// Writes an executable test script in a short-lived child process so the
+/// multi-threaded test runner never holds a writable descriptor to the
+/// script's inode that a concurrent `fork()` could inherit (causing Linux
+/// `ETXTBSY` / "Text file busy" when executing it).
+#[cfg(test)]
+pub(crate) fn write_test_executable(path: &Path, content: &str, mode: &str) {
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod \"$2\" \"$1\"", "write-script"])
+        .arg(path)
+        .arg(mode)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(content.as_bytes())
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(
+        status.success(),
+        "write_test_executable failed for {}",
+        path.display()
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    /// Linux can return `ETXTBSY` ("Text file busy") when executing a file just
+    /// written in-process by `atomic_write` while a sibling test thread is
+    /// mid-`fork()` (before the child reaches `execve` and closes `O_CLOEXEC`
+    /// descriptors).
+    fn output_retrying_busy(
+        mut make_command: impl FnMut() -> std::process::Command,
+    ) -> std::process::Output {
+        const MAX_ATTEMPTS: usize = 200;
+        for attempt in 0..MAX_ATTEMPTS {
+            match make_command().output() {
+                Ok(output)
+                    if output.status.code() == Some(126)
+                        && String::from_utf8_lossy(&output.stderr).contains("Text file busy")
+                        && attempt + 1 < MAX_ATTEMPTS =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(output) => return output,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && attempt + 1 < MAX_ATTEMPTS =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("command failed: {error}"),
+            }
+        }
+        unreachable!()
+    }
 
     #[test]
     fn auth_session_preserves_saved_choices_and_explicit_overrides() {
@@ -2080,8 +2139,11 @@ mod tests {
             ),
             (padding.clone(), false),
         ] {
-            fs::write(&claude, format!("#!/bin/sh\nprintf '%s\\n' '{help}'\n")).unwrap();
-            fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+            write_test_executable(
+                &claude,
+                &format!("#!/bin/sh\nprintf '%s\\n' '{help}'\n"),
+                "755",
+            );
             assert_eq!(check_claude(&claude).await.is_ok(), supported);
         }
     }
@@ -2407,8 +2469,7 @@ mod tests {
         let codex = "/Applications/space 'quote' $(printf unsafe) `printf unsafe`/codex";
         let script = temp.path().join("router");
         let binary = temp.path().join("record arguments");
-        fs::write(&binary, "#!/bin/bash\nprintf '%s\\n' \"$@\"\n").unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        write_test_executable(&binary, "#!/bin/bash\nprintf '%s\\n' \"$@\"\n", "700");
         fs::write(
             &script,
             install.router_launcher(&binary, Path::new(codex)).unwrap(),
@@ -2442,8 +2503,11 @@ mod tests {
 
     /// A stand-in executable that prints `name`, then one argument per line.
     fn recorder(path: &Path, name: &str) {
-        fs::write(path, format!("#!/bin/sh\nprintf '%s\\n' {name} \"$@\"\n")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        write_test_executable(
+            path,
+            &format!("#!/bin/sh\nprintf '%s\\n' {name} \"$@\"\n"),
+            "700",
+        );
     }
 
     fn stdout_lines(output: &std::process::Output) -> Vec<String> {
@@ -2479,11 +2543,13 @@ mod tests {
             "--codex",
         ];
         let launch = || {
-            std::process::Command::new(install.router_codex())
-                .args(desktop)
-                .env_remove("CLAUDE_CODEX_ROUTER_CODEX")
-                .output()
-                .unwrap()
+            output_retrying_busy(|| {
+                let mut command = std::process::Command::new(install.router_codex());
+                command
+                    .args(desktop)
+                    .env_remove("CLAUDE_CODEX_ROUTER_CODEX");
+                command
+            })
         };
 
         let output = launch();
@@ -2502,16 +2568,17 @@ mod tests {
 
         // Other launcher callers name no Codex to fall back on.
         fs::remove_file(&comradex).unwrap();
-        let output = std::process::Command::new(&launcher)
-            .args([
+        let output = output_retrying_busy(|| {
+            let mut command = std::process::Command::new(&launcher);
+            command.args([
                 "--model",
                 "opus",
                 "--login-shell-path",
                 "app-server",
                 "proxy",
-            ])
-            .output()
-            .unwrap();
+            ]);
+            command
+        });
         assert_eq!(output.status.code(), Some(127));
         assert!(output.stdout.is_empty());
         assert!(
@@ -2558,10 +2625,11 @@ mod tests {
         fs::write(&launcher, &stale).unwrap();
         assert_eq!(refresh(), Some(running.clone()));
         assert_eq!(refresh(), None);
-        let output = std::process::Command::new(&launcher)
-            .args(["app-server", "space value"])
-            .output()
-            .unwrap();
+        let output = output_retrying_busy(|| {
+            let mut command = std::process::Command::new(&launcher);
+            command.args(["app-server", "space value"]);
+            command
+        });
         assert!(output.status.success());
         assert_eq!(
             stdout_lines(&output),
