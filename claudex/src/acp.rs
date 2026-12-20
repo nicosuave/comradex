@@ -90,6 +90,28 @@ const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 pub const DEFAULT_MODEL: &str = "default";
 /// The stdio MCP server name under which desktop tools reach the agent.
 const DESKTOP_SERVER: &str = "codex_desktop";
+/// Quiet settle delays for unsolicited ACP wakeups (when a background task or
+/// internal subagent finishes after `session/prompt` returned, so no RPC reply
+/// marks the end of the woken turn).
+const WOKEN_SETTLE_AFTER_TEXT: Duration = Duration::from_secs(3);
+const WOKEN_SETTLE_AFTER_USAGE: Duration = Duration::from_secs(2);
+const WOKEN_SETTLE_AFTER_ACTIVITY: Duration = Duration::from_secs(30);
+
+/// ACP updates that an idle agent can emit without starting active work.
+/// Shared by `warm::quiet` and `Driver::update` so every waking update settles.
+pub fn is_quiet_update(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        Some(
+            "available_commands_update"
+                | "current_mode_update"
+                | "config_option_update"
+                | "session_info_update"
+                | "usage_update"
+                | "user_message_chunk"
+        ) | None
+    )
+}
 
 type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, RpcFailure>>>>>;
 
@@ -110,6 +132,7 @@ impl std::error::Error for RpcFailure {}
 
 enum Incoming {
     Message(Value),
+    PromptFinished(Result<Value, RpcFailure>),
     Closed { success: bool, message: String },
 }
 
@@ -251,9 +274,11 @@ impl AcpBackend {
         });
         let cancel = CancellationToken::new();
         let alive = Arc::new(AtomicBool::new(true));
+        let prompt_id = Arc::new(AtomicI64::new(-1));
         let (incoming_tx, mut incoming) = mpsc::unbounded_channel();
         let reader = {
             let pending = connection.pending.clone();
+            let prompt_id = prompt_id.clone();
             let cancel = cancel.clone();
             let alive = alive.clone();
             tokio::spawn(async move {
@@ -299,17 +324,24 @@ impl AcpBackend {
                             let Some(id) = value["id"].as_i64() else {
                                 continue;
                             };
-                            if let Some(sender) = pending.lock().unwrap().remove(&id) {
-                                let result = match value.get("error") {
-                                    Some(error) => Err(RpcFailure {
-                                        code: error["code"].as_i64(),
-                                        message: error["message"]
-                                            .as_str()
-                                            .unwrap_or("ACP request failed")
-                                            .to_owned(),
-                                    }),
-                                    None => Ok(value["result"].clone()),
-                                };
+                            let result = match value.get("error") {
+                                Some(error) => Err(RpcFailure {
+                                    code: error["code"].as_i64(),
+                                    message: error["message"]
+                                        .as_str()
+                                        .unwrap_or("ACP request failed")
+                                        .to_owned(),
+                                }),
+                                None => Ok(value["result"].clone()),
+                            };
+                            if prompt_id
+                                .compare_exchange(id, -1, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                            {
+                                if incoming_tx.send(Incoming::PromptFinished(result)).is_err() {
+                                    return Ok(());
+                                }
+                            } else if let Some(sender) = pending.lock().unwrap().remove(&id) {
                                 let _ = sender.send(result);
                             }
                         } else if value.get("method").is_some()
@@ -422,7 +454,6 @@ impl AcpBackend {
         if let Some(bridge) = &backend.bridge {
             bridge.calls.set(bridge_calls).expect("new ACP bridge");
         }
-        let (prompt_tx, prompt_rx) = mpsc::channel(1);
         let driver = Driver {
             connection,
             session_id: backend.session_id.clone(),
@@ -431,12 +462,15 @@ impl AcpBackend {
             instructions: session.instructions,
             queue: VecDeque::new(),
             running: false,
-            prompts: prompt_tx,
+            woken: false,
+            woken_idle_deadline: None,
+            prompt_id,
             cancelled: false,
             permissions: HashMap::new(),
             mcp_routes: HashMap::new(),
             mcp_serial: 0,
             tool_state: HashMap::new(),
+            active_tools: HashSet::new(),
             desktop_tool_names: options
                 .dynamic_tools
                 .iter()
@@ -445,9 +479,9 @@ impl AcpBackend {
             desktop_calls: HashSet::new(),
             context_window: None,
         };
-        backend.tasks.push(tokio::spawn(
-            driver.run(input, incoming, bridge_rx, prompt_rx, cancel),
-        ));
+        backend
+            .tasks
+            .push(tokio::spawn(driver.run(input, incoming, bridge_rx, cancel)));
         Ok((backend, events))
     }
 
@@ -828,6 +862,7 @@ fn instructions(options: &SessionOptions) -> Option<String> {
 
 struct PermissionRequest {
     id: Value,
+    call_id: String,
     options: Vec<Value>,
 }
 
@@ -843,38 +878,79 @@ struct Driver {
     events: mpsc::Sender<BackendEvent>,
     prompt_capabilities: Value,
     instructions: Option<String>,
-    /// Steering input received while a prompt runs, sent as the next prompt.
+    /// Steering input received while a prompt or reactive wakeup runs, sent next.
     queue: VecDeque<Value>,
-    /// Whether a session/prompt request is in flight; its result arrives on `prompts`.
+    /// Whether a session/prompt request is in flight; its result arrives on `incoming`.
     running: bool,
-    prompts: mpsc::Sender<Result<Value, RpcFailure>>,
+    /// Whether the agent woke up on its own without an in-flight session/prompt.
+    woken: bool,
+    /// When a woken turn with no active tools, approvals, or MCP calls settles.
+    woken_idle_deadline: Option<tokio::time::Instant>,
+    /// JSON-RPC id of the in-flight `session/prompt`, shared with the stdout reader
+    /// so prompt completion stays strictly ordered with `session/update` frames.
+    prompt_id: Arc<AtomicI64>,
     cancelled: bool,
     permissions: HashMap<String, PermissionRequest>,
     mcp_routes: HashMap<String, (mpsc::Sender<Value>, Value)>,
     mcp_serial: u64,
     tool_state: HashMap<String, Value>,
+    active_tools: HashSet<String>,
     desktop_tool_names: Vec<String>,
     desktop_calls: HashSet<String>,
     context_window: Option<u64>,
 }
 
 impl Driver {
+    fn arm_woken_deadline(&mut self, delay: Duration) {
+        if self.woken
+            && !self.running
+            && self.active_tools.is_empty()
+            && self.permissions.is_empty()
+            && self.mcp_routes.is_empty()
+        {
+            self.woken_idle_deadline = Some(tokio::time::Instant::now() + delay);
+        } else {
+            self.woken_idle_deadline = None;
+        }
+    }
+
+    async fn finish_woken(&mut self) -> Result<()> {
+        self.woken_idle_deadline = None;
+        if !self.woken
+            || self.running
+            || !self.active_tools.is_empty()
+            || !self.permissions.is_empty()
+            || !self.mcp_routes.is_empty()
+        {
+            return Ok(());
+        }
+        self.woken = false;
+        if let Some(next) = self.queue.pop_front() {
+            return self.start_prompt(next).await;
+        }
+        self.emit(result_frame(false, None, None, self.context_window))
+            .await
+    }
+
     async fn run(
         mut self,
         mut input: mpsc::Receiver<Value>,
         mut incoming: mpsc::UnboundedReceiver<Incoming>,
         mut bridge: mpsc::Receiver<BridgeCall>,
-        mut prompts: mpsc::Receiver<Result<Value, RpcFailure>>,
         cancel: CancellationToken,
     ) {
         loop {
-            // Biased: the reader queues an agent's updates before it resolves the
-            // prompt they belong to, so draining them first keeps their order.
+            // Biased: drain wire-ordered agent frames (updates and prompt
+            // completions) before client frames or timers.
             let outcome: Result<bool> = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
                 message = incoming.recv() => match message {
                     Some(Incoming::Message(message)) => self.agent_message(message).await.map(|_| true),
+                    Some(Incoming::PromptFinished(done)) => {
+                        self.running = false;
+                        self.prompt_finished(done).await
+                    }
                     Some(Incoming::Closed { success, message }) => {
                         let _ = self.events.send(BackendEvent::Exited { success, message }).await;
                         return;
@@ -887,10 +963,12 @@ impl Driver {
                 },
                 // Without a bridge the channel is closed; the pattern disables the branch.
                 Some(call) = bridge.recv() => self.bridge_call(call).await.map(|_| true),
-                Some(done) = prompts.recv() => {
-                    self.running = false;
-                    self.prompt_finished(done).await
-                }
+                _ = async {
+                    match self.woken_idle_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => self.finish_woken().await.map(|_| true),
             };
             match outcome {
                 Ok(true) => {}
@@ -920,7 +998,7 @@ impl Driver {
     async fn frame(&mut self, frame: Value) -> Result<()> {
         match frame["type"].as_str() {
             Some("user") => {
-                if self.running {
+                if self.running || self.woken {
                     self.queue.push_back(frame);
                     Ok(())
                 } else {
@@ -940,6 +1018,7 @@ impl Driver {
                     };
                     // The bridge connection may have closed after a turn ended.
                     let _ = reply.send(message).await;
+                    self.arm_woken_deadline(WOKEN_SETTLE_AFTER_ACTIVITY);
                     Ok(())
                 } else {
                     Ok(())
@@ -969,15 +1048,32 @@ impl Driver {
         self.emit(json!({"type":"user","isReplay":true,"uuid":frame["uuid"],
             "parent_tool_use_id":null,"message":{"role":"user","content":[]}}))
             .await?;
-        let connection = self.connection.clone();
-        let prompts = self.prompts.clone();
+        let id = self.connection.next_id.fetch_add(1, Ordering::Relaxed);
         let params = json!({"sessionId":self.session_id,"prompt":prompt});
-        tokio::spawn(async move {
-            let _ = prompts
-                .send(connection.request("session/prompt", params).await)
+        self.prompt_id.store(id, Ordering::Release);
+        if let Err(error) = self
+            .connection
+            .write(json!({"id":id,"method":"session/prompt","params":params}))
+            .await
+        {
+            self.prompt_id.store(-1, Ordering::Release);
+            self.queue.clear();
+            self.active_tools.clear();
+            self.woken = false;
+            self.woken_idle_deadline = None;
+            let interrupted = std::mem::take(&mut self.cancelled);
+            return self
+                .emit(result_frame(
+                    interrupted,
+                    Some(&format!("ACP session/prompt failed: {error:#}")),
+                    None,
+                    self.context_window,
+                ))
                 .await;
-        });
+        }
         self.running = true;
+        self.woken = false;
+        self.woken_idle_deadline = None;
         Ok(())
     }
 
@@ -993,6 +1089,9 @@ impl Driver {
                     return Ok(true);
                 }
                 self.queue.clear();
+                self.active_tools.clear();
+                self.woken = false;
+                self.woken_idle_deadline = None;
                 let error = match stop {
                     "end_turn" => None,
                     "cancelled" => Some("The agent cancelled the turn".to_owned()),
@@ -1016,6 +1115,9 @@ impl Driver {
             }
             Err(error) => {
                 self.queue.clear();
+                self.active_tools.clear();
+                self.woken = false;
+                self.woken_idle_deadline = None;
                 let interrupted = std::mem::take(&mut self.cancelled);
                 self.emit(result_frame(
                     interrupted,
@@ -1031,6 +1133,7 @@ impl Driver {
 
     async fn interrupt(&mut self) -> Result<()> {
         self.queue.clear();
+        self.woken_idle_deadline = None;
         // The client must answer outstanding permission requests as cancelled.
         for (_, request) in self.permissions.drain() {
             let _ = self
@@ -1039,9 +1142,25 @@ impl Driver {
                 .await;
         }
         if !self.running {
-            return self
-                .emit(result_frame(true, None, None, self.context_window))
-                .await;
+            let was_woken = std::mem::take(&mut self.woken);
+            self.active_tools.clear();
+            let mut result = if was_woken {
+                self.cancelled = true;
+                let _ = self
+                    .connection
+                    .notify("session/cancel", json!({"sessionId":self.session_id}))
+                    .await;
+                result_frame(
+                    true,
+                    Some("The agent cancelled the turn"),
+                    None,
+                    self.context_window,
+                )
+            } else {
+                result_frame(true, None, None, self.context_window)
+            };
+            result["acp_stop_reason"] = json!("cancelled");
+            return self.emit(result).await;
         }
         self.cancelled = true;
         self.connection
@@ -1080,7 +1199,10 @@ impl Driver {
                     .find(|(_, request)| request.id == *id)
                     .map(|(key, _)| key.clone());
                 if let Some(key) = key {
-                    self.permissions.remove(&key);
+                    if let Some(request) = self.permissions.remove(&key) {
+                        self.active_tools.remove(&request.call_id);
+                    }
+                    self.arm_woken_deadline(WOKEN_SETTLE_AFTER_ACTIVITY);
                     self.emit(json!({"type":"control_cancel_request","request_id":key}))
                         .await?;
                 }
@@ -1091,7 +1213,8 @@ impl Driver {
     }
 
     async fn update(&mut self, mut update: Value) -> Result<()> {
-        match update["sessionUpdate"].as_str() {
+        let kind = update["sessionUpdate"].as_str().map(str::to_owned);
+        match kind.as_deref() {
             // Echoes of the client's own prompt; the facade records input itself.
             Some("user_message_chunk") | None => return Ok(()),
             Some("usage_update") => {
@@ -1110,19 +1233,54 @@ impl Driver {
                 if self.desktop_calls.contains(&id) {
                     // The server owns the lifecycle of bridged desktop tools.
                     update["desktopTool"] = json!(true);
+                    self.active_tools.remove(&id);
+                } else if !id.is_empty() {
+                    if matches!(state["status"].as_str(), Some("completed" | "failed")) {
+                        self.active_tools.remove(&id);
+                    } else {
+                        self.active_tools.insert(id);
+                    }
                 }
             }
             _ => {}
+        }
+        if !self.running && !self.cancelled {
+            if !is_quiet_update(kind.as_deref()) {
+                self.woken = true;
+            }
+            if self.woken {
+                match kind.as_deref() {
+                    Some(
+                        "agent_message_chunk"
+                        | "compaction_summary_chunk"
+                        | "notice"
+                        | "compaction_update",
+                    ) => {
+                        self.arm_woken_deadline(WOKEN_SETTLE_AFTER_TEXT);
+                    }
+                    Some("usage_update") => {
+                        self.arm_woken_deadline(WOKEN_SETTLE_AFTER_USAGE);
+                    }
+                    _ if !is_quiet_update(kind.as_deref()) => {
+                        self.arm_woken_deadline(WOKEN_SETTLE_AFTER_ACTIVITY);
+                    }
+                    _ => {}
+                }
+            }
         }
         self.emit(json!({"type":"acp","update":update})).await
     }
 
     async fn permission(&mut self, id: Value, params: &Value) -> Result<()> {
-        if !self.running || params["sessionId"] != self.session_id.as_str() {
+        if self.cancelled || params["sessionId"] != self.session_id.as_str() {
             return self
                 .connection
                 .respond(&id, json!({"outcome":{"outcome":"cancelled"}}))
                 .await;
+        }
+        if !self.running {
+            self.woken = true;
+            self.woken_idle_deadline = None;
         }
         let call = &params["toolCall"];
         let call_id = call["toolCallId"].as_str().unwrap_or("").to_owned();
@@ -1146,9 +1304,11 @@ impl Driver {
             key.clone(),
             PermissionRequest {
                 id,
+                call_id: call_id.clone(),
                 options: params["options"].as_array().cloned().unwrap_or_default(),
             },
         );
+        self.woken_idle_deadline = None;
         self.emit(json!({"type":"control_request","request_id":key,"request":{
             "subtype":"can_use_tool","tool_name":tool,"input":input,"tool_use_id":call_id,
             "acp_tool_name":state["name"],"decision_reason":state["title"]}}))
@@ -1180,6 +1340,11 @@ impl Driver {
         } else {
             pick(&["reject_once", "reject_always"])
         };
+        if !allowed || choice.is_none() {
+            // A rejected or cancelled permission never executes; do not let its
+            // synthesized pending tool keep a woken turn open indefinitely.
+            self.active_tools.remove(&request.call_id);
+        }
         let outcome = match choice {
             Some(option) => json!({"outcome":"selected","optionId":option}),
             None => json!({"outcome":"cancelled"}),
@@ -1189,11 +1354,17 @@ impl Driver {
             .await?;
         if !allowed && data["interrupt"] == true {
             self.interrupt().await?;
+        } else {
+            self.arm_woken_deadline(WOKEN_SETTLE_AFTER_ACTIVITY);
         }
         Ok(())
     }
 
     async fn bridge_call(&mut self, call: BridgeCall) -> Result<()> {
+        if !self.running {
+            self.woken = true;
+            self.woken_idle_deadline = None;
+        }
         self.mcp_serial += 1;
         let key = format!("acp-mcp-{}", self.mcp_serial);
         self.mcp_routes
@@ -1319,12 +1490,14 @@ pub fn call_path(call: &Value) -> Option<&str> {
 /// The Claude-style tool name and input whose approval UI fits this call.
 fn permission_subject(call: &Value, desktop_names: &[String]) -> (String, Value) {
     if let Some(name) = desktop_tool(call, desktop_names)
-        && call["rawInput"].is_object()
+        && (call["rawInput"].is_object() || call["rawInput"].is_null())
     {
-        return (
-            format!("mcp__{DESKTOP_SERVER}__{name}"),
-            call["rawInput"].clone(),
-        );
+        let input = if call["rawInput"].is_object() {
+            call["rawInput"].clone()
+        } else {
+            json!({})
+        };
+        return (format!("mcp__{DESKTOP_SERVER}__{name}"), input);
     }
     match call["kind"].as_str() {
         Some("execute") => ("Bash".into(), json!({"command":command_text(call)})),
@@ -1551,6 +1724,11 @@ mod tests {
         assert_eq!(
             permission_subject(&desktop, &names),
             ("mcp__codex_desktop__lookup".into(), json!({"id":1}))
+        );
+        let zero_arg = json!({"kind":"other","name":"mcp_codex_desktop_lookup","rawInput":null});
+        assert_eq!(
+            permission_subject(&zero_arg, &names),
+            ("mcp__codex_desktop__lookup".into(), json!({}))
         );
         let gemini = json!({"title":"lookup (codex_desktop MCP Server)","rawInput":{"id":2}});
         assert_eq!(desktop_tool(&gemini, &names).as_deref(), Some("lookup"));

@@ -1153,6 +1153,199 @@ async fn delegated_acp_reports_tool_results_and_missing_replies() {
 }
 
 #[tokio::test]
+async fn acp_parent_delegates_to_codex_claude_and_acp_children() {
+    let facade = Facade::start_with_acp(|root| Facade::fake_acp(root, "agy")).await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+
+    // Direct ACP start with sandboxPolicy: dangerFullAccess (as well as adopted
+    // prewarmed chats) receives claudex_agents and can delegate to every harness.
+    let parent = desktop
+        .thread(json!({"model":"fake-b","cwd":facade._state.path(),
+            "sandboxPolicy":{"type":"dangerFullAccess"},
+            "approvalPolicy":"never","approvalsReviewer":"user"}))
+        .await;
+    let prompt = format!(
+        "delegate:{}",
+        json!([
+            {"tool":"spawn_agent","arguments":{"harness":"codex","model":"gpt-fake","name":"Codex child","message":"from acp"}},
+            {"tool":"spawn_agent","arguments":{"harness":"claude","model":"opus","name":"Claude child","message":"from acp"}},
+            {"tool":"spawn_agent","arguments":{"harness":"acp","model":"fake-a","name":"ACP child","message":"history"}},
+            {"tool":"list_agents","arguments":{}},
+            {"tool":"wait_agent","arguments":{"agent_id":"$agent0","timeout_ms":10000}},
+            {"tool":"wait_agent","arguments":{"agent_id":"$agent1","timeout_ms":10000}},
+            {"tool":"wait_agent","arguments":{"agent_id":"$agent2","timeout_ms":10000}}
+        ])
+    );
+    desktop.turn(&parent, "fake-b", &prompt).await;
+    let completed = desktop.completed(&parent).await;
+    assert_eq!(
+        completed["params"]["turn"]["status"], "completed",
+        "{completed}"
+    );
+    let reply_text = completed["params"]["turn"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "agentMessage")
+        .and_then(|item| item["text"].as_str())
+        .unwrap();
+    let results: Vec<Value> =
+        serde_json::from_str(reply_text.strip_prefix("DELEGATE_RESULTS:").unwrap()).unwrap();
+    for entry in &results {
+        assert_ne!(entry["isError"], true, "{entry}");
+    }
+    let codex_id = result(&results[0])["agent_id"].as_str().unwrap().to_owned();
+    let claude_id = result(&results[1])["agent_id"].as_str().unwrap().to_owned();
+    let acp_id = result(&results[2])["agent_id"].as_str().unwrap().to_owned();
+    let listed = result(&results[3])["agents"].as_array().unwrap().len();
+    assert_eq!(listed, 3);
+    assert_eq!(result(&results[4])["status"], "completed");
+    assert_eq!(result(&results[5])["status"], "completed");
+    assert_eq!(result(&results[6])["status"], "completed");
+    assert!(
+        result(&results[6])["report"]
+            .as_str()
+            .unwrap()
+            .contains("model=fake-a"),
+        "{}",
+        results[6]
+    );
+
+    let children = desktop
+        .ok("thread/list", json!({"parentThreadId": parent}))
+        .await;
+    let child_ids = ids(&children);
+    assert_eq!(child_ids.len(), 3, "{children}");
+    assert!(child_ids.contains(&codex_id));
+    assert!(child_ids.contains(&claude_id));
+    assert!(child_ids.contains(&acp_id));
+
+    let read = desktop
+        .ok(
+            "thread/read",
+            json!({"threadId": parent, "includeTurns": true}),
+        )
+        .await;
+    let spawn_items: Vec<_> = read["thread"]["turns"][0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "collabAgentToolCall" && item["tool"] == "spawnAgent")
+        .collect();
+    assert_eq!(spawn_items.len(), 3, "{read}");
+
+    // An older ACP thread saved directly without delegation tools receives
+    // claudex_agents when resumed through the router.
+    let acp_socket = claude_codex_server::local_acp::LocalAcp::socket(facade._state.path());
+    let stream = tokio::net::UnixStream::connect(&acp_socket).await.unwrap();
+    let (mut socket, _) = tokio_tungstenite::client_async("ws://localhost/", stream)
+        .await
+        .unwrap();
+    async fn direct_rpc(
+        socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+        id: i64,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        use tokio_tungstenite::tungstenite::Message;
+        socket
+            .send(Message::Text(
+                json!({"id":id,"method":method,"params":params})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        loop {
+            let msg = tokio::time::timeout(DEADLINE, socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Message::Text(text) = msg else { continue };
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["id"] == id {
+                assert!(value.get("error").is_none(), "{value}");
+                return value["result"].clone();
+            }
+        }
+    }
+    direct_rpc(
+        &mut socket,
+        1,
+        "initialize",
+        json!({"clientInfo":{"name":"legacy","version":"1"},"capabilities":{"experimentalApi":true}}),
+    )
+    .await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"method":"initialized"}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let legacy = direct_rpc(
+        &mut socket,
+        2,
+        "thread/start",
+        json!({"model":"fake-b","cwd":facade._state.path(),"sandbox":"danger-full-access",
+            "approvalPolicy":"never","approvalsReviewer":"user"}),
+    )
+    .await["thread"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Run an initial turn directly on the ACP facade so this is a genuinely
+    // existing ACP session before the router touches it.
+    direct_rpc(
+        &mut socket,
+        3,
+        "turn/start",
+        json!({"threadId":legacy,"input":[{"type":"text","text":"initial legacy turn","text_elements":[]}]}),
+    )
+    .await;
+    loop {
+        use tokio_tungstenite::tungstenite::Message;
+        let msg = tokio::time::timeout(DEADLINE, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Text(text) = msg else { continue };
+        let value: Value = serde_json::from_str(&text).unwrap();
+        if value["method"] == "turn/completed" && value["params"]["threadId"] == legacy {
+            assert_eq!(value["params"]["turn"]["status"], "completed", "{value}");
+            break;
+        }
+    }
+    let _ = socket.close(None).await;
+    // Implicit resume (sending turn/start directly through the router without
+    // a prior thread/resume) must attach claudex_agents before the turn starts.
+    let legacy_prompt = format!(
+        "delegate:{}",
+        json!([
+            {"tool":"spawn_agent","arguments":{"harness":"codex","model":"gpt-fake","message":"from legacy acp"}},
+            {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10000}}
+        ])
+    );
+    desktop.turn(&legacy, "fake-b", &legacy_prompt).await;
+    let legacy_done = desktop.completed(&legacy).await;
+    assert_eq!(
+        legacy_done["params"]["turn"]["status"], "completed",
+        "{legacy_done}"
+    );
+    let legacy_reply = legacy_done["params"]["turn"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "agentMessage")
+        .and_then(|item| item["text"].as_str())
+        .unwrap();
+    let legacy_results: Vec<Value> =
+        serde_json::from_str(legacy_reply.strip_prefix("DELEGATE_RESULTS:").unwrap()).unwrap();
+    assert_eq!(result(&legacy_results[1])["status"], "completed");
+}
+
+#[tokio::test]
 #[ignore = "requires CLAUDEX_NATIVE_AGY pointing to a signed-in Antigravity CLI and uses a Neon turn"]
 async fn live_neon_delegation_reads_git_head() {
     let facade = Facade::start_with_acp(|_| claude_codex_server::local_acp::LocalAcp {

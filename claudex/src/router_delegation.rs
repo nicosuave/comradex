@@ -69,6 +69,11 @@ pub(super) enum Step {
         child: String,
         scope: Option<String>,
     },
+    FollowupSnapshot {
+        call: String,
+        child: String,
+        agent_side: Side,
+    },
     Recovered {
         child: String,
     },
@@ -127,14 +132,14 @@ impl Router {
     }
 
     /// Codex receives a real scoped stdio MCP server; Claude uses the existing
-    /// native SDK MCP transport. Neither path replaces native same-harness tools.
+    /// native SDK MCP transport; ACP agents receive the same catalog through
+    /// their `codex_desktop` stdio MCP bridge. Neither path replaces native tools.
     pub(super) fn prepare_agent_tools(
         &mut self,
         side: Side,
         message: &mut Value,
     ) -> Result<Option<String>> {
-        if side.is_acp()
-            || !self.facades.contains_key(&Side::Claude)
+        if self.facades.is_empty()
             || !matches!(
                 message["method"].as_str(),
                 Some("thread/start" | "thread/resume")
@@ -144,7 +149,7 @@ impl Router {
         }
         let resume = message["method"] == "thread/resume";
         let params = &mut message["params"];
-        if side == Side::Claude {
+        if side != Side::Codex {
             if params["permissions"] == ":read-only"
                 || params["sandbox"] == "read-only"
                 || params["sandboxPolicy"]["type"] == "readOnly"
@@ -251,8 +256,7 @@ impl Router {
     }
 
     pub(super) fn agent_dynamic_call(&mut self, side: Side, message: &Value) -> bool {
-        if side.is_acp()
-            || message["method"] != "item/tool/call"
+        if message["method"] != "item/tool/call"
             || message["params"]["namespace"] != delegation::NAMESPACE
         {
             return false;
@@ -341,8 +345,8 @@ impl Router {
             {
                 anyhow::bail!("Delegation caller belongs to another harness");
             }
-            if side == Side::Claude && !self.claude_available() {
-                anyhow::bail!("The Claude service is reconnecting");
+            if side != Side::Codex && !self.facade_available(side) {
+                anyhow::bail!("{} is reconnecting", side.service());
             }
             Ok(())
         });
@@ -516,25 +520,47 @@ impl Router {
                 },
             );
         } else {
-            let mut message = json!({"method":"thread/resume","params":{"threadId":agent.id}});
-            let scope = match self.prepare_agent_tools(agent_side, &mut message) {
-                Ok(scope) => scope,
-                Err(error) => {
-                    self.finish_agent_call(&id, Err(error.to_string()));
-                    return;
+            let parent_confirmed = self.agents.snapshots.contains_key(&parent)
+                && !self.agents.stale_snapshots.contains(&parent);
+            if !parent_confirmed {
+                if side != Side::Codex {
+                    self.agent_request(
+                        side,
+                        "thread/resume",
+                        json!({"threadId":parent,"excludeTurns":true}),
+                        Step::FollowupSnapshot {
+                            call: id,
+                            child: agent.id,
+                            agent_side,
+                        },
+                    );
+                } else {
+                    self.finish_agent_call(
+                        &id,
+                        Err("The native server has not confirmed the parent's current permissions; refresh its settings between turns before delegating".into()),
+                    );
                 }
-            };
-            self.agent_request(
-                agent_side,
-                "thread/resume",
-                message["params"].clone(),
-                Step::Resumed {
-                    call: id,
-                    child: agent.id,
-                    scope,
-                },
-            );
+                return;
+            }
+            self.resume_child_for_followup(id, agent.id, agent_side);
         }
+    }
+
+    fn resume_child_for_followup(&mut self, call: String, child: String, agent_side: Side) {
+        let mut message = json!({"method":"thread/resume","params":{"threadId":child}});
+        let scope = match self.prepare_agent_tools(agent_side, &mut message) {
+            Ok(scope) => scope,
+            Err(error) => {
+                self.finish_agent_call(&call, Err(error.to_string()));
+                return;
+            }
+        };
+        self.agent_request(
+            agent_side,
+            "thread/resume",
+            message["params"].clone(),
+            Step::Resumed { call, child, scope },
+        );
     }
 
     pub(super) fn agent_continue(&mut self, side: Side, step: Step, result: Result<Value, Value>) {
@@ -594,7 +620,7 @@ impl Router {
                             .cloned()
                         {
                             self.agent_continue(source, step, Ok(snapshot));
-                        } else if source == Side::Claude {
+                        } else if source != Side::Codex {
                             self.agent_request(
                                 source,
                                 "thread/resume",
@@ -734,9 +760,22 @@ impl Router {
                     }
                 };
                 let Some(thread) = snapshot["thread"]["id"].as_str() else {
+                    if let Some(scope) = scope {
+                        self.agents.bridges.remove(&scope);
+                    }
                     self.finish_agent_call(&call, Err("Native spawn returned no thread id".into()));
                     return;
                 };
+                if delegation::permissions(&snapshot).ok().as_ref() != Some(&expected) {
+                    if let Some(scope) = scope {
+                        self.agents.bridges.remove(&scope);
+                    }
+                    self.finish_agent_call(
+                        &call,
+                        Err("Native child settings differ from the parent's effective permissions; no task was submitted".into()),
+                    );
+                    return;
+                }
                 agent.id = thread.to_owned();
                 agent.thread = snapshot["thread"].clone();
                 agent.spawn_item = json!({"type":"collabAgentToolCall","id":call,"tool":"spawnAgent","status":"completed",
@@ -764,12 +803,6 @@ impl Router {
                     json!({"threadId":child,"name":self.agents.registry.agents[&child].name}),
                     Continuation::Ignore,
                 );
-                if delegation::permissions(&snapshot).ok().as_ref() != Some(&expected) {
-                    let failure = "Native child settings differ from the parent's effective permissions; no task was submitted";
-                    self.mark_agent(&child, "errored", Some(failure.into()));
-                    self.finish_agent_call(&call, Err(failure.into()));
-                    return;
-                }
                 let Some(pending) = self.agents.pending.get_mut(&call) else {
                     self.mark_agent(
                         &child,
@@ -821,14 +854,71 @@ impl Router {
                     self.finish_agent_call(&call, Err(error));
                 }
             },
+            Step::FollowupSnapshot {
+                call,
+                child,
+                agent_side,
+            } => {
+                if !self.agents.pending.contains_key(&call) {
+                    return;
+                }
+                match result {
+                    Ok(snapshot) => {
+                        self.remember_agent_snapshot(&snapshot);
+                        self.resume_child_for_followup(call, child, agent_side);
+                    }
+                    Err(error) => self.finish_agent_call(&call, Err(error)),
+                }
+            }
             Step::Resumed { call, child, scope } => {
+                let Some(parent) = self
+                    .agents
+                    .pending
+                    .get(&call)
+                    .map(|pending| pending.parent.clone())
+                else {
+                    if let Some(scope) = scope {
+                        self.agents.bridges.remove(&scope);
+                    }
+                    return;
+                };
+                let snapshot = match result {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        if let Some(scope) = scope {
+                            self.agents.bridges.remove(&scope);
+                        }
+                        self.finish_agent_call(&call, Err(error));
+                        return;
+                    }
+                };
+                let parent_snapshot = self
+                    .agents
+                    .snapshots
+                    .get(&parent)
+                    .filter(|_| !self.agents.stale_snapshots.contains(&parent));
+                let matched = matches!(
+                    (
+                        delegation::permissions(&snapshot),
+                        parent_snapshot.map(delegation::permissions),
+                    ),
+                    (Ok(child_perms), Some(Ok(parent_perms))) if child_perms == parent_perms
+                );
+                if !matched {
+                    if let Some(scope) = scope {
+                        self.agents.bridges.remove(&scope);
+                    }
+                    let message = if parent_snapshot.is_none() {
+                        "The native server has not confirmed the parent's current permissions; refresh its settings between turns before delegating"
+                    } else {
+                        "Native child settings differ from the parent's effective permissions; follow-up was not submitted"
+                    };
+                    self.finish_agent_call(&call, Err(message.into()));
+                    return;
+                }
                 let Some(pending) = self.agents.pending.get_mut(&call) else {
                     return;
                 };
-                if let Err(error) = result {
-                    self.finish_agent_call(&call, Err(error));
-                    return;
-                }
                 if let Some(scope) = scope {
                     self.agents.scopes.insert(scope, child.clone());
                     self.agents.attached.insert(child.clone());
@@ -1423,6 +1513,30 @@ impl Router {
         self.agents.attached.remove(thread);
     }
 
+    pub(super) fn restore_active_turn(&mut self, side: Side, result: &Value) {
+        let Some(thread) = result["thread"]["id"].as_str() else {
+            return;
+        };
+        let active_turn = result["thread"]["turns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(
+                result
+                    .pointer("/initialTurnsPage/data")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten(),
+            )
+            .find(|turn| turn["status"] == "inProgress");
+        if let Some(turn) = active_turn {
+            self.agent_notification(
+                side,
+                &json!({"method":"turn/started","params":{"threadId":thread,"turn":turn}}),
+            );
+        }
+    }
+
     pub(super) fn remember_agent_snapshot(&mut self, result: &Value) {
         let Some(id) = result["thread"]["id"].as_str() else {
             return;
@@ -1465,6 +1579,7 @@ impl Router {
             ("approvalPolicy", "approvalPolicy"),
             ("approvalsReviewer", "approvalsReviewer"),
             ("sandboxPolicy", "sandbox"),
+            ("disabledPluginIds", "disabledPluginIds"),
         ] {
             if let Some(value) = p.get(field).filter(|v| !v.is_null()) {
                 requested[saved] = value.clone();

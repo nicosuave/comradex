@@ -233,8 +233,18 @@ pub fn permissions(snapshot: &Value) -> Result<Value> {
         }
         _ => bail!("Missing or unsupported effective sandbox policy"),
     };
+    let mut disabled_plugins: Vec<String> = snapshot["disabledPluginIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    disabled_plugins.sort();
+    disabled_plugins.dedup();
     Ok(json!({"cwd":cwd,"approvalPolicy":policy,
-        "approvalsReviewer":reviewer,"sandbox":sandbox}))
+        "approvalsReviewer":reviewer,"sandbox":sandbox,
+        "disabledPluginIds":disabled_plugins}))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
