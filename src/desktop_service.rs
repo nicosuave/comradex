@@ -495,7 +495,13 @@ pub async fn wait_ready(config: &CodexAppServerConfig) -> Result<()> {
     .context("Wait for the model picker app-server and router")
 }
 
-pub async fn serve(config: CodexAppServerConfig, shutdown: CancellationToken) -> Result<()> {
+pub async fn serve(
+    config: CodexAppServerConfig,
+    pool_pressure: Option<
+        tokio::sync::watch::Receiver<claude_codex_server::orchestrator::PoolPressureSnapshot>,
+    >,
+    shutdown: CancellationToken,
+) -> Result<()> {
     let socket = facade_socket(&config.root);
     private_directory(&config.root)?;
     private_directory(socket.parent().expect("app-server socket has a directory"))?;
@@ -556,12 +562,15 @@ pub async fn serve(config: CodexAppServerConfig, shutdown: CancellationToken) ->
     let stop = shutdown.child_token();
     servers.spawn(async move {
         router_host::serve(
-            &config.root,
-            &config.codex,
-            &socket,
-            &cwd,
-            config.path.as_deref(),
-            agents.into(),
+            router_host::HostConfig {
+                root: &config.root,
+                codex: &config.codex,
+                facade: &socket,
+                cwd: &cwd,
+                path: config.path.as_deref(),
+                agents: agents.into(),
+                pool_pressure,
+            },
             stop,
         )
         .await

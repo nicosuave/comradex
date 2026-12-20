@@ -19,6 +19,7 @@ pub mod local_acp;
 #[cfg(unix)]
 pub mod local_provider;
 pub mod occurrences;
+pub mod orchestrator;
 pub mod plugins;
 pub mod protocol;
 #[cfg(unix)]
@@ -35,6 +36,8 @@ pub mod transport;
 pub mod usage;
 pub mod warm;
 pub mod workspaces;
+#[cfg(unix)]
+pub mod worktree;
 
 pub mod codex_plugins;
 

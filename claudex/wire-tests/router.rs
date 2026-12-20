@@ -5181,3 +5181,559 @@ async fn resuming_claude_attaches_cua_repl_tools() {
         .ok("thread/delete", json!({"threadId": thread}))
         .await;
 }
+
+#[tokio::test]
+async fn delegation_event_driven_parent_wake_and_blocked_request_visibility() {
+    let facade = Facade::start(env!("CARGO_BIN_EXE_fake-claude")).await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    let parent = desktop
+        .thread(json!({
+            "model": "gpt-fake",
+            "cwd": facade._state.path(),
+            "sandbox": "workspace-write",
+            "approvalPolicy": "never",
+            "approvalsReviewer": "auto_review"
+        }))
+        .await;
+    // Parent spawns a child and ends its turn without polling wait_agent.
+    desktop
+        .turn(
+            &parent,
+            "gpt-fake",
+            &script(json!([
+                {"tool": "spawn_agent", "arguments": {
+                    "harness": "claude",
+                    "model": "opus",
+                    "name": "Async Worker",
+                    "message": "hang",
+                    "notify_parent": true
+                }}
+            ])),
+        )
+        .await;
+    let first_parent_turn = desktop.completed(&parent).await;
+    let child = result(&reports(&first_parent_turn)[0])["agent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let child_resume = desktop
+        .ok("thread/resume", json!({"threadId": child}))
+        .await;
+    let child_turn_id = child_resume["thread"]["turns"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Steer the running child to completion; router should wake the idle parent automatically.
+    desktop
+        .ok(
+            "turn/steer",
+            json!({
+                "threadId": child,
+                "expectedTurnId": child_turn_id,
+                "input": [{"type": "text", "text": "finish async work", "text_elements": []}]
+            }),
+        )
+        .await;
+    let wake_turn = desktop.completed(&parent).await;
+    assert_eq!(wake_turn["params"]["turn"]["status"], "completed");
+    let wake_reply = streamed_answer(&desktop, &wake_turn);
+    assert!(
+        wake_reply.contains("Async Worker")
+            && wake_reply.contains(&child)
+            && wake_reply.contains("finished (completed)"),
+        "expected compact completion wake turn on parent, got: {wake_reply}"
+    );
+
+    // Child blocked on approval surfaces `pending_request` via list_agents and
+    // triggers a blocked-request wake when the parent is not waiting.
+    let approval_parent = desktop
+        .thread(json!({
+            "model": "gpt-fake",
+            "cwd": facade._state.path(),
+            "approvalPolicy": "on-request",
+            "approvalsReviewer": "user"
+        }))
+        .await;
+    desktop
+        .turn(
+            &approval_parent,
+            "gpt-fake",
+            &script(json!([
+                {"tool": "spawn_agent", "arguments": {
+                    "harness": "claude",
+                    "model": "opus",
+                    "name": "Approval Worker",
+                    "message": "tool",
+                    "notify_parent": true
+                }}
+            ])),
+        )
+        .await;
+    let spawn_done = desktop.completed(&approval_parent).await;
+    let approval_child = result(&reports(&spawn_done)[0])["agent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let approval = desktop
+        .until(|message| {
+            message["method"] == "item/commandExecution/requestApproval"
+                && message["params"]["threadId"] == approval_child
+        })
+        .await;
+    let blocked_wake = desktop.completed(&approval_parent).await;
+    let blocked_text = streamed_answer(&desktop, &blocked_wake);
+    assert!(
+        blocked_text.contains("Approval Worker")
+            && blocked_text.contains(&approval_child)
+            && blocked_text.contains("blocked on a approval request"),
+        "expected blocked-request wake on parent, got: {blocked_text}"
+    );
+    // Clean up pending approval so the child completes cleanly.
+    desktop
+        .send(json!({"id": approval["id"], "result": {"decision": "decline"}}))
+        .await;
+    let _ = desktop.completed(&approval_child).await;
+}
+
+fn init_git_repo(path: &Path) {
+    for args in [
+        vec!["init"],
+        vec!["config", "user.email", "test@example.com"],
+        vec!["config", "user.name", "Test User"],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args(&args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::write(path.join("README.md"), "repo\n").unwrap();
+    for args in [vec!["add", "."], vec!["commit", "-m", "initial"]] {
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args(&args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
+#[tokio::test]
+async fn delegation_capabilities_narrowing_idempotency_and_worktree_lifecycle() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    init_git_repo(repo_dir.path());
+
+    let facade = Facade::start(env!("CARGO_BIN_EXE_fake-claude")).await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    let parent = desktop
+        .thread(json!({
+            "model": "opus",
+            "cwd": repo_dir.path(),
+            "sandbox": "danger-full-access",
+            "approvalPolicy": "never",
+            "approvalsReviewer": "user"
+        }))
+        .await;
+    let actions = json!([
+        {"tool": "list_capabilities", "arguments": {}},
+        {"tool": "spawn_agent", "arguments": {
+            "harness": "codex",
+            "model": "gpt-fake",
+            "name": "Readonly Reviewer",
+            "message": "review code",
+            "sandbox": "read-only",
+            "approval_policy": "on-request",
+            "idempotency_key": "review-key-1"
+        }},
+        {"tool": "spawn_agent", "arguments": {
+            "harness": "codex",
+            "model": "gpt-fake",
+            "name": "Readonly Reviewer",
+            "message": "review code",
+            "sandbox": "read-only",
+            "approval_policy": "on-request",
+            "idempotency_key": "review-key-1"
+        }},
+        {"tool": "wait_agent", "arguments": {"agent_id": "$agent", "timeout_ms": 10_000}},
+        {"tool": "followup_task", "arguments": {"agent_id": "$agent", "message": "second review"}},
+        {"tool": "wait_agent", "arguments": {"agent_id": "$agent", "timeout_ms": 10_000}},
+        {"tool": "spawn_agent", "arguments": {
+            "harness": "claude",
+            "model": "opus",
+            "name": "Worktree Coder",
+            "message": "isolated edit",
+            "sandbox": "workspace-write",
+            "isolation": "worktree"
+        }},
+        {"tool": "wait_agent", "arguments": {"agent_id": "$agent", "timeout_ms": 10_000}},
+        {"tool": "followup_task", "arguments": {"agent_id": "$agent", "message": "followup in worktree"}},
+        {"tool": "wait_agent", "arguments": {"agent_id": "$agent", "timeout_ms": 10_000}}
+    ]);
+    desktop.turn(&parent, "opus", &script(actions)).await;
+    let completed = desktop.completed(&parent).await;
+    let tool_reports = reports(&completed);
+
+    // 0: list_capabilities
+    let caps = result(&tool_reports[0]);
+    let harnesses = caps["harnesses"].as_array().unwrap();
+    assert!(harnesses.iter().any(|h| h["harness"] == "codex"));
+    assert!(harnesses.iter().any(|h| h["harness"] == "claude"));
+    let claude_entry = harnesses.iter().find(|h| h["harness"] == "claude").unwrap();
+    assert_eq!(claude_entry["models"][0]["provider"], "anthropic");
+    assert!(claude_entry["pacing"]["remaining"].as_u64().is_some());
+    assert_eq!(caps["caller_ceiling"]["sandbox"], "danger-full-access");
+
+    // 1 & 2: idempotency deduplication + narrowed permissions
+    let reviewer_first = result(&tool_reports[1]);
+    let reviewer_second = result(&tool_reports[2]);
+    let reviewer_id = reviewer_first["agent_id"].as_str().unwrap().to_owned();
+    assert_eq!(reviewer_second["agent_id"], reviewer_id);
+    assert_eq!(reviewer_second["deduplicated"], true);
+    let reviewer_resumed = desktop
+        .ok("thread/resume", json!({"threadId": reviewer_id}))
+        .await;
+    assert_eq!(reviewer_resumed["sandbox"]["type"], "readOnly");
+    assert_eq!(reviewer_resumed["approvalPolicy"], "on-request");
+    assert!(
+        result(&tool_reports[5])["report"]
+            .as_str()
+            .unwrap()
+            .contains("second review")
+    );
+    // Retrying the original spawn's idempotency_key after a follow-up must still deduplicate.
+    desktop
+        .turn(
+            &parent,
+            "opus",
+            &script(json!([
+                {"tool": "spawn_agent", "arguments": {
+                    "harness": "codex",
+                    "model": "gpt-fake",
+                    "name": "Readonly Reviewer",
+                    "message": "duplicate after followup",
+                    "sandbox": "read-only",
+                    "approval_policy": "on-request",
+                    "idempotency_key": "review-key-1"
+                }}
+            ])),
+        )
+        .await;
+    let retry_after_followup = desktop.completed(&parent).await;
+    let retry_result = result(&reports(&retry_after_followup)[0]);
+    assert_eq!(retry_result["agent_id"], reviewer_id);
+    assert_eq!(retry_result["deduplicated"], true);
+
+    // 6..9: isolated worktree child + follow-up + async clean removal on delete
+    let wt_spawn = result(&tool_reports[6]);
+    let wt_id = wt_spawn["agent_id"].as_str().unwrap().to_owned();
+    let wt_path = std::path::PathBuf::from(wt_spawn["worktree_path"].as_str().unwrap());
+    assert!(wt_path.exists(), "worktree should exist at {wt_path:?}");
+    assert_ne!(
+        std::fs::canonicalize(&wt_path).unwrap(),
+        std::fs::canonicalize(repo_dir.path()).unwrap()
+    );
+    assert!(
+        result(&tool_reports[9])["report"]
+            .as_str()
+            .unwrap()
+            .contains("followup in worktree")
+    );
+    desktop
+        .ok("thread/delete", json!({"threadId": wt_id}))
+        .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while wt_path.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !wt_path.exists(),
+        "deleting pristine worktree child should remove its worktree directory asynchronously"
+    );
+
+    // Dirty worktree MUST be preserved when its thread is deleted (never --force wiped).
+    desktop
+        .turn(
+            &parent,
+            "opus",
+            &script(json!([
+                {"tool": "spawn_agent", "arguments": {
+                    "harness": "claude",
+                    "model": "opus",
+                    "name": "Dirty Coder",
+                    "message": "edit file",
+                    "sandbox": "workspace-write",
+                    "isolation": "worktree"
+                }},
+                {"tool": "wait_agent", "arguments": {"agent_id": "$agent", "timeout_ms": 10_000}}
+            ])),
+        )
+        .await;
+    let dirty_done = desktop.completed(&parent).await;
+    let dirty_reports = reports(&dirty_done);
+    let dirty_id = result(&dirty_reports[0])["agent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dirty_path =
+        std::path::PathBuf::from(result(&dirty_reports[0])["worktree_path"].as_str().unwrap());
+    std::fs::write(dirty_path.join("uncommitted.txt"), "valuable work\n").unwrap();
+    desktop
+        .ok("thread/delete", json!({"threadId": dirty_id}))
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        dirty_path.join("uncommitted.txt").exists(),
+        "deleting a thread with uncommitted work must preserve its worktree"
+    );
+
+    // Narrow parent cannot escalate sandbox or approval_policy.
+    let ws_parent = desktop
+        .thread(json!({
+            "model": "gpt-fake",
+            "cwd": repo_dir.path(),
+            "sandbox": "workspace-write",
+            "approvalPolicy": "on-request",
+            "approvalsReviewer": "user"
+        }))
+        .await;
+    desktop
+        .turn(
+            &ws_parent,
+            "gpt-fake",
+            &script(json!([
+                {"tool": "spawn_agent", "arguments": {
+                    "harness": "claude",
+                    "model": "opus",
+                    "message": "escalate sandbox",
+                    "sandbox": "danger-full-access"
+                }},
+                {"tool": "spawn_agent", "arguments": {
+                    "harness": "claude",
+                    "model": "opus",
+                    "message": "escalate approval",
+                    "approval_policy": "never"
+                }}
+            ])),
+        )
+        .await;
+    let esc_completed = desktop.completed(&ws_parent).await;
+    let esc_reports = reports(&esc_completed);
+    assert_eq!(esc_reports[0]["isError"], true);
+    assert_eq!(esc_reports[1]["isError"], true);
+}
+
+#[tokio::test]
+async fn delegation_v0209_catalog_migrates_and_dedicated_acp_discovery_roundtrips() {
+    // Part 1: Seed a persisted Claude thread with the frozen literal v0.20.9
+    // 6-tool catalog, restart BOTH the facade and Desktop router so nothing is
+    // cached in memory, and verify `claudex/delegation/attach` migrates it.
+    let state = tempfile::tempdir().unwrap();
+    let socket = state.path().join("f.sock");
+    let mut facade_child = Facade::launch_with_model(
+        &state,
+        &socket,
+        env!("CARGO_BIN_EXE_fake-claude"),
+        "fake-claude",
+    )
+    .await;
+    let mut desktop = Desktop::connect(&socket, 0).await;
+
+    let v0209_spec = claude_codex_server::delegation::previous_dynamic_specs()
+        .into_iter()
+        .nth(1)
+        .expect("v0.20.9 catalog spec");
+    let thread = desktop
+        .thread(json!({
+            "model": "opus",
+            "cwd": state.path(),
+            "approvalPolicy": "never",
+            "approvalsReviewer": "user"
+        }))
+        .await;
+    let initial = desktop
+        .ok("thread/resume", json!({"threadId": thread}))
+        .await;
+    let record_path = initial["thread"]["path"].as_str().unwrap().to_owned();
+
+    // Shut down BOTH Desktop router and facade before overwriting the persisted
+    // record so the restarted facade genuinely loads the 6-tool v0.20.9 catalog.
+    drop(desktop);
+    let _ = facade_child.kill().await;
+    let _ = facade_child.wait().await;
+    let _ = std::fs::remove_file(&socket);
+
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    let legacy_tools = claude_codex_server::dynamic_tools::parse(&json!([v0209_spec])).unwrap();
+    assert_eq!(legacy_tools.len(), 6);
+    saved["settings"]["dynamic_tools"] = json!(legacy_tools);
+    std::fs::write(&record_path, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    let _restarted_facade = Facade::launch_with_model(
+        &state,
+        &socket,
+        env!("CARGO_BIN_EXE_fake-claude"),
+        "fake-claude",
+    )
+    .await;
+    let mut desktop = Desktop::connect(&socket, 0).await;
+    desktop
+        .ok("thread/resume", json!({"threadId": thread}))
+        .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let updated: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+        let has_list_caps = updated["settings"]["dynamic_tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|t| t["name"] == "list_capabilities"));
+        if has_list_caps {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "v0.20.9 catalog was not migrated to 7-tool catalog: {updated}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    drop(desktop);
+
+    // Part 2: Real ACP discovery -> spawn round-trip: `list_capabilities`
+    // advertises the configured ACP model, and `spawn_agent` succeeds with that
+    // discovered model ID.
+    let acp_facade = Facade::start_with_acp(|root| Facade::fake_acp(root, "agy")).await;
+    let mut acp_desktop = Desktop::connect(&acp_facade.socket, 0).await;
+    let parent = acp_desktop
+        .thread(json!({
+            "model": "gpt-fake",
+            "cwd": acp_facade._state.path(),
+            "sandbox": "danger-full-access",
+            "approvalPolicy": "never",
+            "approvalsReviewer": "user"
+        }))
+        .await;
+    acp_desktop
+        .turn(
+            &parent,
+            "gpt-fake",
+            &script(json!([
+                {"tool": "list_capabilities", "arguments": {"harness": "acp"}}
+            ])),
+        )
+        .await;
+    let caps_done = acp_desktop.completed(&parent).await;
+    let caps = result(&reports(&caps_done)[0]);
+    let acp_entry = caps["harnesses"]
+        .as_array()
+        .expect("harnesses array")
+        .iter()
+        .find(|entry| entry["harness"] == "acp")
+        .expect("acp harness entry");
+    let acp_models = acp_entry["models"].as_array().expect("acp models array");
+    assert!(
+        !acp_models.is_empty(),
+        "list_capabilities must advertise configured ACP models: {caps}"
+    );
+    let discovered_model = acp_models[0]["id"].as_str().unwrap().to_owned();
+    acp_desktop
+        .turn(
+            &parent,
+            "gpt-fake",
+            &script(json!([
+                {"tool": "spawn_agent", "arguments": {
+                    "harness": "acp",
+                    "model": discovered_model,
+                    "message": "history"
+                }},
+                {"tool": "wait_agent", "arguments": {"agent_id": "$agent", "timeout_ms": 10_000}}
+            ])),
+        )
+        .await;
+    let spawn_done = acp_desktop.completed(&parent).await;
+    let spawn_reports = reports(&spawn_done);
+    assert_ne!(spawn_reports[0]["isError"], true, "{spawn_reports:?}");
+    assert_eq!(result(&spawn_reports[1])["status"], "completed");
+}
+
+#[tokio::test]
+async fn delegation_interrupted_parent_preserves_dirty_worktree_and_does_not_restart() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    init_git_repo(repo_dir.path());
+    let facade = Facade::start(env!("CARGO_BIN_EXE_fake-claude")).await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    let parent = desktop
+        .thread(json!({
+            "model": "gpt-fake",
+            "cwd": repo_dir.path(),
+            "sandbox": "workspace-write",
+            "approvalPolicy": "never",
+            "approvalsReviewer": "auto_review"
+        }))
+        .await;
+    let started = desktop
+        .turn(
+            &parent,
+            "gpt-fake",
+            &script(json!([
+                {"tool": "spawn_agent", "arguments": {
+                    "harness": "claude",
+                    "model": "opus",
+                    "name": "Hanging Worktree Worker",
+                    "message": "hang",
+                    "isolation": "worktree",
+                    "notify_parent": true
+                }},
+                {"tool": "wait_agent", "arguments": {"agent_id": "$agent", "timeout_ms": 10_000}}
+            ])),
+        )
+        .await;
+    let parent_turn_id = started["result"]["turn"]["id"].as_str().unwrap().to_owned();
+    let child_started = desktop
+        .until(|m| {
+            m["method"] == "thread/started" && m["params"]["thread"]["parentThreadId"] == parent
+        })
+        .await;
+    let child_id = child_started["params"]["thread"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let child_cwd = std::path::PathBuf::from(
+        child_started["params"]["thread"]["cwd"]
+            .as_str()
+            .expect("worktree child cwd"),
+    );
+    // Simulate files written by the child in its isolated worktree while running.
+    std::fs::write(child_cwd.join("in-progress.txt"), "do not wipe\n").unwrap();
+
+    // Interrupt the parent; both parent and child should stop, the worktree
+    // edits MUST survive, and the parent must NOT be auto-restarted.
+    desktop
+        .ok(
+            "turn/interrupt",
+            json!({"threadId": parent, "turnId": parent_turn_id}),
+        )
+        .await;
+    let _ = desktop.completed(&parent).await;
+    let _ = desktop.completed(&child_id).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        child_cwd.join("in-progress.txt").exists(),
+        "interrupting parent must never force-delete child worktree files"
+    );
+    let parent_read = desktop
+        .ok(
+            "thread/read",
+            json!({"threadId": parent, "includeTurns": true}),
+        )
+        .await;
+    assert_eq!(
+        parent_read["thread"]["turns"].as_array().unwrap().len(),
+        1,
+        "interrupted parent must not be restarted by child interruption: {parent_read}"
+    );
+}

@@ -141,15 +141,35 @@ pub(crate) fn exec_proxy(socket: &Path) -> Result<()> {
     Err(error).context("Start the SSH app-server socket relay")
 }
 
-pub async fn serve(
-    root: &Path,
-    codex: &Path,
-    facade: &Path,
-    cwd: &Path,
-    path: Option<&str>,
+pub struct HostConfig<'a> {
+    pub root: &'a Path,
+    pub codex: &'a Path,
+    pub facade: &'a Path,
+    pub cwd: &'a Path,
+    pub path: Option<&'a str>,
+    pub agents: Arc<[HostedAcp]>,
+    pub pool_pressure:
+        Option<tokio::sync::watch::Receiver<crate::orchestrator::PoolPressureSnapshot>>,
+}
+
+struct ClientContext {
+    codex: PathBuf,
+    facade: PathBuf,
     agents: Arc<[HostedAcp]>,
-    shutdown: CancellationToken,
-) -> Result<()> {
+    pool_pressure: Option<tokio::sync::watch::Receiver<crate::orchestrator::PoolPressureSnapshot>>,
+    shared_orchestration: crate::orchestrator::SharedOrchestration,
+}
+
+pub async fn serve(config: HostConfig<'_>, shutdown: CancellationToken) -> Result<()> {
+    let HostConfig {
+        root,
+        codex,
+        facade,
+        cwd,
+        path,
+        agents,
+        pool_pressure,
+    } = config;
     let (remote, _remote_guard) = bind_private_socket(&remote_socket(root)).await?;
     let (local, _local_guard) = bind_private_socket(&socket(root)).await?;
     // Binding refuses an active socket, so Desktop launches from this root now
@@ -161,6 +181,7 @@ pub async fn serve(
         Ok(None) => {}
         Err(error) => eprintln!("Could not update the Desktop launcher: {error:#}"),
     }
+    let shared_orchestration = crate::orchestrator::SharedOrchestration::new();
     let mut clients = JoinSet::new();
     loop {
         let (client, is_remote) = tokio::select! {
@@ -175,20 +196,24 @@ pub async fn serve(
         if clients.len() >= MAX_ROUTERS || peer.uid() != unsafe { libc::geteuid() } {
             continue;
         }
-        let codex = codex.to_owned();
-        let facade = facade.to_owned();
         let cwd = cwd.to_owned();
         let path = path.map(str::to_owned);
-        let agents = agents.clone();
+        let context = ClientContext {
+            codex: codex.to_owned(),
+            facade: facade.to_owned(),
+            agents: agents.clone(),
+            pool_pressure: pool_pressure.clone(),
+            shared_orchestration: shared_orchestration.clone(),
+        };
         let shutdown = shutdown.child_token();
         clients.spawn(async move {
             let result = if is_remote {
                 let (read, write) = client.into_split();
                 router::run_connection(
                     Connection {
-                        codex: &codex,
+                        codex: &context.codex,
                         args: &["app-server".into(), "proxy".into()],
-                        claude_socket: Some(facade),
+                        claude_socket: Some(context.facade),
                         codex_connection: None,
                         launcher: None,
                         shutdown,
@@ -197,7 +222,9 @@ pub async fn serve(
                             cwd: &cwd,
                             path: path.as_deref(),
                         }),
-                        hosted_agents: Some(&agents),
+                        hosted_agents: Some(&context.agents),
+                        pool_pressure: context.pool_pressure,
+                        shared_orchestration: Some(context.shared_orchestration),
                     },
                     read,
                     write,
@@ -205,7 +232,7 @@ pub async fn serve(
                 .await
             } else {
                 let pid = peer.pid().and_then(|pid| u32::try_from(pid).ok());
-                local_client(client, &codex, facade, shutdown, pid, &agents).await
+                local_client(client, context, shutdown, pid).await
             };
             if let Err(error) = result {
                 eprintln!("Desktop router connection closed: {error:#}");
@@ -218,11 +245,9 @@ pub async fn serve(
 
 async fn local_client(
     control: UnixStream,
-    codex: &Path,
-    facade: PathBuf,
+    context: ClientContext,
     shutdown: CancellationToken,
     launcher_pid: Option<u32>,
-    agents: &[HostedAcp],
 ) -> Result<()> {
     let Some([read, write, backend]) = (tokio::select! {
         _ = shutdown.cancelled() => return Ok(()),
@@ -239,15 +264,17 @@ async fn local_client(
     }
     router::run_connection(
         Connection {
-            codex,
+            codex: &context.codex,
             args: &[],
-            claude_socket: Some(facade),
+            claude_socket: Some(context.facade),
             codex_connection: Some(StdUnixStream::from(backend)),
             launcher: Some(control),
             shutdown,
             launcher_pid,
             native_environment: None,
-            hosted_agents: Some(agents),
+            hosted_agents: Some(&context.agents),
+            pool_pressure: context.pool_pressure,
+            shared_orchestration: Some(context.shared_orchestration),
         },
         input,
         output,
@@ -361,12 +388,15 @@ mod tests {
             async move {
                 let facade = root.join("sockets/app-server-control.sock");
                 serve(
-                    &root,
-                    Path::new("/missing/codex"),
-                    &facade,
-                    &root,
-                    None,
-                    Arc::from(Vec::new()),
+                    HostConfig {
+                        root: &root,
+                        codex: Path::new("/missing/codex"),
+                        facade: &facade,
+                        cwd: &root,
+                        path: None,
+                        agents: Arc::from(Vec::new()),
+                        pool_pressure: None,
+                    },
                     shutdown,
                 )
                 .await

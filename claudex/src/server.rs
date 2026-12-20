@@ -1369,13 +1369,13 @@ impl Server {
                     return Ok(Some(json!({})));
                 }
                 // Accept only exact router-owned catalogs from prior versions
-                // (pre-Persistent effort or the legacy claudex_agents name).
-                // Never take over a caller-defined namespace.
-                let legacy =
-                    crate::dynamic_tools::parse(&json!([crate::delegation::dynamic_spec_for(
-                        crate::delegation::LEGACY_NAMESPACE
-                    )]))?;
-                let mut previous_versions = vec![json!(expected), json!(legacy)];
+                // (v0.20.9 6-tool catalog, pre-Persistent effort, or the legacy
+                // claudex_agents name). Never take over a caller-defined namespace.
+                let mut previous_versions = Vec::new();
+                for spec in crate::delegation::previous_dynamic_specs() {
+                    let parsed = crate::dynamic_tools::parse(&json!([spec]))?;
+                    previous_versions.push(json!(parsed));
+                }
                 let pre_persistent: Vec<Value> = previous_versions
                     .iter()
                     .cloned()
