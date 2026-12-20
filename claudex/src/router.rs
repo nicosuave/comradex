@@ -2801,8 +2801,24 @@ impl Router {
                     .acp_backend(side)
                     .filter(|agent| !agent.uses_qualified_models())
                 {
+                    let exact_default = models
+                        .iter()
+                        .any(|model| model["id"] == config.agent.model.as_str());
+                    let mut marked_default = false;
                     for model in models {
-                        model["isDefault"] = json!(model["id"] == config.agent.model.as_str());
+                        let is_default = if exact_default {
+                            model["id"] == config.agent.model.as_str()
+                        } else if !marked_default
+                            && model["id"].as_str().is_some_and(|id| {
+                                crate::local_acp::matches_pattern(&config.agent.model, id)
+                            })
+                        {
+                            marked_default = true;
+                            true
+                        } else {
+                            false
+                        };
+                        model["isDefault"] = json!(is_default);
                     }
                 }
             }

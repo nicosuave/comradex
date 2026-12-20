@@ -258,6 +258,12 @@ fn config_options(flags: &Flags, session: &Session) -> Value {
             .unwrap()
             .push(json!({"value":"fake-c","name":"Fake C"}));
     }
+    if flags.has("--claude-model") {
+        options[0]["options"][1]["options"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"value":"claude-opus-5-5","name":"Claude Opus 5.5"}));
+    }
     options
 }
 

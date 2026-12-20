@@ -105,7 +105,7 @@ Comradex routes Antigravity sessions to `agy acp`. With the model picker
 enabled, sign in through `agy` and configure a model advertised by the agent.
 
 ```sh
-comradex set-agent agy --agent-arg=acp --name Antigravity --model gemini-4-argon
+comradex set-agent agy --agent-arg=acp --name Antigravity --model gemini-4-neon --include-model 'gemini-*'
 comradex service restart
 ```
 

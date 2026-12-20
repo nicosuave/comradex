@@ -504,7 +504,7 @@ impl Installation {
             && acp.model != DEFAULT_MODEL
         {
             for model in &config.models {
-                if acp.models().any(|id| id == model.id) {
+                if acp.matches_model(&model.id) {
                     bail!(
                         "Self-hosted model conflicts with the local ACP provider: {}",
                         model.id
@@ -525,9 +525,15 @@ impl Installation {
         let config = LocalAcp::new(agent, executable, include_models)?;
         if config.model != DEFAULT_MODEL
             && let Some(provider) = crate::local_provider::Config::read(root)?
-            && let Some(model) = config.models().find(|id| provider.model(id).is_some())
+            && let Some(model) = provider
+                .models
+                .iter()
+                .find(|model| config.matches_model(&model.id))
         {
-            bail!("Local ACP model conflicts with the self-hosted provider: {model}");
+            bail!(
+                "Local ACP model conflicts with the self-hosted provider: {}",
+                model.id
+            );
         }
         Ok(config)
     }

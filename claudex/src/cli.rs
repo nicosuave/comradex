@@ -138,7 +138,7 @@ enum Command {
     /// Add selected ACP models to the existing local desktop router.
     #[cfg(unix)]
     LocalAcp {
-        /// Expose another model from the same agent. Repeat to include more.
+        /// Expose another model or glob pattern (for example `gemini-*`) from the same agent. Repeat to include more.
         #[arg(long = "include-model", value_name = "MODEL")]
         include_models: Vec<String>,
     },

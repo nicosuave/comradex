@@ -88,21 +88,24 @@ own CLI and run:
 
 ```sh
 comradex set-agent agy --agent-arg=acp \
-  --name Antigravity --model gemini-4-argon \
-  --include-model gemini-4-neon --include-model gemini-4-hydrogen \
-  --include-model gemini-pro-orchestrator-neon \
-  --include-model gemini-pro-orchestrator-g1-pro
+  --name Antigravity --model gemini-4-neon \
+  --include-model 'gemini-*'
 ```
 
 Run `comradex service restart` to load the new ACP agent in the same daemon.
 The ACP provider has its own saved threads.
 
-Reopen Codex Desktop, start a new local chat, and select **Gemini 4 Argon**.
+Reopen Codex Desktop, start a new local chat, and select a Gemini model.
 Choose **Full access** for the ACP chat. ACP agents execute their own tools
 outside Codex's workspace sandbox. Codex stays the default in
 the combined picker, and existing chats keep their backend. The picker exposes
 the models selected through `--model` and repeated `--include-model` arguments
-when the agent advertises them in its ACP catalog. Use ACP model identifiers.
+when the agent advertises them in its ACP catalog. Both flags accept exact ACP
+model identifiers or glob patterns with a concrete non-Claude/non-Codex prefix
+(such as `gemini-*`, where `*` matches any sequence and `?` matches a single
+character) so newly added models appear automatically without duplicating
+Claude or Codex models. Use `--model default` to expose every model advertised
+by the agent under `acp:<provider>/<model>` identifiers.
 
 To change the selection, rerun `comradex set-agent` with the desired models. To
 disable local ACP, remove the installer's `local-acp.json` from
