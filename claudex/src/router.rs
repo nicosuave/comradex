@@ -3013,7 +3013,9 @@ impl Router {
                 _ => {}
             }
         }
-        self.send_client(message);
+        for outgoing in self.expand_wake_item_notification(&method, message) {
+            self.send_client(outgoing);
+        }
     }
 
     fn learn(&mut self, side: Side, message: &Value) {

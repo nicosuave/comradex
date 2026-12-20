@@ -2651,11 +2651,39 @@ impl Router {
         }
     }
 
+    pub(super) fn expand_wake_item_notification(&self, method: &str, message: Value) -> Vec<Value> {
+        if !matches!(method, "item/started" | "item/completed") {
+            return vec![message];
+        }
+        let Some(activities) =
+            crate::orchestrator::wake_user_message_activities(&message["params"]["item"])
+        else {
+            return vec![message];
+        };
+        activities
+            .into_iter()
+            .map(|activity| {
+                let mut cloned = message.clone();
+                cloned["params"]["item"] = activity;
+                cloned
+            })
+            .collect()
+    }
+
     fn decorate_agent_turn(&self, turn: &mut Value) {
         let Some(id) = turn["id"].as_str().map(str::to_owned) else {
             return;
         };
         if let Some(items) = turn["items"].as_array_mut() {
+            let mut rewritten = Vec::with_capacity(items.len());
+            for item in items.drain(..) {
+                if let Some(activities) = crate::orchestrator::wake_user_message_activities(&item) {
+                    rewritten.extend(activities);
+                } else {
+                    rewritten.push(item);
+                }
+            }
+            *items = rewritten;
             for agent in self
                 .agents
                 .registry
@@ -4255,5 +4283,101 @@ mod tests {
         assert_eq!(search_req["params"]["cursor"], "raw-native-cursor-1");
         assert!(is_agent_list_cursor("claudex-agents-list:abc"));
         let _ = codex_rx.try_recv();
+    }
+
+    #[test]
+    fn wake_user_messages_swap_to_subagent_activity_on_live_and_history() {
+        let (client, mut client_rx) = mpsc::channel(64);
+        let (codex, _codex_rx) = mpsc::channel(64);
+        let mut router = Router::new(client, codex, HashMap::new(), Vec::new());
+
+        let single_wake = "Delegated agent \"Async Reviewer\" (child-rev-1) finished (completed). Read its report with comradex_agents wait_agent {\"agent_id\":\"child-rev-1\",\"timeout_ms\":0} or list_agents.";
+        let multi_wake = "Delegated agent updates:\n- \"Worker One\" (child-1): finished (completed)\n- \"Worker Two\" (child-2): blocked on approval request (exec, id req-9)\nRead updated statuses and reports with comradex_agents list_agents or wait_agent.";
+
+        // Live item/started + item/completed for a single wake -> 1 subAgentActivity.
+        for method in ["item/started", "item/completed"] {
+            router.backend_message(
+                Side::Codex,
+                json!({
+                    "method": method,
+                    "params": {
+                        "threadId": "parent-1",
+                        "turnId": "turn-wake-1",
+                        "item": {
+                            "id": "wake-item-1",
+                            "type": "userMessage",
+                            "content": [{"type": "text", "text": single_wake, "text_elements": []}]
+                        }
+                    }
+                }),
+            );
+        }
+        // Live item/started for a coalesced 2-entry wake -> 2 subAgentActivity notifications.
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "method": "item/started",
+                "params": {
+                    "threadId": "parent-1",
+                    "turnId": "turn-wake-2",
+                    "item": {
+                        "id": "wake-item-2",
+                        "type": "userMessage",
+                        "content": [{"type": "text", "text": multi_wake, "text_elements": []}]
+                    }
+                }
+            }),
+        );
+        let live = drain_messages(&mut client_rx);
+        assert_eq!(live.len(), 4);
+        assert_eq!(live[0]["method"], "item/started");
+        assert_eq!(live[0]["params"]["item"]["type"], "subAgentActivity");
+        assert_eq!(live[0]["params"]["item"]["agentThreadId"], "child-rev-1");
+        assert_eq!(
+            live[0]["params"]["item"]["agentPath"],
+            "/root/Async Reviewer"
+        );
+        assert_eq!(live[0]["params"]["item"]["kind"], "completed");
+        assert_eq!(live[1]["method"], "item/completed");
+        assert_eq!(live[1]["params"]["item"]["type"], "subAgentActivity");
+        assert_eq!(live[2]["params"]["item"]["id"], "wake-item-2:subagent:0");
+        assert_eq!(live[2]["params"]["item"]["agentThreadId"], "child-1");
+        assert_eq!(live[3]["params"]["item"]["id"], "wake-item-2:subagent:1");
+        assert_eq!(live[3]["params"]["item"]["kind"], "interacted");
+
+        // History decoration (`thread/read` / `thread/turns/list`) rewrites wake
+        // userMessage items identically while leaving ordinary user messages intact.
+        let mut history = json!({
+            "id": 9,
+            "result": {
+                "thread": {
+                    "id": "parent-1",
+                    "turns": [
+                        {
+                            "id": "turn-user",
+                            "items": [
+                                {"id": "u1", "type": "userMessage", "content": [{"type": "text", "text": "real user prompt"}]}
+                            ]
+                        },
+                        {
+                            "id": "turn-wake-2",
+                            "items": [
+                                {"id": "wake-item-2", "type": "userMessage", "content": [{"type": "text", "text": multi_wake, "text_elements": []}]},
+                                {"id": "a1", "type": "agentMessage", "text": "Here is the summary."}
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        router.decorate_agent_message(&mut history);
+        let turns = history["result"]["thread"]["turns"].as_array().unwrap();
+        assert_eq!(turns[0]["items"][0]["type"], "userMessage");
+        assert_eq!(turns[1]["items"].as_array().unwrap().len(), 3);
+        assert_eq!(turns[1]["items"][0]["type"], "subAgentActivity");
+        assert_eq!(turns[1]["items"][0]["id"], "wake-item-2:subagent:0");
+        assert_eq!(turns[1]["items"][1]["type"], "subAgentActivity");
+        assert_eq!(turns[1]["items"][1]["id"], "wake-item-2:subagent:1");
+        assert_eq!(turns[1]["items"][2]["type"], "agentMessage");
     }
 }

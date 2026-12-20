@@ -1723,6 +1723,166 @@ fn format_wake_message(entries: &[WakeEntry]) -> String {
     lines.join("\n")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WakeActivity {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub kind: &'static str,
+}
+
+fn wake_status_kind(status: &str) -> &'static str {
+    if status == "interrupted" {
+        "interrupted"
+    } else {
+        "completed"
+    }
+}
+
+fn split_quoted_name_and_id(prefix: &str) -> Option<(String, String)> {
+    let (name, id) = prefix.rsplit_once("\" (")?;
+    if name.is_empty() || id.is_empty() {
+        return None;
+    }
+    Some((name.to_owned(), id.to_owned()))
+}
+
+/// Strictly parse router-generated parent wake messages back into structured
+/// subagent activities so the router can swap synthetic wake `userMessage`
+/// items into native Codex `subAgentActivity` items on both live streams and
+/// history reads.
+pub(crate) fn parse_wake_message(text: &str) -> Option<Vec<WakeActivity>> {
+    if let Some(rest) = text.strip_prefix("Delegated agent \"") {
+        if let Some(body) = rest.strip_suffix("\",\"timeout_ms\":0} or list_agents.")
+            && let Some((head, trailer_id)) = body
+                .rsplit_once("). Read its report with comradex_agents wait_agent {\"agent_id\":\"")
+            && let Some((name_and_id, status)) = head.rsplit_once(") finished (")
+            && let Some((agent_name, agent_id)) = split_quoted_name_and_id(name_and_id)
+            && !status.is_empty()
+            && agent_id == trailer_id
+        {
+            return Some(vec![WakeActivity {
+                agent_id,
+                agent_name,
+                kind: wake_status_kind(status),
+            }]);
+        }
+        if let Some(body) = rest.strip_suffix(
+            "). It cannot continue until that request is resolved; check its state with comradex_agents list_agents.",
+        ) && let Some((name_and_id, details)) = body.rsplit_once(") is blocked on a ")
+            && details.contains(" request (")
+            && details.contains(", id ")
+            && let Some((agent_name, agent_id)) = split_quoted_name_and_id(name_and_id)
+        {
+            return Some(vec![WakeActivity {
+                agent_id,
+                agent_name,
+                kind: "interacted",
+            }]);
+        }
+        return None;
+    }
+
+    let mut lines = text.lines();
+    if lines.next()? != "Delegated agent updates:" {
+        return None;
+    }
+    let collected: Vec<&str> = lines.collect();
+    let (footer, entries) = collected.split_last()?;
+    if *footer
+        != "Read updated statuses and reports with comradex_agents list_agents or wait_agent."
+        || entries.is_empty()
+    {
+        return None;
+    }
+    let mut activities = Vec::with_capacity(entries.len());
+    for line in entries {
+        let rest = line.strip_prefix("- \"")?;
+        if let Some(body) = rest.strip_suffix(')')
+            && let Some((name_and_id, status)) = body.rsplit_once("): finished (")
+            && !status.is_empty()
+            && let Some((agent_name, agent_id)) = split_quoted_name_and_id(name_and_id)
+        {
+            activities.push(WakeActivity {
+                agent_id,
+                agent_name,
+                kind: wake_status_kind(status),
+            });
+            continue;
+        }
+        if let Some(body) = rest.strip_suffix(')')
+            && let Some((name_and_id, details)) = body.rsplit_once("): blocked on ")
+            && details.contains(" request (")
+            && details.contains(", id ")
+            && let Some((agent_name, agent_id)) = split_quoted_name_and_id(name_and_id)
+        {
+            activities.push(WakeActivity {
+                agent_id,
+                agent_name,
+                kind: "interacted",
+            });
+            continue;
+        }
+        return None;
+    }
+    Some(activities)
+}
+
+fn subagent_activity_path(name: &str) -> String {
+    let cleaned = name.replace('/', " ");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "/root/agent".to_owned()
+    } else {
+        format!("/root/{trimmed}")
+    }
+}
+
+/// If `item` is a synthetic parent-wake `userMessage`, return the equivalent
+/// native Codex `subAgentActivity` item(s) using deterministic IDs so live
+/// notifications and reloaded history stay identical.
+pub(crate) fn wake_user_message_activities(item: &Value) -> Option<Vec<Value>> {
+    if item["type"] != "userMessage" {
+        return None;
+    }
+    let content = item["content"].as_array()?;
+    if content.len() != 1 || content[0]["type"] != "text" {
+        return None;
+    }
+    if content[0]
+        .get("text_elements")
+        .and_then(Value::as_array)
+        .is_some_and(|elements| !elements.is_empty())
+    {
+        return None;
+    }
+    let text = content[0]["text"].as_str()?;
+    let activities = parse_wake_message(text)?;
+    let base_id = item["id"].as_str().unwrap_or("wake");
+    let single = activities.len() == 1;
+    Some(
+        activities
+            .into_iter()
+            .enumerate()
+            .map(|(index, activity)| {
+                let id = if single {
+                    base_id.to_owned()
+                } else {
+                    format!("{base_id}:subagent:{index}")
+                };
+                json!({
+                    "type": "subAgentActivity",
+                    "id": id,
+                    "agentThreadId": activity.agent_id,
+                    "agentPath": subagent_activity_path(&activity.agent_name),
+                    "kind": activity.kind,
+                    "model": Value::Null,
+                    "reasoningEffort": Value::Null,
+                })
+            })
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2108,5 +2268,125 @@ mod tests {
     fn control_lane_prioritizes_interrupts() {
         assert_eq!(request_lane("turn/interrupt"), Lane::Control);
         assert_eq!(request_lane("turn/start"), Lane::Turn);
+    }
+
+    #[test]
+    fn wake_messages_round_trip_to_native_subagent_activity_items() {
+        let single_done = format_wake_message(&[WakeEntry {
+            key: "k1".into(),
+            agent_id: "01a2951b-6aa7-72b0-925b-b75c034b5b5a".into(),
+            agent_name: "Review \"parser\" (v2/beta)".into(),
+            kind: WakeKind::Completion {
+                status: "completed".into(),
+                turn_id: None,
+            },
+        }]);
+        let done_items = wake_user_message_activities(&json!({
+            "id": "item-1",
+            "type": "userMessage",
+            "content": [{"type": "text", "text": single_done, "text_elements": []}]
+        }))
+        .expect("single completion wake should parse");
+        assert_eq!(done_items.len(), 1);
+        assert_eq!(done_items[0]["type"], "subAgentActivity");
+        assert_eq!(done_items[0]["id"], "item-1");
+        assert_eq!(
+            done_items[0]["agentThreadId"],
+            "01a2951b-6aa7-72b0-925b-b75c034b5b5a"
+        );
+        assert_eq!(
+            done_items[0]["agentPath"],
+            "/root/Review \"parser\" (v2 beta)"
+        );
+        assert_eq!(done_items[0]["kind"], "completed");
+
+        let single_interrupted = format_wake_message(&[WakeEntry {
+            key: "k2".into(),
+            agent_id: "child-2".into(),
+            agent_name: "Worker".into(),
+            kind: WakeKind::Completion {
+                status: "interrupted".into(),
+                turn_id: None,
+            },
+        }]);
+        let interrupted_items = wake_user_message_activities(&json!({
+            "id": "item-2",
+            "type": "userMessage",
+            "content": [{"type": "text", "text": single_interrupted}]
+        }))
+        .unwrap();
+        assert_eq!(interrupted_items[0]["kind"], "interrupted");
+
+        let single_blocked = format_wake_message(&[WakeEntry {
+            key: "k3".into(),
+            agent_id: "child-3".into(),
+            agent_name: "Approval Worker".into(),
+            kind: WakeKind::BlockedRequest {
+                request_id: "req-1".into(),
+                kind: PendingRequestKind::Approval,
+                method: "item/commandExecution/requestApproval".into(),
+            },
+        }]);
+        let blocked_items = wake_user_message_activities(&json!({
+            "id": "item-3",
+            "type": "userMessage",
+            "content": [{"type": "text", "text": single_blocked}]
+        }))
+        .unwrap();
+        assert_eq!(blocked_items[0]["kind"], "interacted");
+        assert_eq!(blocked_items[0]["agentThreadId"], "child-3");
+
+        let multi = format_wake_message(&[
+            WakeEntry {
+                key: "m1".into(),
+                agent_id: "child-a".into(),
+                agent_name: "Worker A".into(),
+                kind: WakeKind::Completion {
+                    status: "completed".into(),
+                    turn_id: None,
+                },
+            },
+            WakeEntry {
+                key: "m2".into(),
+                agent_id: "child-b".into(),
+                agent_name: "Worker B".into(),
+                kind: WakeKind::BlockedRequest {
+                    request_id: "req-2".into(),
+                    kind: PendingRequestKind::UserInput,
+                    method: "item/tool/requestUserInput".into(),
+                },
+            },
+        ]);
+        let multi_items = wake_user_message_activities(&json!({
+            "id": "item-4",
+            "type": "userMessage",
+            "content": [{"type": "text", "text": multi}]
+        }))
+        .unwrap();
+        assert_eq!(multi_items.len(), 2);
+        assert_eq!(multi_items[0]["id"], "item-4:subagent:0");
+        assert_eq!(multi_items[0]["kind"], "completed");
+        assert_eq!(multi_items[1]["id"], "item-4:subagent:1");
+        assert_eq!(multi_items[1]["kind"], "interacted");
+
+        // Regular user prompts and annotated inputs must never be rewritten.
+        assert!(
+            wake_user_message_activities(&json!({
+                "id": "u1",
+                "type": "userMessage",
+                "content": [{"type": "text", "text": "Delegated agent status check please"}]
+            }))
+            .is_none()
+        );
+        assert!(
+            wake_user_message_activities(&json!({
+                "id": "u2",
+                "type": "userMessage",
+                "content": [
+                    {"type": "text", "text": single_done, "text_elements": [{"placeholder": "@x"}]}
+                ]
+            }))
+            .is_none()
+        );
     }
 }
