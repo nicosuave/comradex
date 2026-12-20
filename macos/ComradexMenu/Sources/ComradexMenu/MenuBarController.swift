@@ -36,6 +36,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private let menu = NSMenu()
     private var refreshTask: Task<Void, Never>?
+    private var agyRefreshTask: Task<Void, Never>?
     private var pollingTask: Task<Void, Never>?
     private var loginWindowController: NSWindowController?
     private var isMenuOpen = false
@@ -56,6 +57,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     deinit {
         refreshTask?.cancel()
+        agyRefreshTask?.cancel()
         pollingTask?.cancel()
         if let statusItem {
             NSStatusBar.system.removeStatusItem(statusItem)
@@ -78,12 +80,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     func startPolling(intervalNanoseconds: UInt64 = 5_000_000_000) {
         guard pollingTask == nil else { return }
         refreshStatus()
+        refreshAgyUsage(minInterval: 0)
         pollingTask = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: intervalNanoseconds) }
                 catch { return }
                 guard !Task.isCancelled else { return }
                 self?.refreshStatus()
+                self?.refreshAgyUsage(minInterval: ComradexStore.agyRefreshInterval)
             }
         }
     }
@@ -96,12 +100,15 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         pollingTask?.cancel()
         pollingTask = nil
         refreshTask?.cancel()
+        agyRefreshTask?.cancel()
+        agyRefreshTask = nil
     }
 
     func menuWillOpen(_ menu: NSMenu) {
         rebuildMenu()
         isMenuOpen = true
         refreshStatus()
+        refreshAgyUsage(minInterval: ComradexStore.agyMenuOpenMinInterval)
     }
 
     func menuDidClose(_ menu: NSMenu) {
@@ -111,6 +118,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             rebuildMenu()
         }
         refreshStatus()
+        refreshAgyUsage(minInterval: ComradexStore.agyMenuOpenMinInterval)
     }
 
     func rebuildMenu() {
@@ -131,7 +139,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
 
         if let snapshot = store.snapshot {
-            addStatus(snapshot)
+            addStatus(snapshot, showsAgySection: store.agyUsage.isVisible)
         } else if let error = store.errorMessage {
             addInformationalItem(
                 error.contains("unknown variant") ? "Daemon update required" : "Comradex unavailable",
@@ -140,6 +148,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         } else {
             addInformationalItem("Connecting…", icon: "arrow.triangle.2.circlepath")
         }
+
+        addAgyUsage()
 
         if let message = store.resetMessage {
             addInformationalItem(message, icon: "arrow.counterclockwise")
@@ -169,13 +179,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         ))
     }
 
-    private func addStatus(_ snapshot: UIStatusSnapshot) {
+    private func addStatus(_ snapshot: UIStatusSnapshot, showsAgySection: Bool) {
         if snapshot.pools.isEmpty && snapshot.accounts.isEmpty {
             addInformationalItem("No pools or accounts configured", icon: "tray")
             return
         }
 
-        let showsPoolHeaders = snapshot.pools.count > 1
+        let showsPoolHeaders = snapshot.pools.count > 1 || showsAgySection
         poolLabels = Self.poolLabels(snapshot)
         // Pools hold one provider each. List Codex before Claude, keeping configured order.
         let pools = snapshot.pools.filter { !Self.isClaudePool($0, in: snapshot) }
@@ -201,6 +211,93 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         for account in snapshot.accounts where !renderedAccountNames.contains(account.name) {
             addAccount(account, pool: nil)
         }
+    }
+
+    private func addAgyUsage() {
+        switch store.agyUsage {
+        case .notInstalled:
+            return
+        case .loading:
+            menu.addItem(.sectionHeader(title: "Antigravity"))
+            addInformationalItem("Loading usage…", icon: "arrow.triangle.2.circlepath")
+        case .signInRequired(let message):
+            menu.addItem(.sectionHeader(title: "Antigravity"))
+            let item = NSMenuItem(title: "Antigravity · Sign-in required", action: nil, keyEquivalent: "")
+            item.toolTip = message
+            menu.addItem(item)
+        case .failed(let message):
+            menu.addItem(.sectionHeader(title: "Antigravity"))
+            addInformationalItem("Usage unavailable", icon: "exclamationmark.triangle.fill")
+            menu.items.last?.toolTip = message
+        case .loaded(let snapshot, let staleError):
+            menu.addItem(.sectionHeader(title: "Antigravity"))
+            if snapshot.groups.isEmpty {
+                let item = NSMenuItem(title: "No quota limits reported", action: nil, keyEquivalent: "")
+                item.toolTip = staleError ?? snapshot.responseText ?? snapshot.description
+                menu.addItem(item)
+                return
+            }
+            for group in snapshot.groups {
+                addAgyGroup(group)
+            }
+        }
+    }
+
+    private func addAgyGroup(_ group: AgyUsageGroup) {
+        let detail = agyGroupDetail(group)
+        let item = NSMenuItem(
+            title: [group.name, detail.isEmpty ? nil : detail].compactMap { $0 }.joined(separator: " · "),
+            action: nil,
+            keyEquivalent: ""
+        )
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        if !group.buckets.isEmpty {
+            submenu.addItem(.sectionHeader(title: "Usage Limits"))
+            for bucket in group.buckets {
+                let parts = [
+                    bucket.label,
+                    "\(bucket.remainingPercent)% left",
+                    retryDescription(bucket.resetsAtUnix).map { "resets in \($0)" },
+                ]
+                let limitItem = NSMenuItem(
+                    title: parts.compactMap { $0 }.joined(separator: " · "),
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                limitItem.isEnabled = false
+                limitItem.toolTip = bucket.description
+                submenu.addItem(limitItem)
+            }
+        }
+        let models = group.modelNames
+        if !models.isEmpty {
+            if !submenu.items.isEmpty { submenu.addItem(.separator()) }
+            submenu.addItem(.sectionHeader(title: "Models"))
+            for model in models {
+                let modelItem = NSMenuItem(title: model, action: nil, keyEquivalent: "")
+                modelItem.isEnabled = false
+                submenu.addItem(modelItem)
+            }
+        } else if let description = group.description {
+            if !submenu.items.isEmpty { submenu.addItem(.separator()) }
+            let note = NSMenuItem(title: description, action: nil, keyEquivalent: "")
+            note.isEnabled = false
+            submenu.addItem(note)
+        }
+        if !submenu.items.isEmpty {
+            item.submenu = submenu
+        }
+        menu.addItem(item)
+    }
+
+    private func agyGroupDetail(_ group: AgyUsageGroup) -> String {
+        guard let bucket = group.summaryBucket else { return "Usage pending" }
+        var detail = bucket.summaryText
+        if let reset = retryDescription(bucket.resetsAtUnix) {
+            detail += " · \(reset)"
+        }
+        return detail
     }
 
     private static func isClaudePool(_ pool: PoolSnapshot, in snapshot: UIStatusSnapshot) -> Bool {
@@ -433,8 +530,32 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
+    private func refreshAgyUsage(minInterval: TimeInterval) {
+        if agyRefreshTask != nil {
+            if minInterval == 0 {
+                Task { [weak self] in
+                    await self?.store.refreshAgyUsage(minInterval: 0)
+                }
+            }
+            return
+        }
+        agyRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            let before = store.agyUsage
+            await store.refreshAgyUsage(minInterval: minInterval)
+            agyRefreshTask = nil
+            guard store.agyUsage != before || (minInterval == 0 && store.agyUsage.isVisible) else { return }
+            if isMenuOpen {
+                hasDeferredMenuUpdate = true
+            } else {
+                rebuildMenu()
+            }
+        }
+    }
+
     @objc private func refreshSelected(_ sender: NSMenuItem) {
         refreshStatus(fetchUsage: true)
+        refreshAgyUsage(minInterval: 0)
     }
 
     @objc private func claudeUsageSelected(_ sender: NSMenuItem) {
