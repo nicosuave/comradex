@@ -4,7 +4,7 @@ use comradex::{browser, config::Config};
 use std::{
     fs,
     io::{Read, Write},
-    os::{fd::FromRawFd, unix::fs::PermissionsExt},
+    os::fd::FromRawFd,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     time::{Duration, Instant},
@@ -95,8 +95,23 @@ exit 9
 }
 
 fn script(path: &Path, content: &str) {
-    fs::write(path, content).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    // Write in a short-lived child process so the multi-threaded test runner
+    // never holds a writable descriptor to the script inode across a sibling
+    // thread's `fork()` (which can cause Linux `ETXTBSY`).
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "write-script"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(content.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
 }
 
 fn success(output: Output) {

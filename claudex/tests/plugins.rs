@@ -1,6 +1,29 @@
 use claude_codex_server::plugins::{PluginService, disabled_settings, enabled_key_id};
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+};
+
+fn write_script(path: &Path, content: &str, mode: &str) {
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod \"$2\" \"$1\"", "write-script"])
+        .arg(path)
+        .arg(mode)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(content.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -39,12 +62,15 @@ impl Fixture {
             {"id":"unrelated@test-market","enabled":true,"scope":"project","installPath":root,"projectPath":"/unrelated/project"}
         ],"available":[{"pluginId":"new@test-market","name":"new","marketplaceName":"test-market","description":"A new plugin","source":{"source":"url","url":"https://example.test/plugin.git"}}]}).to_string()).unwrap();
         let executable = dir.path().join("claude");
-        fs::write(&executable, r#"#!/bin/sh
+        write_script(
+            &executable,
+            r#"#!/bin/sh
 printf '%s\n' "$@" >> "$CLAUDE_CONFIG_DIR/commands"
 if [ -f "$CLAUDE_CONFIG_DIR/fail" ]; then printf 'native denied\n' >&2; exit 7; fi
 if [ "$2" = list ]; then cat "$CLAUDE_CONFIG_DIR/inventory.json"; else printf '{"success":true}\n'; fi
-"#).unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+"#,
+            "755",
+        );
         let service = PluginService::new(
             executable,
             Some(dir.path().to_owned()),
