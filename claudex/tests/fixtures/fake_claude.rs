@@ -26,7 +26,7 @@ fn delegation_action(action: &Value, agent: &str) {
     emit(
         json!({"type":"control_request","request_id":"delegation_call","request":{
         "subtype":"mcp_message","server_name":"codex_desktop","message":{"jsonrpc":"2.0","id":99,
-            "method":"tools/call","params":{"name":format!("claudex_agents__{}",action["tool"].as_str().unwrap()),"arguments":arguments}}}}),
+            "method":"tools/call","params":{"name":format!("comradex_agents__{}",action["tool"].as_str().unwrap()),"arguments":arguments}}}}),
     );
 }
 

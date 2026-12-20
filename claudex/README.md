@@ -111,12 +111,12 @@ See [self-hosted setup](DESKTOP.md#self-hosted-models-in-the-local-picker).
 ## Cross-harness agents
 
 In a routed chat, Codex can delegate a task to Claude, and Claude can delegate to
-Codex. Both receive the `claudex_agents` tools: `spawn_agent`, `list_agents`,
+Codex. Both receive the `comradex_agents` tools: `spawn_agent`, `list_agents`,
 `wait_agent`, `send_message`, `followup_task`, and `interrupt_agent`.
 
 For example, ask a Codex chat:
 
-> Use claudex_agents to spawn a Claude agent with model opus to review the parser
+> Use comradex_agents to spawn a Claude agent with model opus to review the parser
 > changes without editing files. Wait for its report, then address the findings.
 
 Children are native sessions linked to the parent's task tree. They receive a

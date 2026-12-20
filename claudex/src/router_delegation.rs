@@ -169,7 +169,7 @@ impl Router {
                 .iter()
                 .any(|tool| tool["name"] == delegation::NAMESPACE)
             {
-                anyhow::bail!("The claudex_agents namespace is reserved by the router");
+                anyhow::bail!("The comradex_agents namespace is reserved by the router");
             }
             let mut tools = tools;
             tools.push(delegation::dynamic_spec());
@@ -188,7 +188,7 @@ impl Router {
                 .iter()
                 .any(|tool| tool["name"] == delegation::NAMESPACE)
             {
-                anyhow::bail!("The claudex_agents namespace is reserved by the router");
+                anyhow::bail!("The comradex_agents namespace is reserved by the router");
             }
             tools.push(delegation::dynamic_spec());
             params["dynamicTools"] = json!(tools);
@@ -204,16 +204,16 @@ impl Router {
         let config = params.get_mut("config");
         if config
             .as_deref()
-            .is_some_and(|config| config.get("mcp_servers.claudex_agents").is_some())
+            .is_some_and(|config| config.get("mcp_servers.comradex_agents").is_some())
         {
-            anyhow::bail!("The claudex_agents MCP server name is reserved by the router");
+            anyhow::bail!("The comradex_agents MCP server name is reserved by the router");
         }
         let scope = uuid::Uuid::new_v4().to_string();
         let bridge = Bridge::bind(scope.clone(), calls)?;
         if !params["config"].is_object() {
             params["config"] = json!({});
         }
-        params["config"]["mcp_servers.claudex_agents"] = bridge.config()?;
+        params["config"]["mcp_servers.comradex_agents"] = bridge.config()?;
         self.agents.bridges.insert(scope.clone(), bridge);
         Ok(Some(scope))
     }
@@ -257,7 +257,10 @@ impl Router {
 
     pub(super) fn agent_dynamic_call(&mut self, side: Side, message: &Value) -> bool {
         if message["method"] != "item/tool/call"
-            || message["params"]["namespace"] != delegation::NAMESPACE
+            || !matches!(
+                message["params"]["namespace"].as_str(),
+                Some(delegation::NAMESPACE | delegation::LEGACY_NAMESPACE)
+            )
         {
             return false;
         }

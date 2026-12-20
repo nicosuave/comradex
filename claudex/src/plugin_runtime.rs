@@ -10,6 +10,69 @@ use std::{
     path::PathBuf,
 };
 
+pub const ACP_SEARCH_TOOL: &str = "codex_plugin_search";
+pub const ACP_CALL_TOOL: &str = "codex_plugin_call";
+
+const DIRECT_MCP_NOTE: &str = "Codex plugin MCP tools are available through the codex_desktop MCP server; descriptions identify their original server/tool names. Desktop-bound tools retain their desktop-provided names.\n";
+const ACP_PROXY_MCP_NOTE: &str = "Codex plugin MCP tools are accessed through the codex_desktop MCP server via `codex_plugin_search` (search by keyword, server, or tool name to inspect matching identifiers and input schemas) and `codex_plugin_call` (invoke a discovered `<server>/<name>` tool with its arguments). Desktop-bound tools retain their desktop-provided names.\n";
+
+pub fn acp_search_tool() -> Tool {
+    Tool {
+        name: ACP_SEARCH_TOOL.into(),
+        namespace: None,
+        mcp_name: ACP_SEARCH_TOOL.into(),
+        description: "Search available Codex plugin and connector tools by keyword, server, or tool name. Returns matching '<server>/<name>' identifiers, descriptions, and input schemas for codex_plugin_call.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Case-insensitive keywords matching server, tool name, or description. Omit to list tools."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0
+                }
+            },
+            "additionalProperties": false
+        }),
+    }
+}
+
+pub fn acp_call_tool() -> Tool {
+    Tool {
+        name: ACP_CALL_TOOL.into(),
+        namespace: None,
+        mcp_name: ACP_CALL_TOOL.into(),
+        description: "Invoke a Codex plugin or connector tool discovered via codex_plugin_search.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "tool": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Tool identifier '<server>/<name>' (or codex_plugin_* id) from codex_plugin_search."
+                },
+                "arguments": {
+                    "type": "object",
+                    "description": "Arguments object matching the tool's inputSchema."
+                }
+            },
+            "required": ["tool"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+pub fn acp_proxy_specs() -> Vec<Value> {
+    vec![acp_search_tool().mcp_spec(), acp_call_tool().mcp_spec()]
+}
+
 #[derive(Clone)]
 pub struct Runtime {
     pub client: Client,
@@ -319,7 +382,7 @@ impl Runtime {
                 "\nCodex connector {name} guidance:\n{description}\n"
             ));
         }
-        instructions.push_str("Codex plugin MCP tools are available through the codex_desktop MCP server; descriptions identify their original server/tool names. Desktop-bound tools retain their desktop-provided names.\n");
+        instructions.push_str(DIRECT_MCP_NOTE);
         Ok(Self {
             client,
             thread_id,
@@ -327,6 +390,93 @@ impl Runtime {
             descriptors,
             instructions,
         })
+    }
+
+    pub fn acp_instructions(&self) -> String {
+        if self.tools.is_empty() {
+            self.instructions.replace(DIRECT_MCP_NOTE, "")
+        } else {
+            self.instructions
+                .replace(DIRECT_MCP_NOTE, ACP_PROXY_MCP_NOTE)
+        }
+    }
+
+    pub fn search_tools(&self, query: Option<&str>, limit: usize, offset: usize) -> Value {
+        let tokens: Vec<String> = query
+            .unwrap_or("")
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        let mut entries: Vec<(&String, &Tool, &String, &String)> = self
+            .tools
+            .iter()
+            .filter_map(|(mcp_name, (tool, server, native_name))| {
+                if tokens.is_empty() {
+                    return Some((mcp_name, tool, server, native_name));
+                }
+                let haystack = format!(
+                    "{server}/{native_name} {mcp_name} {}",
+                    tool.description
+                )
+                .to_lowercase();
+                tokens
+                    .iter()
+                    .all(|token| haystack.contains(token))
+                    .then_some((mcp_name, tool, server, native_name))
+            })
+            .collect();
+        entries.sort_by(|a, b| (a.2, a.3, a.0).cmp(&(b.2, b.3, b.0)));
+        let total = entries.len();
+        let limit = limit.clamp(1, 50);
+        let tools: Vec<Value> = entries
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(mcp_name, tool, server, native_name)| {
+                json!({
+                    "tool": format!("{server}/{native_name}"),
+                    "id": mcp_name,
+                    "server": server,
+                    "name": native_name,
+                    "description": tool.description,
+                    "inputSchema": tool.input_schema,
+                })
+            })
+            .collect();
+        json!({
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "tools": tools,
+        })
+    }
+
+    pub fn resolve_tool(&self, identifier: &str) -> Option<(&str, &Tool, &str, &str)> {
+        if let Some((mcp_name, (tool, server, native_name))) = self.tools.get_key_value(identifier)
+        {
+            return Some((
+                mcp_name.as_str(),
+                tool,
+                server.as_str(),
+                native_name.as_str(),
+            ));
+        }
+        self.tools
+            .iter()
+            .find(|(_, (_, server, native_name))| {
+                identifier
+                    .strip_prefix(server.as_str())
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .is_some_and(|rest| rest == native_name)
+            })
+            .map(|(mcp_name, (tool, server, native_name))| {
+                (
+                    mcp_name.as_str(),
+                    tool,
+                    server.as_str(),
+                    native_name.as_str(),
+                )
+            })
     }
 
     pub async fn call(&self, name: &str, arguments: Value) -> RpcResult<Value> {

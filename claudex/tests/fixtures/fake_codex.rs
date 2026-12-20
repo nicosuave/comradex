@@ -339,11 +339,11 @@ fn main() {
                 started["modelProvider"] = json!(provider);
                 thread_configs.insert(id.clone(), p["config"].clone());
                 effective.insert(id.clone(), settings(p));
-                if p["config"]["mcp_servers.claudex_agents"].is_object() {
+                if p["config"]["mcp_servers.comradex_agents"].is_object() {
                     mcps.insert(
                         id.clone(),
                         Arc::new(Mutex::new(Mcp::start(
-                            &p["config"]["mcp_servers.claudex_agents"],
+                            &p["config"]["mcp_servers.comradex_agents"],
                         ))),
                     );
                 }
@@ -446,12 +446,12 @@ fn main() {
             "thread/read" | "thread/resume" => {
                 let thread_id = p["threadId"].as_str().unwrap();
                 if method == "thread/resume"
-                    && p["config"]["mcp_servers.claudex_agents"].is_object()
+                    && p["config"]["mcp_servers.comradex_agents"].is_object()
                 {
                     mcps.insert(
                         thread_id.into(),
                         Arc::new(Mutex::new(Mcp::start(
-                            &p["config"]["mcp_servers.claudex_agents"],
+                            &p["config"]["mcp_servers.comradex_agents"],
                         ))),
                     );
                 }

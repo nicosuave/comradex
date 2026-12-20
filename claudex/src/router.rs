@@ -1992,10 +1992,12 @@ impl Router {
             }
         }
         if let Some(config) = params["config"].as_object_mut() {
+            config.remove("mcp_servers.comradex_agents");
             config.remove("mcp_servers.claudex_agents");
         }
         if let Some(tools) = params["dynamicTools"].as_array_mut() {
-            tools.retain(|tool| *tool != crate::delegation::dynamic_spec());
+            let legacy = crate::delegation::dynamic_spec_for(crate::delegation::LEGACY_NAMESPACE);
+            tools.retain(|tool| *tool != crate::delegation::dynamic_spec() && *tool != legacy);
         }
         let mut start = json!({"method":"thread/start","params":params});
         if let Err(failure) = self.prepare_agent_tools(side, &mut start) {
