@@ -1853,3 +1853,37 @@ async fn antigravity_steers_mid_turn_with_concurrent_session_prompt() {
     );
     client.close().await;
 }
+
+#[tokio::test]
+async fn antigravity_cancelled_steer_before_opening_end_turn_is_preserved() {
+    let state = tempfile::tempdir().unwrap();
+    let mut client = Client::spawn(state.path(), &["--antigravity"]).await;
+    let thread = client.thread(full_access()).await;
+
+    let turn = client.start(&thread, "wait-concurrent-steer-cancel").await;
+    let _ = client
+        .until(|frame| {
+            frame["method"] == "item/agentMessage/delta"
+                && frame["params"]["threadId"] == thread
+                && frame["params"]["turnId"] == turn
+        })
+        .await;
+    client
+        .ok(
+            "turn/steer",
+            json!({
+                "threadId": thread,
+                "expectedTurnId": turn,
+                "input": [{"type": "text", "text": "cancel this steer"}]
+            }),
+        )
+        .await;
+
+    let completed = client.completed(&turn).await;
+    assert_eq!(completed["status"], "failed", "{completed}");
+    assert_eq!(
+        completed["error"]["message"], "The agent cancelled the turn",
+        "{completed}"
+    );
+    client.close().await;
+}

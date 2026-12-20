@@ -227,8 +227,9 @@ impl Agent {
     /// used by T3 Code's `antigravitySteersWithPrompt`) or an explicit
     /// `promptCapabilities.concurrentSteer` advertisement.
     fn supports_concurrent_prompt_steer(&self) -> bool {
-        if self.capabilities["promptCapabilities"]["concurrentSteer"] == true {
-            return true;
+        if let Some(explicit) = self.capabilities["promptCapabilities"]["concurrentSteer"].as_bool()
+        {
+            return explicit;
         }
         let is_antigravity = self.capabilities["_meta"]["antigravity"].is_object()
             || self.info["name"]
@@ -237,21 +238,34 @@ impl Agent {
         is_antigravity
             && self.info["version"]
                 .as_str()
-                .and_then(parse_semver_prefix)
-                .is_some_and(|version| version >= (1, 5, 0))
+                .and_then(parse_semver)
+                .is_some_and(|version| version >= (1, 5, 0, true))
     }
 }
 
-/// Parse leading `major.minor[.patch]` integers from a version string such as
-/// `"1.6.1"` or `"1.5.0-rc.1"`.
-fn parse_semver_prefix(version: &str) -> Option<(u64, u64, u64)> {
-    let core = version.trim().trim_start_matches('v');
-    let core = core.split(['-', '+']).next()?;
+/// Parse `major.minor[.patch][-prerelease][+build]` into `(major, minor, patch, is_stable)`.
+/// Rejects trailing non-semver components and orders prereleases before their
+/// corresponding stable release (`1.5.0-rc.1` < `1.5.0` < `1.6.0-rc.1`).
+fn parse_semver(version: &str) -> Option<(u64, u64, u64, bool)> {
+    let version = version.trim();
+    let version = version.strip_prefix('v').unwrap_or(version);
+    let without_build = version.split_once('+').map_or(version, |(head, _)| head);
+    let (core, is_stable) = match without_build.split_once('-') {
+        Some((head, pre)) if !pre.is_empty() => (head, false),
+        Some(_) => return None,
+        None => (without_build, true),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next().map_or(Some(0), |part| part.parse().ok())?;
-    Some((major, minor, patch))
+    let patch = match parts.next() {
+        Some(part) => part.parse().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, is_stable))
 }
 
 enum CommandInput {
@@ -522,6 +536,8 @@ impl AcpBackend {
             woken_idle_deadline: None,
             in_flight_prompts,
             active_prompts: HashSet::new(),
+            latest_prompt_id: None,
+            latest_prompt_cancelled: false,
             prompt_activity: false,
             deferred_error: None,
             cancelled: false,
@@ -1045,6 +1061,11 @@ struct Driver {
     /// Driver-local mirror of `in_flight_prompts` (prompts dispatched and not
     /// yet observed via `Incoming::PromptFinished`).
     active_prompts: HashSet<i64>,
+    /// JSON-RPC id of the most recently dispatched `session/prompt` in the
+    /// current turn, plus whether it reported `cancelled` while an earlier
+    /// prompt was still settling.
+    latest_prompt_id: Option<i64>,
+    latest_prompt_cancelled: bool,
     /// True once the agent has emitted its first activity for the current
     /// prompt batch, ensuring concurrent steers never overtake the opening prompt.
     prompt_activity: bool,
@@ -1388,27 +1409,27 @@ impl Driver {
             .await
         {
             self.in_flight_prompts.lock().unwrap().remove(&id);
-            let message = format!("ACP session/prompt failed: {error:#}");
             if was_running {
-                self.deferred_error.get_or_insert(message);
-                return Ok(());
+                // A timed-out or failed write may have left a partial frame on
+                // stdin; fail the transport instead of continuing on a broken pipe.
+                return Err(error.context("ACP concurrent session/prompt write failed"));
             }
+            let message = format!("ACP session/prompt failed: {error:#}");
             self.queue.clear();
             self.active_tools.clear();
             self.woken = false;
             self.woken_idle_deadline = None;
             let interrupted = std::mem::take(&mut self.cancelled);
             let usage = self.turn_usage.take();
-            return self
-                .emit(result_frame(
-                    interrupted,
-                    Some(&message),
-                    usage,
-                    self.context_window,
-                ))
-                .await;
+            let mut result = result_frame(interrupted, Some(&message), usage, self.context_window);
+            if interrupted {
+                result["acp_stop_reason"] = json!("cancelled");
+            }
+            return self.emit(result).await;
         }
         self.active_prompts.insert(id);
+        self.latest_prompt_id = Some(id);
+        self.latest_prompt_cancelled = false;
         if !was_running {
             self.prompt_activity = false;
         }
@@ -1423,6 +1444,9 @@ impl Driver {
             Ok(response) => {
                 self.record_usage(&response["usage"]);
                 let stop = response["stopReason"].as_str().unwrap_or("end_turn");
+                if stop == "cancelled" && self.latest_prompt_id == Some(id) {
+                    self.latest_prompt_cancelled = true;
+                }
                 if self.is_running() {
                     // A concurrent steer prompt is still carrying this turn.
                     // Wait until the last in-flight prompt returns before
@@ -1434,9 +1458,12 @@ impl Driver {
                     return Ok(true);
                 }
                 self.prompt_activity = false;
+                let latest_cancelled = std::mem::take(&mut self.latest_prompt_cancelled);
+                self.latest_prompt_id = None;
+                let interrupted = self.cancelled || stop == "cancelled" || latest_cancelled;
                 if self.deferred_error.is_none()
+                    && !interrupted
                     && stop == "end_turn"
-                    && !self.cancelled
                     && let Some(next) = self.queue.pop_front()
                 {
                     self.start_prompt(next).await?;
@@ -1446,7 +1473,8 @@ impl Driver {
                 self.active_tools.clear();
                 self.woken = false;
                 self.woken_idle_deadline = None;
-                let error = self.deferred_error.take().or_else(|| match stop {
+                let effective_stop = if interrupted { "cancelled" } else { stop };
+                let error = self.deferred_error.take().or_else(|| match effective_stop {
                     "end_turn" => None,
                     "cancelled" => Some("The agent cancelled the turn".to_owned()),
                     "max_tokens" => Some("The agent stopped at its maximum token limit".to_owned()),
@@ -1456,7 +1484,6 @@ impl Driver {
                     "refusal" => Some("The agent refused to continue".to_owned()),
                     other => Some(format!("The agent stopped: {other}")),
                 });
-                let interrupted = self.cancelled || stop == "cancelled";
                 self.cancelled = false;
                 let mut result = result_frame(
                     interrupted,
@@ -1464,7 +1491,7 @@ impl Driver {
                     self.turn_usage.take(),
                     self.context_window,
                 );
-                result["acp_stop_reason"] = json!(stop);
+                result["acp_stop_reason"] = json!(effective_stop);
                 self.emit(result).await?;
             }
             Err(error) => {
@@ -1474,20 +1501,21 @@ impl Driver {
                     return Ok(true);
                 }
                 self.prompt_activity = false;
+                let latest_cancelled = std::mem::take(&mut self.latest_prompt_cancelled);
+                self.latest_prompt_id = None;
                 self.queue.clear();
                 self.active_tools.clear();
                 self.woken = false;
                 self.woken_idle_deadline = None;
-                let interrupted = std::mem::take(&mut self.cancelled);
+                let interrupted = std::mem::take(&mut self.cancelled) || latest_cancelled;
                 let usage = self.turn_usage.take();
                 let final_error = self.deferred_error.take().unwrap_or(message);
-                self.emit(result_frame(
-                    interrupted,
-                    Some(&final_error),
-                    usage,
-                    self.context_window,
-                ))
-                .await?;
+                let mut result =
+                    result_frame(interrupted, Some(&final_error), usage, self.context_window);
+                if interrupted {
+                    result["acp_stop_reason"] = json!("cancelled");
+                }
+                self.emit(result).await?;
             }
         }
         Ok(true)
@@ -1665,6 +1693,17 @@ impl Driver {
         }
         let call = &params["toolCall"];
         let call_id = call["toolCallId"].as_str().unwrap_or("").to_owned();
+        let key = format!("acp-permission-{id}");
+        // Register the pending permission BEFORE synthesizing the tool update so
+        // `update()` cannot flush queued concurrent steers ahead of this approval.
+        self.permissions.insert(
+            key.clone(),
+            PermissionRequest {
+                id,
+                call_id: call_id.clone(),
+                options: params["options"].as_array().cloned().unwrap_or_default(),
+            },
+        );
         if !self.tool_state.contains_key(&call_id) {
             // Ensure the item exists before its approval is shown.
             let mut update = call.clone();
@@ -1680,15 +1719,6 @@ impl Driver {
         }
         let state = self.tool_state[&call_id].clone();
         let (tool, input) = permission_subject(&state, &self.desktop_tool_names);
-        let key = format!("acp-permission-{id}");
-        self.permissions.insert(
-            key.clone(),
-            PermissionRequest {
-                id,
-                call_id: call_id.clone(),
-                options: params["options"].as_array().cloned().unwrap_or_default(),
-            },
-        );
         self.woken_idle_deadline = None;
         self.emit(json!({"type":"control_request","request_id":key,"request":{
             "subtype":"can_use_tool","tool_name":tool,"input":input,"tool_use_id":call_id,
@@ -2180,11 +2210,27 @@ mod tests {
             agent("Antigravity ACP Server", "1.5.0", json!({})).supports_concurrent_prompt_steer()
         );
         assert!(
-            agent("Antigravity ACP Server", "1.5.0-rc.1", json!({}))
+            !agent("Antigravity ACP Server", "1.5.0-rc.1", json!({}))
+                .supports_concurrent_prompt_steer()
+        );
+        assert!(
+            agent("Antigravity ACP Server", "1.6.0-rc.1", json!({}))
+                .supports_concurrent_prompt_steer()
+        );
+        assert!(
+            !agent("Antigravity ACP Server", "1.5.0.extra", json!({}))
                 .supports_concurrent_prompt_steer()
         );
         assert!(
             !agent("Antigravity ACP Server", "1.4.9", json!({})).supports_concurrent_prompt_steer()
+        );
+        assert!(
+            !agent(
+                "Antigravity ACP Server",
+                "1.6.1",
+                json!({"promptCapabilities":{"concurrentSteer":false}})
+            )
+            .supports_concurrent_prompt_steer()
         );
         assert!(!agent("fake-acp", "2.0.0", json!({})).supports_concurrent_prompt_steer());
         assert!(

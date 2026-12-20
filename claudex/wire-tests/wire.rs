@@ -4134,28 +4134,34 @@ async fn claude_keeps_system_prompt_snapshot_on_unless_instructions_change() {
     assert_eq!(s2["pid"], s1["pid"]);
     assert_eq!(s2["systemPromptSnapshot"], "on", "{s2}");
 
-    // Unchanged fork also keeps snapshot on.
-    let same_fork = client.ok("thread/fork", json!({"threadId": thread})).await["thread"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let tf1 = client.start(&same_fork, "live-state").await;
-    let sf1 = parse_live(&client.completed(&tf1).await);
-    assert_eq!(sf1["systemPromptSnapshot"], "on", "{sf1}");
-
-    // Side-chat fork with overridden instructions disables snapshot so Claude honors them.
-    let side_fork = client
+    // Cold resume on the same thread (e.g. switching to bypassPermissions)
+    // still keeps snapshot on because effective instructions did not change.
+    let t_cold = client
         .ok(
-            "thread/fork",
-            json!({"threadId": thread, "developerInstructions": "Side guidance"}),
+            "turn/start",
+            json!({
+                "threadId": thread,
+                "input": [{"type":"text","text":"live-state","text_elements":[]}],
+                "approvalPolicy": "never"
+            }),
         )
-        .await["thread"]["id"]
+        .await["turn"]["id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let tf2 = client.start(&side_fork, "live-state").await;
-    let sf2 = parse_live(&client.completed(&tf2).await);
-    assert_eq!(sf2["systemPromptSnapshot"], "off", "{sf2}");
+    let s_cold = parse_live(&client.completed(&t_cold).await);
+    assert_ne!(s_cold["pid"], s1["pid"]);
+    assert_eq!(s_cold["systemPromptSnapshot"], "on", "{s_cold}");
+
+    // Forking allocates a new thread ID and visualization directory, so the
+    // fork disables the parent snapshot rather than inheriting stale paths.
+    let fork = client.ok("thread/fork", json!({"threadId": thread})).await["thread"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tf1 = client.start(&fork, "live-state").await;
+    let sf1 = parse_live(&client.completed(&tf1).await);
+    assert_eq!(sf1["systemPromptSnapshot"], "off", "{sf1}");
 
     // Changing developerInstructions on the original thread disables snapshot on restart.
     client
@@ -4166,7 +4172,7 @@ async fn claude_keeps_system_prompt_snapshot_on_unless_instructions_change() {
         .await;
     let t3 = client.start(&thread, "live-state").await;
     let s3 = parse_live(&client.completed(&t3).await);
-    assert_ne!(s3["pid"], s1["pid"]);
+    assert_ne!(s3["pid"], s_cold["pid"]);
     assert_eq!(s3["systemPromptSnapshot"], "off", "{s3}");
     client.close().await;
 }

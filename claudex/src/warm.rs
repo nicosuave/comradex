@@ -113,6 +113,7 @@ pub struct Parked {
 /// Where an idle session goes when Claude starts work by itself.
 pub struct Wake {
     pub thread_id: String,
+    pub session_id: String,
     pub events: mpsc::Sender<crate::server::Event>,
 }
 
@@ -236,6 +237,7 @@ async fn watch(
                         woke.store(true, Ordering::Relaxed);
                         let woke = crate::server::Event::Woke {
                             thread_id: wake.thread_id,
+                            session_id: wake.session_id,
                             key,
                             session,
                         };

@@ -1226,7 +1226,9 @@ fn main() {
                     .unwrap_or_else(|| fail("prompt for an unknown session"));
                 agent.cancelled = false;
                 let prompt_cmd = script(&params["prompt"]);
-                if prompt_cmd == "wait-concurrent-steer" {
+                if prompt_cmd == "wait-concurrent-steer"
+                    || prompt_cmd == "wait-concurrent-steer-cancel"
+                {
                     // Emit activity for the first prompt, then wait for a
                     // concurrent `session/prompt` steer BEFORE returning
                     // `end_turn` for the first prompt (matching agy >= 1.5.0).
@@ -1263,6 +1265,17 @@ fn main() {
                     };
                     let steer_id = steer_msg["id"].clone();
                     let steer_text = script(&steer_msg["params"]["prompt"]);
+                    if prompt_cmd == "wait-concurrent-steer-cancel" {
+                        // Out-of-order completion: newer steer cancels BEFORE
+                        // prompt 1 returns `end_turn`; cancellation must not be swallowed.
+                        agent.respond(
+                            &steer_id,
+                            "session/prompt",
+                            json!({"stopReason": "cancelled"}),
+                        );
+                        agent.respond(&id, "session/prompt", json!({"stopReason": "end_turn"}));
+                        continue;
+                    }
                     // 1) Handoff: first prompt completes with end_turn while
                     //    the concurrent steer prompt carries the turn forward.
                     agent.respond(

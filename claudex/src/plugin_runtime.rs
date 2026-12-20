@@ -361,10 +361,17 @@ impl Runtime {
                 break;
             }
         }
-        // Sort by (server, tool) and derive deterministic MCP names from the
-        // tool identity so server discovery order or unrelated tool churn never
-        // renumbers tools or invalidates prompt caches across cold resumes.
-        raw_tools.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        // Sort by (server, tool, descriptor) and deduplicate identical
+        // `(server, tool)` entries so conflicting duplicates stay deterministic
+        // regardless of discovery order, then derive stable MCP names from the
+        // tool identity so server order or unrelated tool churn never renumbers
+        // tools or invalidates prompt caches across cold resumes.
+        raw_tools.sort_by(|a, b| {
+            (&a.0, &a.1)
+                .cmp(&(&b.0, &b.1))
+                .then_with(|| a.2.to_string().cmp(&b.2.to_string()))
+        });
+        raw_tools.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
         let mut tools = BTreeMap::new();
         let mut descriptors = BTreeMap::new();
         for (server_name, name, spec) in raw_tools {
