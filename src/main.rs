@@ -111,10 +111,10 @@ enum CommandName {
         /// Argument to pass to the agent. Repeat for each argument.
         #[arg(long = "agent-arg", allow_hyphen_values = true)]
         args: Vec<String>,
-        /// Default ACP model identifier for the agent.
+        /// Default ACP model identifier or glob pattern (for example `gemini-*`) for the agent.
         #[arg(long)]
         model: String,
-        /// Expose another model from this agent. Repeat to select several.
+        /// Expose another model or glob pattern (for example `gemini-*`) from this agent. Repeat to select several.
         #[arg(long = "include-model")]
         include_models: Vec<String>,
         #[arg(long)]

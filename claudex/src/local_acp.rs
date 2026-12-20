@@ -56,6 +56,16 @@ impl LocalAcp {
         std::iter::once(self.model.as_str()).chain(self.include_models.iter().map(String::as_str))
     }
 
+    pub fn matches_model(&self, model: &str) -> bool {
+        if model.trim().is_empty()
+            || model == DEFAULT_MODEL
+            || crate::router::native_claude_alias(model)
+        {
+            return false;
+        }
+        self.models().any(|pattern| matches_pattern(pattern, model))
+    }
+
     fn validate(&self, dedicated: bool) -> Result<()> {
         if !self.executable.is_absolute() {
             bail!("Local ACP executable must be an absolute path");
@@ -76,11 +86,19 @@ impl LocalAcp {
             {
                 continue;
             }
+            if dedicated && has_wildcard(model) {
+                bail!("Dedicated ACP model must be concrete or {DEFAULT_MODEL}: {model:?}");
+            }
             if model.trim().is_empty()
                 || model == crate::acp::DEFAULT_MODEL
                 || crate::router::native_claude_alias(model)
             {
                 bail!("Select a distinct, concrete local ACP model: {model:?}");
+            }
+            if has_wildcard(model) && unsafe_wildcard_pattern(model) {
+                bail!(
+                    "Local ACP wildcard pattern {model:?} must start with a concrete non-Claude/non-Codex prefix (for example `gemini-*`); use `--model {DEFAULT_MODEL}` to expose all models qualified by provider"
+                );
             }
             if !seen.insert(model) {
                 bail!("Duplicate local ACP model: {model}");
@@ -181,7 +199,7 @@ impl HostedAcp {
     }
 
     pub fn admits_model(&self, model: &str) -> bool {
-        self.uses_qualified_models() || self.agent.models().any(|id| id == model)
+        self.uses_qualified_models() || self.agent.matches_model(model)
     }
 
     pub fn uses_qualified_models(&self) -> bool {
@@ -225,5 +243,156 @@ impl HostedAcp {
             codex_plugins,
         };
         transport::serve_facade(&endpoint, state, config, provider, shutdown).await
+    }
+}
+
+const RESERVED_WILDCARD_PROBES: &[&str] = &[
+    DEFAULT_MODEL,
+    "opus",
+    "sonnet",
+    "haiku",
+    "fable",
+    "claude-opus",
+    "claude-sonnet",
+    "claude-haiku",
+    "gpt-5",
+    "gpt-5.4",
+    "gpt-4o",
+    "o1",
+    "o3",
+    "o4-mini",
+    "codex-mini",
+];
+
+const RESERVED_WILDCARD_PREFIXES: &[&str] =
+    &["acp:", "claude-", "gpt-", "codex-", "o1-", "o3-", "o4-"];
+
+pub fn has_wildcard(pattern: &str) -> bool {
+    pattern.contains(['*', '?'])
+}
+
+/// Glob matching for local ACP model filters (`*` matches any sequence of
+/// characters; `?` matches any single character).
+pub fn matches_pattern(pattern: &str, candidate: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = candidate.chars().collect();
+    let (mut pi, mut si) = (0, 0);
+    let (mut star_pi, mut star_si) = (None, 0);
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_si = si;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn unsafe_wildcard_pattern(pattern: &str) -> bool {
+    pattern.starts_with(['*', '?'])
+        || RESERVED_WILDCARD_PREFIXES
+            .iter()
+            .any(|prefix| pattern.starts_with(prefix))
+        || RESERVED_WILDCARD_PROBES
+            .iter()
+            .any(|probe| matches_pattern(pattern, probe))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(model: &str, include_models: &[&str]) -> LocalAcp {
+        LocalAcp {
+            executable: PathBuf::from("/opt/homebrew/bin/agy"),
+            args: vec!["acp".into()],
+            provider_id: "agy".into(),
+            provider_name: "Antigravity".into(),
+            model: model.into(),
+            include_models: include_models.iter().map(|s| (*s).into()).collect(),
+            initialize_timeout_seconds: 60,
+            paused: false,
+        }
+    }
+
+    #[test]
+    fn wildcard_matches_expected_models_and_excludes_native_claude() {
+        let hosted = HostedAcp::local(sample("gemini-4-neon", &["gemini-*"]));
+        hosted.validate().unwrap();
+        assert!(hosted.admits_model("gemini-4-neon"));
+        assert!(hosted.admits_model("gemini-4-carbon"));
+        assert!(hosted.admits_model("gemini-helium"));
+        assert!(hosted.admits_model("gemini-pro-orchestrator"));
+        assert!(!hosted.admits_model("claude-opus-5-5"));
+        assert!(!hosted.admits_model("claude-sonnet-5-5"));
+        assert!(!hosted.admits_model("opus"));
+        assert!(!hosted.admits_model("gpt-5.4"));
+        assert!(!hosted.admits_model(DEFAULT_MODEL));
+    }
+
+    #[test]
+    fn wildcard_as_primary_model_works_for_local_acp_only() {
+        let local = HostedAcp::local(sample("gemini-*", &[]));
+        local.validate().unwrap();
+        assert!(!local.uses_qualified_models());
+        assert!(local.admits_model("gemini-4-carbon"));
+        assert!(local.admits_model("gemini-helium"));
+        assert!(!local.admits_model("claude-opus-5-5"));
+
+        let dedicated = HostedAcp {
+            agent: sample("gemini-*", &[]),
+            dedicated_root: Some(PathBuf::from("/tmp/dedicated")),
+        };
+        assert!(dedicated.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_broad_or_colliding_wildcards() {
+        for bad in [
+            "*",
+            "*gemini*",
+            "?emini-*",
+            "g*",
+            "c*",
+            "o*",
+            "d*",
+            "claude-*",
+            "gpt-*",
+            "gpt-5-*",
+            "codex-*",
+            "o3-*",
+            "default*",
+            "acp:agy/*",
+        ] {
+            let config = sample("gemini-4-neon", &[bad]);
+            assert!(
+                config.validate(false).is_err(),
+                "expected wildcard {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_matcher_handles_stars_and_question_marks() {
+        assert!(matches_pattern("gemini-*", "gemini-4-carbon"));
+        assert!(matches_pattern("gemini-*", "gemini-"));
+        assert!(matches_pattern("gemini-*-neon", "gemini-4-neon"));
+        assert!(!matches_pattern("gemini-*-neon", "gemini-4-carbon"));
+        assert!(matches_pattern("gemini-?-neon", "gemini-4-neon"));
+        assert!(!matches_pattern("gemini-?-neon", "gemini-40-neon"));
+        assert!(matches_pattern("a*b*c", "axbybzc"));
+        assert!(!matches_pattern("a*b*c", "axbybz"));
     }
 }

@@ -2961,6 +2961,74 @@ async fn selected_local_acp_models_join_the_picker_and_adopt_only_their_own_chat
 }
 
 #[tokio::test]
+async fn wildcard_local_acp_pattern_admits_matching_models_and_routes_turns() {
+    let facade = Facade::start_with_acp(|root| claude_codex_server::local_acp::LocalAcp {
+        executable: env!("CARGO_BIN_EXE_fake-acp").into(),
+        args: vec![
+            format!("--store={}", root.join("native-acp").display()),
+            "--extra-model".into(),
+            "--claude-model".into(),
+        ],
+        provider_id: "fake-provider".into(),
+        provider_name: "Fake Provider".into(),
+        model: "fake-b".into(),
+        include_models: vec!["fake-?".into()],
+        initialize_timeout_seconds: 3,
+        paused: false,
+    })
+    .await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    let catalog = desktop.ok("model/list", json!({})).await;
+    let models = catalog["data"].as_array().unwrap();
+    for model in [
+        "gpt-fake",
+        "opus",
+        "fake-claude",
+        "fake-a",
+        "fake-b",
+        "fake-c",
+    ] {
+        assert_eq!(
+            models.iter().filter(|entry| entry["id"] == model).count(),
+            1,
+            "expected {model} once in {models:?}"
+        );
+    }
+    assert!(
+        models.iter().all(|entry| entry["id"] != "claude-opus-5-5"),
+        "ACP Claude model should not match fake-? wildcard: {models:?}"
+    );
+
+    let thread = desktop
+        .thread(json!({"model": "fake-c", "sandbox": "danger-full-access"}))
+        .await;
+    let turn = desktop.turn(&thread, "fake-c", "history").await;
+    assert!(turn.get("error").is_none(), "{turn}");
+    let reply = desktop
+        .until(|frame| {
+            frame["method"] == "item/completed"
+                && frame["params"]["threadId"] == thread
+                && frame["params"]["item"]["type"] == "agentMessage"
+        })
+        .await;
+    assert!(
+        reply["params"]["item"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("model=fake-c"),
+        "{reply}"
+    );
+    let completed = desktop.completed(&thread).await;
+    assert_eq!(
+        completed["params"]["turn"]["status"], "completed",
+        "{completed}"
+    );
+    let read = desktop.ok("thread/read", json!({"threadId": thread})).await;
+    assert_eq!(read["thread"]["modelProvider"], "fake-provider");
+    assert_eq!(read["thread"]["model"], "fake-c");
+}
+
+#[tokio::test]
 async fn a_prewarmed_codex_thread_moves_to_claude_on_its_first_claude_turn() {
     let facade = Facade::start(env!("CARGO_BIN_EXE_fake-claude")).await;
     let mut desktop = Desktop::connect(&facade.socket, 0).await;
