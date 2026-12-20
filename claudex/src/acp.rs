@@ -97,6 +97,22 @@ const WOKEN_SETTLE_AFTER_TEXT: Duration = Duration::from_secs(3);
 const WOKEN_SETTLE_AFTER_USAGE: Duration = Duration::from_secs(2);
 const WOKEN_SETTLE_AFTER_ACTIVITY: Duration = Duration::from_secs(30);
 
+/// ACP updates that an idle agent can emit without starting active work.
+/// Shared by `warm::quiet` and `Driver::update` so every waking update settles.
+pub fn is_quiet_update(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        Some(
+            "available_commands_update"
+                | "current_mode_update"
+                | "config_option_update"
+                | "session_info_update"
+                | "usage_update"
+                | "user_message_chunk"
+        ) | None
+    )
+}
+
 type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, RpcFailure>>>>>;
 
 /// A JSON-RPC error returned by the agent, or a transport failure (code None).
@@ -116,6 +132,7 @@ impl std::error::Error for RpcFailure {}
 
 enum Incoming {
     Message(Value),
+    PromptFinished(Result<Value, RpcFailure>),
     Closed { success: bool, message: String },
 }
 
@@ -257,9 +274,11 @@ impl AcpBackend {
         });
         let cancel = CancellationToken::new();
         let alive = Arc::new(AtomicBool::new(true));
+        let prompt_id = Arc::new(AtomicI64::new(-1));
         let (incoming_tx, mut incoming) = mpsc::unbounded_channel();
         let reader = {
             let pending = connection.pending.clone();
+            let prompt_id = prompt_id.clone();
             let cancel = cancel.clone();
             let alive = alive.clone();
             tokio::spawn(async move {
@@ -305,17 +324,24 @@ impl AcpBackend {
                             let Some(id) = value["id"].as_i64() else {
                                 continue;
                             };
-                            if let Some(sender) = pending.lock().unwrap().remove(&id) {
-                                let result = match value.get("error") {
-                                    Some(error) => Err(RpcFailure {
-                                        code: error["code"].as_i64(),
-                                        message: error["message"]
-                                            .as_str()
-                                            .unwrap_or("ACP request failed")
-                                            .to_owned(),
-                                    }),
-                                    None => Ok(value["result"].clone()),
-                                };
+                            let result = match value.get("error") {
+                                Some(error) => Err(RpcFailure {
+                                    code: error["code"].as_i64(),
+                                    message: error["message"]
+                                        .as_str()
+                                        .unwrap_or("ACP request failed")
+                                        .to_owned(),
+                                }),
+                                None => Ok(value["result"].clone()),
+                            };
+                            if prompt_id
+                                .compare_exchange(id, -1, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                            {
+                                if incoming_tx.send(Incoming::PromptFinished(result)).is_err() {
+                                    return Ok(());
+                                }
+                            } else if let Some(sender) = pending.lock().unwrap().remove(&id) {
                                 let _ = sender.send(result);
                             }
                         } else if value.get("method").is_some()
@@ -428,7 +454,6 @@ impl AcpBackend {
         if let Some(bridge) = &backend.bridge {
             bridge.calls.set(bridge_calls).expect("new ACP bridge");
         }
-        let (prompt_tx, prompt_rx) = mpsc::channel(1);
         let driver = Driver {
             connection,
             session_id: backend.session_id.clone(),
@@ -439,7 +464,7 @@ impl AcpBackend {
             running: false,
             woken: false,
             woken_idle_deadline: None,
-            prompts: prompt_tx,
+            prompt_id,
             cancelled: false,
             permissions: HashMap::new(),
             mcp_routes: HashMap::new(),
@@ -455,7 +480,7 @@ impl AcpBackend {
             context_window: None,
         };
         backend.tasks.push(tokio::spawn(
-            driver.run(input, incoming, bridge_rx, prompt_rx, cancel),
+            driver.run(input, incoming, bridge_rx, cancel),
         ));
         Ok((backend, events))
     }
@@ -837,6 +862,7 @@ fn instructions(options: &SessionOptions) -> Option<String> {
 
 struct PermissionRequest {
     id: Value,
+    call_id: String,
     options: Vec<Value>,
 }
 
@@ -852,15 +878,17 @@ struct Driver {
     events: mpsc::Sender<BackendEvent>,
     prompt_capabilities: Value,
     instructions: Option<String>,
-    /// Steering input received while a prompt runs, sent as the next prompt.
+    /// Steering input received while a prompt or reactive wakeup runs, sent next.
     queue: VecDeque<Value>,
-    /// Whether a session/prompt request is in flight; its result arrives on `prompts`.
+    /// Whether a session/prompt request is in flight; its result arrives on `incoming`.
     running: bool,
     /// Whether the agent woke up on its own without an in-flight session/prompt.
     woken: bool,
     /// When a woken turn with no active tools, approvals, or MCP calls settles.
     woken_idle_deadline: Option<tokio::time::Instant>,
-    prompts: mpsc::Sender<Result<Value, RpcFailure>>,
+    /// JSON-RPC id of the in-flight `session/prompt`, shared with the stdout reader
+    /// so prompt completion stays strictly ordered with `session/update` frames.
+    prompt_id: Arc<AtomicI64>,
     cancelled: bool,
     permissions: HashMap<String, PermissionRequest>,
     mcp_routes: HashMap<String, (mpsc::Sender<Value>, Value)>,
@@ -897,6 +925,9 @@ impl Driver {
             return Ok(());
         }
         self.woken = false;
+        if let Some(next) = self.queue.pop_front() {
+            return self.start_prompt(next).await;
+        }
         self.emit(result_frame(false, None, None, self.context_window))
             .await
     }
@@ -906,17 +937,20 @@ impl Driver {
         mut input: mpsc::Receiver<Value>,
         mut incoming: mpsc::UnboundedReceiver<Incoming>,
         mut bridge: mpsc::Receiver<BridgeCall>,
-        mut prompts: mpsc::Receiver<Result<Value, RpcFailure>>,
         cancel: CancellationToken,
     ) {
         loop {
-            // Biased: the reader queues an agent's updates before it resolves the
-            // prompt they belong to, so draining them first keeps their order.
+            // Biased: drain wire-ordered agent frames (updates and prompt
+            // completions) before client frames or timers.
             let outcome: Result<bool> = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
                 message = incoming.recv() => match message {
                     Some(Incoming::Message(message)) => self.agent_message(message).await.map(|_| true),
+                    Some(Incoming::PromptFinished(done)) => {
+                        self.running = false;
+                        self.prompt_finished(done).await
+                    }
                     Some(Incoming::Closed { success, message }) => {
                         let _ = self.events.send(BackendEvent::Exited { success, message }).await;
                         return;
@@ -929,10 +963,6 @@ impl Driver {
                 },
                 // Without a bridge the channel is closed; the pattern disables the branch.
                 Some(call) = bridge.recv() => self.bridge_call(call).await.map(|_| true),
-                Some(done) = prompts.recv() => {
-                    self.running = false;
-                    self.prompt_finished(done).await
-                }
                 _ = async {
                     match self.woken_idle_deadline {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -968,7 +998,7 @@ impl Driver {
     async fn frame(&mut self, frame: Value) -> Result<()> {
         match frame["type"].as_str() {
             Some("user") => {
-                if self.running {
+                if self.running || self.woken {
                     self.queue.push_back(frame);
                     Ok(())
                 } else {
@@ -1018,14 +1048,29 @@ impl Driver {
         self.emit(json!({"type":"user","isReplay":true,"uuid":frame["uuid"],
             "parent_tool_use_id":null,"message":{"role":"user","content":[]}}))
             .await?;
-        let connection = self.connection.clone();
-        let prompts = self.prompts.clone();
+        let id = self.connection.next_id.fetch_add(1, Ordering::Relaxed);
         let params = json!({"sessionId":self.session_id,"prompt":prompt});
-        tokio::spawn(async move {
-            let _ = prompts
-                .send(connection.request("session/prompt", params).await)
+        self.prompt_id.store(id, Ordering::Release);
+        if let Err(error) = self
+            .connection
+            .write(json!({"id":id,"method":"session/prompt","params":params}))
+            .await
+        {
+            self.prompt_id.store(-1, Ordering::Release);
+            self.queue.clear();
+            self.active_tools.clear();
+            self.woken = false;
+            self.woken_idle_deadline = None;
+            let interrupted = std::mem::take(&mut self.cancelled);
+            return self
+                .emit(result_frame(
+                    interrupted,
+                    Some(&format!("ACP session/prompt failed: {error:#}")),
+                    None,
+                    self.context_window,
+                ))
                 .await;
-        });
+        }
         self.running = true;
         self.woken = false;
         self.woken_idle_deadline = None;
@@ -1099,15 +1144,23 @@ impl Driver {
         if !self.running {
             let was_woken = std::mem::take(&mut self.woken);
             self.active_tools.clear();
-            if was_woken {
+            let mut result = if was_woken {
+                self.cancelled = true;
                 let _ = self
                     .connection
                     .notify("session/cancel", json!({"sessionId":self.session_id}))
                     .await;
-            }
-            return self
-                .emit(result_frame(true, None, None, self.context_window))
-                .await;
+                result_frame(
+                    true,
+                    Some("The agent cancelled the turn"),
+                    None,
+                    self.context_window,
+                )
+            } else {
+                result_frame(true, None, None, self.context_window)
+            };
+            result["acp_stop_reason"] = json!("cancelled");
+            return self.emit(result).await;
         }
         self.cancelled = true;
         self.connection
@@ -1146,7 +1199,9 @@ impl Driver {
                     .find(|(_, request)| request.id == *id)
                     .map(|(key, _)| key.clone());
                 if let Some(key) = key {
-                    self.permissions.remove(&key);
+                    if let Some(request) = self.permissions.remove(&key) {
+                        self.active_tools.remove(&request.call_id);
+                    }
                     self.arm_woken_deadline(WOKEN_SETTLE_AFTER_ACTIVITY);
                     self.emit(json!({"type":"control_cancel_request","request_id":key}))
                         .await?;
@@ -1189,30 +1244,24 @@ impl Driver {
             }
             _ => {}
         }
-        if !self.running {
-            if matches!(
-                kind.as_deref(),
-                Some(
-                    "agent_message_chunk"
-                        | "agent_thought_chunk"
-                        | "tool_call"
-                        | "tool_call_update"
-                        | "plan"
-                        | "compaction_update"
-                        | "notice"
-                )
-            ) {
+        if !self.running && !self.cancelled {
+            if !is_quiet_update(kind.as_deref()) {
                 self.woken = true;
             }
             if self.woken {
                 match kind.as_deref() {
-                    Some("agent_message_chunk" | "notice" | "compaction_update") => {
+                    Some(
+                        "agent_message_chunk"
+                        | "compaction_summary_chunk"
+                        | "notice"
+                        | "compaction_update",
+                    ) => {
                         self.arm_woken_deadline(WOKEN_SETTLE_AFTER_TEXT);
                     }
                     Some("usage_update") => {
                         self.arm_woken_deadline(WOKEN_SETTLE_AFTER_USAGE);
                     }
-                    Some("tool_call" | "tool_call_update" | "agent_thought_chunk" | "plan") => {
+                    _ if !is_quiet_update(kind.as_deref()) => {
                         self.arm_woken_deadline(WOKEN_SETTLE_AFTER_ACTIVITY);
                     }
                     _ => {}
@@ -1255,6 +1304,7 @@ impl Driver {
             key.clone(),
             PermissionRequest {
                 id,
+                call_id: call_id.clone(),
                 options: params["options"].as_array().cloned().unwrap_or_default(),
             },
         );
@@ -1290,6 +1340,11 @@ impl Driver {
         } else {
             pick(&["reject_once", "reject_always"])
         };
+        if !allowed || choice.is_none() {
+            // A rejected or cancelled permission never executes; do not let its
+            // synthesized pending tool keep a woken turn open indefinitely.
+            self.active_tools.remove(&request.call_id);
+        }
         let outcome = match choice {
             Some(option) => json!({"outcome":"selected","optionId":option}),
             None => json!({"outcome":"cancelled"}),

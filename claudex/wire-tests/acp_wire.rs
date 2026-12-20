@@ -1318,6 +1318,78 @@ async fn reactive_wakeup_runs_permissions_and_completes_cleanly() {
 }
 
 #[tokio::test]
+async fn reactive_wakeup_handles_denied_cancelled_and_steered_turns() {
+    let state = tempfile::tempdir().unwrap();
+    let mut client = Client::spawn(state.path(), &[]).await;
+    let thread = client.thread(full_access()).await;
+
+    // 1. Denied permission without a terminal tool_call_update still settles cleanly.
+    let first = client.start(&thread, "wake-deny").await;
+    assert_eq!(client.completed(&first).await["status"], "completed");
+    let woken_id = loop {
+        let frame = client.read().await;
+        if frame["method"] == "turn/started" && frame["params"]["threadId"] == thread {
+            break frame["params"]["turn"]["id"].as_str().unwrap().to_owned();
+        }
+    };
+    let approval = client
+        .server_request("item/commandExecution/requestApproval", &woken_id)
+        .await;
+    client.answer(&approval, json!({"decision": "decline"})).await;
+    let denied_turn = client.completed(&woken_id).await;
+    assert_eq!(denied_turn["status"], "completed", "{denied_turn}");
+    assert_eq!(Client::reply(&denied_turn), "woke denied choice=no");
+
+    // 2. Steering submitted during a woken turn is queued and runs after the
+    // wakeup settles, rather than overlapping reactive work.
+    let second = client.start(&thread, "wake-steer").await;
+    assert_eq!(client.completed(&second).await["status"], "completed");
+    let steered_id = loop {
+        let frame = client.read().await;
+        if frame["method"] == "turn/started" && frame["params"]["threadId"] == thread {
+            break frame["params"]["turn"]["id"].as_str().unwrap().to_owned();
+        }
+    };
+    let approval = client
+        .server_request("item/commandExecution/requestApproval", &steered_id)
+        .await;
+    client
+        .ok(
+            "turn/steer",
+            json!({"threadId": thread, "expectedTurnId": steered_id,
+                "input": [{"type": "text", "text": "steered after wake", "text_elements": []}]}),
+        )
+        .await;
+    client.answer(&approval, json!({"decision": "accept"})).await;
+    let steered_turn = client.completed(&steered_id).await;
+    assert_eq!(steered_turn["status"], "completed", "{steered_turn}");
+    let reply = Client::reply(&steered_turn);
+    assert!(
+        reply.contains("woke before steer choice=yes")
+            && reply.contains("Echo: steered after wake"),
+        "{reply}"
+    );
+
+    // 3. Cancellation from the approval dialog interrupts the woken turn and
+    // does not leave it wedged.
+    let third = client.start(&thread, "wake-approval-cancel").await;
+    assert_eq!(client.completed(&third).await["status"], "completed");
+    let cancel_id = loop {
+        let frame = client.read().await;
+        if frame["method"] == "turn/started" && frame["params"]["threadId"] == thread {
+            break frame["params"]["turn"]["id"].as_str().unwrap().to_owned();
+        }
+    };
+    let approval = client
+        .server_request("item/commandExecution/requestApproval", &cancel_id)
+        .await;
+    client.answer(&approval, json!({"decision": "cancel"})).await;
+    let cancelled_turn = client.completed(&cancel_id).await;
+    assert_eq!(cancelled_turn["status"], "interrupted", "{cancelled_turn}");
+    client.close().await;
+}
+
+#[tokio::test]
 async fn acp_tool_raw_output_and_provider_approval_name() {
     let state = tempfile::tempdir().unwrap();
     let mut client = Client::spawn(state.path(), &[]).await;

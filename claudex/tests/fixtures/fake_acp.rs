@@ -861,7 +861,9 @@ fn run_prompt(
             );
             "searched".into()
         }
-        "wake-after-turn" => "launched background work".into(),
+        "wake-after-turn" | "wake-deny" | "wake-approval-cancel" | "wake-steer" => {
+            "launched background work".into()
+        }
         "empty-report" => return ("end_turn", String::new(), None),
         "persistent-permission" => {
             let response = agent.request(
@@ -1095,10 +1097,8 @@ fn main() {
                 }
                 agent.respond(&id, "session/prompt", response);
                 if prompt_cmd == "wake-after-turn" {
-                    // Simulate an ACP harness (like agy) waking reactively after
-                    // a background task completes, requesting tool permission and
-                    // streaming a follow-up answer with no in-flight session/prompt.
-                    std::thread::sleep(Duration::from_millis(150));
+                    // Immediate (0ms) reactive wakeup right after session/prompt
+                    // response: proves prompt completion stays wire-ordered.
                     let raw = json!({"command": "echo woke"});
                     agent.update(
                         &session_id,
@@ -1123,6 +1123,52 @@ fn main() {
                     agent.update(
                         &session_id,
                         json!({"sessionUpdate": "usage_update", "used": 200, "size": 200000}),
+                    );
+                } else if prompt_cmd == "wake-deny" {
+                    // Permission denied with NO terminal tool_call_update must
+                    // still settle cleanly rather than wedging active_tools.
+                    let raw = json!({"command": "echo denied"});
+                    let choice = permission(
+                        &mut agent,
+                        &session_id,
+                        json!({"toolCallId": "call-woke-deny", "title": "Denied woke tool",
+                            "kind": "execute", "rawInput": raw}),
+                    );
+                    self::message(&agent, &session_id, &format!("woke denied choice={choice}"));
+                    agent.update(
+                        &session_id,
+                        json!({"sessionUpdate": "usage_update", "used": 210, "size": 200000}),
+                    );
+                } else if prompt_cmd == "wake-approval-cancel" {
+                    // Approval dialog cancellation must cancel the woken turn
+                    // cleanly and send session/cancel.
+                    let raw = json!({"command": "echo cancel"});
+                    let _ = permission(
+                        &mut agent,
+                        &session_id,
+                        json!({"toolCallId": "call-woke-cancel", "title": "Cancelled woke tool",
+                            "kind": "execute", "rawInput": raw}),
+                    );
+                    let _ = agent.wait_for_cancel(Duration::from_secs(2));
+                } else if prompt_cmd == "wake-steer" {
+                    // Steering submitted while a woken turn is waiting on a tool
+                    // permission must be queued and run only after the wakeup settles.
+                    let raw = json!({"command": "echo steer"});
+                    let choice = permission(
+                        &mut agent,
+                        &session_id,
+                        json!({"toolCallId": "call-woke-steer", "title": "Steered woke tool",
+                            "kind": "execute", "rawInput": raw}),
+                    );
+                    agent.update(
+                        &session_id,
+                        json!({"sessionUpdate": "tool_call_update", "toolCallId": "call-woke-steer",
+                            "status": "completed"}),
+                    );
+                    self::message(&agent, &session_id, &format!("woke before steer choice={choice}"));
+                    agent.update(
+                        &session_id,
+                        json!({"sessionUpdate": "usage_update", "used": 220, "size": 200000}),
                     );
                 }
             }

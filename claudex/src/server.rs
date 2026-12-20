@@ -1120,6 +1120,10 @@ impl Server {
                 return;
             }
         };
+        if !key.is_null() && crate::warm::launch_key(&options).as_ref() != Some(&key) {
+            self.close_in_background(&id, session.close());
+            return;
+        }
         let turn_id = protocol::id();
         let turn = protocol::new_turn(&turn_id, None);
         record.turns.push(turn.clone());
@@ -1756,6 +1760,13 @@ impl Server {
                     self.check_backend_settings(&record.settings)?;
                     if !changed_settings(&self.records[id].settings, &record.settings)?.is_empty() {
                         self.cancel_predictions(id);
+                        if self
+                            .idle_sessions
+                            .get(id)
+                            .is_some_and(|parked| parked.running_background() == 0)
+                        {
+                            self.close_idle_session(id);
+                        }
                     }
                 }
                 // The next turn reuses the thread's idle Claude process only if
@@ -2246,7 +2257,18 @@ impl Server {
                 record.touch();
                 let settings = record.thread_settings();
                 self.store.save(&record).map_err(RpcError::internal)?;
-                self.cancel_predictions(id);
+                if !changed_settings(&self.records[id].settings, &record.settings)?.is_empty() {
+                    self.cancel_predictions(id);
+                    if self
+                        .idle_sessions
+                        .get(id)
+                        .is_some_and(|parked| parked.running_background() == 0)
+                    {
+                        self.close_idle_session(id);
+                    }
+                } else {
+                    self.cancel_predictions(id);
+                }
                 self.records.insert(id.to_owned(), record);
                 self.send(client, response(rpc_id.clone(), json!({})));
                 self.emit(
@@ -4860,11 +4882,17 @@ impl Server {
             let runtime = runtime.clone();
             let (spec, server, tool) = &runtime.tools[name];
             if self.acp()
+                && spec.validate_arguments(&arguments).is_err()
                 && spec.input_schema["properties"].get("toolSummary").is_none()
-                && let Some(map) = arguments.as_object_mut()
-                && map.get("toolSummary").is_some_and(Value::is_string)
+                && arguments.get("toolSummary").is_some_and(Value::is_string)
             {
-                map.remove("toolSummary");
+                let mut candidate = arguments.clone();
+                if let Some(map) = candidate.as_object_mut() {
+                    map.remove("toolSummary");
+                }
+                if spec.validate_arguments(&candidate).is_ok() {
+                    arguments = candidate;
+                }
             }
             let turn_id = self.active[id].id.clone();
             let started = now_ms();
@@ -4931,17 +4959,25 @@ impl Server {
         let error = if request["server_name"] != "codex_desktop" || rpc["method"] != "tools/call" {
             Some("Unsupported desktop MCP request".to_owned())
         } else if let Some(tool) = &tool {
+            let mut validation = tool.validate_arguments(&arguments);
             // Antigravity can inject a string toolSummary into MCP tool calls.
-            if self.acp()
+            // Only strip it when original arguments fail validation and stripping
+            // makes them valid, so schemas allowing toolSummary keep it intact.
+            if validation.is_err()
+                && self.acp()
                 && tool.input_schema["properties"].get("toolSummary").is_none()
-                && let Some(map) = arguments.as_object_mut()
-                && map.get("toolSummary").is_some_and(Value::is_string)
+                && arguments.get("toolSummary").is_some_and(Value::is_string)
             {
-                map.remove("toolSummary");
+                let mut candidate = arguments.clone();
+                if let Some(map) = candidate.as_object_mut() {
+                    map.remove("toolSummary");
+                }
+                if tool.validate_arguments(&candidate).is_ok() {
+                    arguments = candidate;
+                    validation = Ok(());
+                }
             }
-            tool.validate_arguments(&arguments)
-                .err()
-                .map(|e| e.to_string())
+            validation.err().map(|e| e.to_string())
         } else {
             Some("Unknown desktop tool".to_owned())
         };
@@ -6322,7 +6358,12 @@ async fn run_backend(turn: BackendTurn) {
                         BackendEvent::Message(message) => {
                             run.observe(&message);
                             if message["type"] == "result" {
-                                if message["is_error"] == true || interrupt_deadline.is_some() { return Some(BackendEvent::Message(message)); }
+                                if message["is_error"] == true
+                                    || message["acp_stop_reason"] == "cancelled"
+                                    || interrupt_deadline.is_some()
+                                {
+                                    return Some(BackendEvent::Message(message));
+                                }
                             } else if !send(BackendEvent::Message(message)).await { return None; }
                             if run.finished() && input_admission.lock().unwrap().close_if_drained() {
                                 idle = true;

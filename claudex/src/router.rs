@@ -279,6 +279,10 @@ enum Continuation {
         thread_id: String,
         request: Value,
     },
+    AttachDelegation {
+        thread_id: String,
+        request: Option<Value>,
+    },
     ReadImage {
         target: Side,
         request: Value,
@@ -2558,6 +2562,11 @@ impl Router {
                     _ => {}
                 }
             }
+            if let Ok(result) = &result
+                && forwarded.method == "thread/resume"
+            {
+                self.restore_active_turn(side, result);
+            }
             if result
                 .as_ref()
                 .is_ok_and(|result| result["turn"]["status"] == "inProgress")
@@ -2609,12 +2618,18 @@ impl Router {
                 self.agents.scopes.insert(scope.clone(), thread.to_owned());
                 self.agents.attached.insert(thread.to_owned());
             }
-            if side != Side::Codex && forwarded.method == "thread/resume" {
+            if side != Side::Codex
+                && forwarded.method == "thread/resume"
+                && result["thread"]["status"]["type"] != "active"
+            {
                 self.internal_request(
                     side,
                     "claudex/delegation/attach",
                     json!({"threadId":thread}),
-                    Continuation::Ignore,
+                    Continuation::AttachDelegation {
+                        thread_id: thread.to_owned(),
+                        request: None,
+                    },
                 );
             }
             self.threads.insert(thread.to_owned(), side);
@@ -2787,13 +2802,42 @@ impl Router {
             Continuation::Resume { thread_id, request } => {
                 let blocked = thread_id.clone();
                 match result {
-                    Ok(_) => {
-                        self.facade_loaded.insert(thread_id);
+                    Ok(resumed) => {
+                        self.remember_agent_snapshot(&resumed);
+                        self.restore_active_turn(side, &resumed);
+                        self.facade_loaded.insert(thread_id.clone());
+                        if side != Side::Codex
+                            && request["method"] == "turn/start"
+                            && resumed["thread"]["status"]["type"] != "active"
+                        {
+                            self.internal_request(
+                                side,
+                                "claudex/delegation/attach",
+                                json!({"threadId": thread_id}),
+                                Continuation::AttachDelegation {
+                                    thread_id: blocked,
+                                    request: Some(request),
+                                },
+                            );
+                            return;
+                        }
                         self.forward(side, request);
                     }
                     Err(failure) => self.send_client(json!({"id":request["id"],"error":failure})),
                 }
                 self.unblock_thread(&blocked, Block::Resume);
+            }
+            Continuation::AttachDelegation { thread_id, request } => {
+                if let Err(error) = result {
+                    note!(
+                        "{} claudex/delegation/attach failed for {thread_id}: {error}",
+                        side.name()
+                    );
+                }
+                if let Some(request) = request {
+                    self.forward(side, request);
+                    self.unblock_thread(&thread_id, Block::Resume);
+                }
             }
             Continuation::ReadImage {
                 target,

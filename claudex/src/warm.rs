@@ -241,16 +241,7 @@ fn quiet(event: &BackendEvent) -> bool {
             }
             Some("rate_limit_event") => true,
             // ACP agents announce commands, modes, config, titles and usage while idle.
-            Some("acp") => matches!(
-                frame["update"]["sessionUpdate"].as_str(),
-                Some(
-                    "available_commands_update"
-                        | "current_mode_update"
-                        | "config_option_update"
-                        | "session_info_update"
-                        | "usage_update"
-                )
-            ),
+            Some("acp") => crate::acp::is_quiet_update(frame["update"]["sessionUpdate"].as_str()),
             _ => false,
         },
         BackendEvent::Exited { .. } => false,

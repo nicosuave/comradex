@@ -1291,12 +1291,32 @@ async fn acp_parent_delegates_to_codex_claude_and_acp_children() {
         .as_str()
         .unwrap()
         .to_owned();
+    // Run an initial turn directly on the ACP facade so this is a genuinely
+    // existing ACP session before the router touches it.
+    direct_rpc(
+        &mut socket,
+        3,
+        "turn/start",
+        json!({"threadId":legacy,"input":[{"type":"text","text":"initial legacy turn","text_elements":[]}]}),
+    )
+    .await;
+    loop {
+        use tokio_tungstenite::tungstenite::Message;
+        let msg = tokio::time::timeout(DEADLINE, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Text(text) = msg else { continue };
+        let value: Value = serde_json::from_str(&text).unwrap();
+        if value["method"] == "turn/completed" && value["params"]["threadId"] == legacy {
+            assert_eq!(value["params"]["turn"]["status"], "completed", "{value}");
+            break;
+        }
+    }
     let _ = socket.close(None).await;
-    desktop
-        .ok("thread/resume", json!({"threadId": legacy}))
-        .await;
-    // Wait for the router's asynchronous claudex/delegation/attach to complete.
-    desktop.ok("thread/read", json!({"threadId": legacy})).await;
+    // Implicit resume (sending turn/start directly through the router without
+    // a prior thread/resume) must attach claudex_agents before the turn starts.
     let legacy_prompt = format!(
         "delegate:{}",
         json!([

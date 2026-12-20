@@ -733,9 +733,22 @@ impl Router {
                     }
                 };
                 let Some(thread) = snapshot["thread"]["id"].as_str() else {
+                    if let Some(scope) = scope {
+                        self.agents.bridges.remove(&scope);
+                    }
                     self.finish_agent_call(&call, Err("Native spawn returned no thread id".into()));
                     return;
                 };
+                if delegation::permissions(&snapshot).ok().as_ref() != Some(&expected) {
+                    if let Some(scope) = scope {
+                        self.agents.bridges.remove(&scope);
+                    }
+                    self.finish_agent_call(
+                        &call,
+                        Err("Native child settings differ from the parent's effective permissions; no task was submitted".into()),
+                    );
+                    return;
+                }
                 agent.id = thread.to_owned();
                 agent.thread = snapshot["thread"].clone();
                 agent.spawn_item = json!({"type":"collabAgentToolCall","id":call,"tool":"spawnAgent","status":"completed",
@@ -763,12 +776,6 @@ impl Router {
                     json!({"threadId":child,"name":self.agents.registry.agents[&child].name}),
                     Continuation::Ignore,
                 );
-                if delegation::permissions(&snapshot).ok().as_ref() != Some(&expected) {
-                    let failure = "Native child settings differ from the parent's effective permissions; no task was submitted";
-                    self.mark_agent(&child, "errored", Some(failure.into()));
-                    self.finish_agent_call(&call, Err(failure.into()));
-                    return;
-                }
                 let Some(pending) = self.agents.pending.get_mut(&call) else {
                     self.mark_agent(
                         &child,
@@ -821,13 +828,47 @@ impl Router {
                 }
             },
             Step::Resumed { call, child, scope } => {
+                let Some(parent) = self
+                    .agents
+                    .pending
+                    .get(&call)
+                    .map(|pending| pending.parent.clone())
+                else {
+                    if let Some(scope) = scope {
+                        self.agents.bridges.remove(&scope);
+                    }
+                    return;
+                };
+                let snapshot = match result {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        if let Some(scope) = scope {
+                            self.agents.bridges.remove(&scope);
+                        }
+                        self.finish_agent_call(&call, Err(error));
+                        return;
+                    }
+                };
+                if let Some(parent_snapshot) = self
+                    .agents
+                    .snapshots
+                    .get(&parent)
+                    .filter(|_| !self.agents.stale_snapshots.contains(&parent))
+                    && delegation::permissions(&snapshot).ok()
+                        != delegation::permissions(parent_snapshot).ok()
+                {
+                    if let Some(scope) = scope {
+                        self.agents.bridges.remove(&scope);
+                    }
+                    self.finish_agent_call(
+                        &call,
+                        Err("Native child settings differ from the parent's effective permissions; follow-up was not submitted".into()),
+                    );
+                    return;
+                }
                 let Some(pending) = self.agents.pending.get_mut(&call) else {
                     return;
                 };
-                if let Err(error) = result {
-                    self.finish_agent_call(&call, Err(error));
-                    return;
-                }
                 if let Some(scope) = scope {
                     self.agents.scopes.insert(scope, child.clone());
                     self.agents.attached.insert(child.clone());
@@ -1422,6 +1463,28 @@ impl Router {
         self.agents.attached.remove(thread);
     }
 
+    pub(super) fn restore_active_turn(&mut self, side: Side, result: &Value) {
+        let Some(thread) = result["thread"]["id"].as_str() else {
+            return;
+        };
+        let active_turn = result["thread"]["turns"]
+            .as_array()
+            .and_then(|turns| turns.last())
+            .or_else(|| {
+                result
+                    .pointer("/initialTurnsPage/data")
+                    .and_then(Value::as_array)
+                    .and_then(|turns| turns.last())
+            })
+            .filter(|turn| turn["status"] == "inProgress");
+        if let Some(turn) = active_turn {
+            self.agent_notification(
+                side,
+                &json!({"method":"turn/started","params":{"threadId":thread,"turn":turn}}),
+            );
+        }
+    }
+
     pub(super) fn remember_agent_snapshot(&mut self, result: &Value) {
         let Some(id) = result["thread"]["id"].as_str() else {
             return;
@@ -1464,6 +1527,7 @@ impl Router {
             ("approvalPolicy", "approvalPolicy"),
             ("approvalsReviewer", "approvalsReviewer"),
             ("sandboxPolicy", "sandbox"),
+            ("disabledPluginIds", "disabledPluginIds"),
         ] {
             if let Some(value) = p.get(field).filter(|v| !v.is_null()) {
                 requested[saved] = value.clone();
