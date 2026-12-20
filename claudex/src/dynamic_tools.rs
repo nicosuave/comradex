@@ -117,6 +117,38 @@ fn add(tools: &mut Vec<Tool>, spec: &Value, namespace: Option<&str>) -> RpcResul
     Ok(())
 }
 
+/// Remap any legacy persisted desktop tool whose `mcp_name` collides with the
+/// reserved ACP plugin proxy names so loaded threads cannot produce duplicate
+/// MCP tool descriptors.
+pub fn normalize_reserved_names(tools: &mut [Tool]) {
+    let mut used: std::collections::HashSet<String> = tools
+        .iter()
+        .map(|tool| tool.mcp_name.clone())
+        .filter(|name| {
+            !matches!(
+                name.as_str(),
+                crate::plugin_runtime::ACP_SEARCH_TOOL | crate::plugin_runtime::ACP_CALL_TOOL
+            )
+        })
+        .collect();
+    let mut index = 0usize;
+    for tool in tools.iter_mut() {
+        if matches!(
+            tool.mcp_name.as_str(),
+            crate::plugin_runtime::ACP_SEARCH_TOOL | crate::plugin_runtime::ACP_CALL_TOOL
+        ) {
+            let candidate = loop {
+                let candidate = format!("desktop_tool_{index}");
+                index += 1;
+                if used.insert(candidate.clone()) {
+                    break candidate;
+                }
+            };
+            tool.mcp_name = candidate;
+        }
+    }
+}
+
 pub(crate) struct ToolResult {
     pub success: bool,
     pub items: Value,
