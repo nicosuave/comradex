@@ -188,8 +188,14 @@ fn settings(params: &Value) -> Value {
 
 fn emit(value: Value) {
     let mut out = io::stdout().lock();
-    writeln!(out, "{value}").unwrap();
-    out.flush().unwrap();
+    if let Err(error) = writeln!(out, "{value}").and_then(|()| out.flush())
+        && !matches!(
+            error.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        )
+    {
+        panic!("write fake codex stdout: {error}");
+    }
 }
 
 fn update_settings(
@@ -275,7 +281,19 @@ fn main() {
     let cua_log = std::env::var("FAKE_CODEX_CUA_LOG").ok();
     let mut held_searches = HashMap::<(String, String), Value>::new();
     for line in io::stdin().lock().lines() {
-        let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let line = match line {
+            Ok(line) => line,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                break;
+            }
+            Err(error) => panic!("read fake codex stdin: {error}"),
+        };
+        let message: Value = serde_json::from_str(&line).unwrap();
         let Some(method) = message["method"].as_str() else {
             if let Some(call_id) = pending_cua_elicit.remove(message["id"].as_str().unwrap_or("")) {
                 let accepted = message["result"]["action"] == "accept";

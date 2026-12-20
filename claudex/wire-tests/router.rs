@@ -890,7 +890,7 @@ async fn local_router_closes_codex_when_desktop_input_closes() {
         .await
         .expect("Codex exited on desktop EOF")
         .unwrap();
-    assert!(status.success());
+    assert!(status.success(), "unexpected Codex exit status: {status}");
     tokio::time::timeout(DEADLINE, async {
         while output.next_line().await.unwrap().is_some() {}
     })
