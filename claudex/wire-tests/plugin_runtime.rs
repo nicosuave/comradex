@@ -241,6 +241,47 @@ async fn acp_proxy_search_and_resolve_cover_catalog_without_eager_expansion() {
     runtime.client.shutdown().await;
 }
 
+#[tokio::test]
+async fn plugin_tool_names_and_skills_are_deterministic_across_disables() {
+    let (_dir_a, config_a) = fixture();
+    let full = Runtime::start(config_a, &[], &[]).await.unwrap();
+    let (_dir_b, config_b) = fixture();
+    let subset = Runtime::start(config_b, &["sample@fixture".into()], &[])
+        .await
+        .unwrap();
+
+    // Disabling an unrelated plugin must not renumber any surviving tool's MCP name.
+    let full_sites = full
+        .tools
+        .iter()
+        .find(|(_, (_, _, name))| name == "sites.list_sites")
+        .unwrap()
+        .0
+        .clone();
+    let subset_sites = subset
+        .tools
+        .iter()
+        .find(|(_, (_, _, name))| name == "sites.list_sites")
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(full_sites, subset_sites);
+    assert!(full_sites.starts_with("codex_plugin_"));
+
+    // Skills are emitted in deterministic sorted order.
+    let fixture_pos = full.instructions.find("- fixture-skill:").unwrap();
+    let other_pos = full.instructions.find("- other:retained:").unwrap();
+    let sites_pos = full.instructions.find("- sites:sites-building:").unwrap();
+    assert!(
+        fixture_pos < other_pos && other_pos < sites_pos,
+        "skills not sorted: {}",
+        full.instructions
+    );
+
+    full.client.shutdown().await;
+    subset.client.shutdown().await;
+}
+
 /// Real Codex loads, installs, and executes a local plugin in a fresh private
 /// CODEX_HOME. The home has no copied auth/config; no model turn is submitted.
 /// Run with CODEX_PLUGIN_SMOKE_EXECUTABLE=/absolute/path/to/genuine/codex and

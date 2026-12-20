@@ -211,6 +211,15 @@ pub struct Record {
     pub session_id: String,
     pub has_session: bool,
     pub fork_from: Option<String>,
+    /// Fingerprint of the effective launch instructions (thread visualization
+    /// dir, cwd, base/developer instructions, disabled plugins, and CUA tool
+    /// availability) active when the native session was created or forked.
+    /// While unchanged, Claude keeps `--system-prompt-snapshot on` so the
+    /// system prompt prefix stays frozen for prompt caching.
+    #[serde(default)]
+    pub snapshot_prompt_fingerprint: Option<String>,
+    #[serde(default)]
+    pub tracks_prompt_snapshot: bool,
     /// One-shot, read-only question against the parent's warm native process.
     #[serde(default)]
     pub prediction_mode: bool,
@@ -315,13 +324,15 @@ impl Record {
             "agentNickname": null, "agentRole": null, "gitInfo": null, "name": null,
             "daybreakEnabled": p["daybreakEnabled"], "turns": []
         });
-        Self {
+        let mut record = Self {
             format_version: 1,
             thread,
             settings,
             session_id: uuid::Uuid::new_v4().to_string(),
             has_session: false,
             fork_from: None,
+            snapshot_prompt_fingerprint: None,
+            tracks_prompt_snapshot: true,
             prediction_mode: false,
             backend_message_id: None,
             turn_anchors: BTreeMap::new(),
@@ -343,7 +354,9 @@ impl Record {
             read_revision: None,
             last_published_turn: None,
             attached_to: None,
-        }
+        };
+        record.snapshot_prompt_fingerprint = Some(record.prompt_snapshot_fingerprint());
+        record
     }
     pub fn id(&self) -> &str {
         self.thread["id"].as_str().unwrap()
@@ -405,6 +418,55 @@ impl Record {
     }
     pub fn ephemeral(&self) -> bool {
         self.thread["ephemeral"].as_bool().unwrap_or(false)
+    }
+    /// Canonical fingerprint of every input that shapes Claude's assembled
+    /// system prompt (`thread_id` for visualization dir, `cwd`, base/developer
+    /// instructions, disabled plugins, and CUA tool guidance).
+    pub fn prompt_snapshot_fingerprint(&self) -> String {
+        let mut disabled = self.settings.disabled_plugin_ids.clone();
+        disabled.sort();
+        disabled.dedup();
+        let has_cua = self
+            .settings
+            .dynamic_tools
+            .iter()
+            .any(|tool| tool.mcp_name == "cua_repl__js");
+        json!({
+            "threadId": self.id(),
+            "cwd": self.settings.cwd,
+            "base": self.settings.base_instructions,
+            "developer": self.settings.developer_instructions,
+            "disabledPlugins": disabled,
+            "cua": has_cua,
+        })
+        .to_string()
+    }
+    /// Populate the snapshot baseline on legacy records before applying a
+    /// settings mutation so we can detect whether effective instructions changed.
+    pub fn ensure_prompt_snapshot_baseline(&mut self) {
+        if !self.tracks_prompt_snapshot && (self.has_session || self.fork_from.is_some()) {
+            self.snapshot_prompt_fingerprint = Some(self.prompt_snapshot_fingerprint());
+            self.tracks_prompt_snapshot = true;
+        }
+    }
+    /// Record the effective instruction fingerprint that a brand-new session starts with.
+    pub fn lock_initial_prompt_snapshot(&mut self) {
+        if !self.has_session && self.fork_from.is_none() {
+            self.snapshot_prompt_fingerprint = Some(self.prompt_snapshot_fingerprint());
+            self.tracks_prompt_snapshot = true;
+        }
+    }
+    /// Keep Claude's system prompt snapshot enabled whenever the assembled
+    /// launch instructions match the session's initial snapshot.
+    pub fn use_prompt_snapshot(&self) -> bool {
+        if !self.has_session && self.fork_from.is_none() {
+            return true;
+        }
+        if !self.tracks_prompt_snapshot {
+            return true;
+        }
+        self.snapshot_prompt_fingerprint.as_deref()
+            == Some(self.prompt_snapshot_fingerprint().as_str())
     }
     /// The turns with each item's recorded lifecycle times.
     pub fn timed_turns(&self) -> Vec<Value> {

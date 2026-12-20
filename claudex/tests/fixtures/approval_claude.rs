@@ -19,6 +19,11 @@ fn main() {
         .find_map(|a| a.strip_prefix("--session-id="))
         .or_else(|| args.iter().find_map(|a| a.strip_prefix("--resume=")))
         .unwrap_or("approval-fixture");
+    let mut permission_mode = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--permission-mode="))
+        .unwrap_or("default")
+        .to_owned();
     // The "subagent" prompt routes the approved tool call through a child agent.
     let mut subagent = false;
     for line in io::stdin().lock().lines() {
@@ -30,6 +35,19 @@ fn main() {
                 );
                 emit(
                     json!({"type":"system","subtype":"init","session_id":session,"cwd":std::env::current_dir().unwrap(),"tools":["Bash","AskUserQuestion"],"model":"fake-claude"}),
+                );
+            }
+            Some("control_request") if value["request"]["subtype"] == "set_permission_mode" => {
+                if let Some(mode) = value["request"]["mode"].as_str() {
+                    permission_mode = mode.to_owned();
+                }
+                emit(
+                    json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"mode":permission_mode}}}),
+                );
+            }
+            Some("control_request") => {
+                emit(
+                    json!({"type":"control_response","response":{"subtype":"error","request_id":value["request_id"],"error":"unsupported approval fixture control request"}}),
                 );
             }
             Some("user") => {
@@ -77,7 +95,7 @@ fn main() {
                 emit(
                     json!({"type":"assistant","session_id":session,"parent_tool_use_id":if subagent { json!("agent-tool") } else { Value::Null },"agent_id":if subagent { json!("child-agent") } else { Value::Null },"message":{"id":"permission-message","role":"assistant","content":[{"type":"tool_use","id":"permission-tool","name":tool,"input":input}]}}),
                 );
-                if text == "mcp-mutation" && args.iter().any(|a| a == "--permission-mode=auto") {
+                if text == "mcp-mutation" && permission_mode == "auto" {
                     emit(
                         json!({"type":"system","subtype":"permission_denied","tool_name":tool,"tool_use_id":"permission-tool","decision_reason_type":"classifier","decision_reason":"Shared-resource write","message":"Permission denied by native auto classifier"}),
                     );

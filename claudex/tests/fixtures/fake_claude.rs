@@ -123,6 +123,16 @@ fn main() {
         .iter()
         .find_map(|arg| arg.strip_prefix("--effort="))
         .map(str::to_owned);
+    let mut current_fast_mode = args
+        .iter()
+        .filter_map(|a| a.strip_prefix("--settings="))
+        .any(|raw| serde_json::from_str::<Value>(raw).unwrap()["fastMode"] == true);
+    let initial_permission_mode = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--permission-mode="))
+        .unwrap_or("default")
+        .to_owned();
+    let mut current_permission_mode = initial_permission_mode.clone();
     let mut predictions = 0;
     let mut pending_prediction: Option<String> = None;
     // With --fake-mcp-pending, a server reports connecting for the first status polls.
@@ -278,10 +288,31 @@ fn main() {
                                 json!({"type":"control_response","response":{"subtype":"error","request_id":request_id,"error":"live apply_flag_settings rejected"}}),
                             );
                         } else {
-                            let effort = &value["request"]["settings"]["effortLevel"];
-                            current_effort = effort.as_str().map(str::to_owned);
+                            let settings = &value["request"]["settings"];
+                            if let Some(effort) = settings.get("effortLevel") {
+                                current_effort = effort.as_str().map(str::to_owned);
+                            }
+                            if let Some(fast) = settings.get("fastMode").and_then(Value::as_bool) {
+                                current_fast_mode = fast;
+                            }
                             emit(
                                 json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":{}}}),
+                            );
+                        }
+                    }
+                    Some("set_permission_mode") => {
+                        let mode = value["request"]["mode"].as_str().unwrap_or("");
+                        if args.iter().any(|arg| arg == "--fake-reject-live-controls")
+                            || (mode == "bypassPermissions"
+                                && initial_permission_mode != "bypassPermissions")
+                        {
+                            emit(
+                                json!({"type":"control_response","response":{"subtype":"error","request_id":request_id,"error":"live set_permission_mode rejected"}}),
+                            );
+                        } else {
+                            current_permission_mode = mode.to_owned();
+                            emit(
+                                json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":{"mode":current_permission_mode}}}),
                             );
                         }
                     }
@@ -410,7 +441,15 @@ fn main() {
                         emit(json!({"type":"stream_event","session_id":session,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Working"}}}));
                     }
                     "process-info" => finish(session, &format!("process {} prompt {prompts}", std::process::id()), false),
-                    "live-state" => finish(session, &json!({"pid":std::process::id(),"prompts":prompts,"model":current_model,"effort":current_effort}).to_string(), false),
+                    "live-state" => finish(session, &json!({
+                        "pid":std::process::id(),
+                        "prompts":prompts,
+                        "model":current_model,
+                        "effort":current_effort,
+                        "fastMode":current_fast_mode,
+                        "permissionMode":current_permission_mode,
+                        "systemPromptSnapshot": args.windows(2).find_map(|w| (w[0] == "--system-prompt-snapshot").then_some(w[1].as_str())),
+                    }).to_string(), false),
                     "rate-limit-rejected" => {
                         emit(json!({"type":"rate_limit_event","session_id":session,"parent_tool_use_id":null,"rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1893456000}}));
                         emit(json!({"type":"assistant","session_id":session,"uuid":uuid::Uuid::new_v4().to_string(),"parent_tool_use_id":null,"error":"rate_limit","api_error_status":429,"message":{"id":"msg_rl","type":"message","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"You've hit your limit"}],"usage":{"input_tokens":0,"output_tokens":0}}}));
@@ -422,11 +461,7 @@ fn main() {
                     }
                     "mcp-info" => finish(session, &format!("prompted while MCP connecting: {prompted_while_connecting}"), false),
                     "fast-info" => {
-                        // Claude reads fast mode for SDK sessions only from flag settings.
-                        let requested = args
-                            .iter()
-                            .filter_map(|a| a.strip_prefix("--settings="))
-                            .any(|raw| serde_json::from_str::<Value>(raw).unwrap()["fastMode"] == true);
+                        let requested = current_fast_mode;
                         let state = if requested {
                             json!({"fast_mode_state":"off","fast_mode_disabled_reason":"extra_usage_disabled"})
                         } else {

@@ -1411,10 +1411,25 @@ async fn idle_agent_processes_serve_later_turns_until_settings_change() {
             && Client::reply(&completed).contains("model=fake-b"),
         "{completed}"
     );
-    // Changing a launch-only setting (like approval policy) needs a new launch,
-    // which this agent cannot resume into.
+    // Approval policy is enforced by the facade, not the ACP subprocess, so
+    // changing it stays on the warm process even without resume/load.
     let turn = client
-        .start_with(&thread, "hello", json!({"approvalPolicy":"never"}))
+        .start_with(&thread, "history", json!({"approvalPolicy":"never"}))
+        .await;
+    let completed = client.completed(&turn).await;
+    assert_eq!(completed["status"], "completed", "{completed}");
+    assert!(
+        Client::reply(&completed).contains("turns=4 "),
+        "{completed}"
+    );
+    // Changing a true launch-only ACP setting (like process environment) needs
+    // a new launch, which this agent cannot resume into.
+    let turn = client
+        .start_with(
+            &thread,
+            "hello",
+            json!({"environmentOverrides":{"ACP_RESTART_PROBE":"1"}}),
+        )
         .await;
     let completed = client.completed(&turn).await;
     assert_eq!(completed["status"], "failed");
@@ -1722,6 +1737,153 @@ async fn non_resumable_acp_subagent_keeps_process_without_evicting_warm_parent()
         Client::reply(&p2_done).split_whitespace().next(),
         Some(parent_pid.as_str()),
         "{p2_done}"
+    );
+    client.close().await;
+}
+
+#[tokio::test]
+async fn warm_acp_process_ignores_approval_and_instruction_changes_without_restart() {
+    let state = tempfile::tempdir().unwrap();
+    let mut client = Client::spawn(state.path(), &[]).await;
+    let thread = client
+        .thread(json!({
+            "sandbox": "danger-full-access",
+            "approvalPolicy": "on-request",
+            "developerInstructions": "Initial ACP guidance"
+        }))
+        .await;
+
+    let first = client.start(&thread, "process-state").await;
+    let first_done = client.completed(&first).await;
+    assert_eq!(first_done["status"], "completed", "{first_done}");
+    let first_reply = Client::reply(&first_done);
+    let pid = first_reply.split_whitespace().next().expect("pid prefix");
+    assert!(first_reply.contains("turns=1 "), "{first_reply}");
+
+    // Changing approvalPolicy and developerInstructions on an ACP thread must
+    // keep the warm ACP process instead of forcing a pointless cold restart.
+    let second = client
+        .ok(
+            "turn/start",
+            json!({
+                "threadId": thread,
+                "input": [{"type":"text","text":"process-state"}],
+                "approvalPolicy": "never",
+                "developerInstructions": "Changed ACP guidance"
+            }),
+        )
+        .await["turn"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let second_done = client.completed(&second).await;
+    assert_eq!(second_done["status"], "completed", "{second_done}");
+    let second_reply = Client::reply(&second_done);
+    assert_eq!(
+        second_reply.split_whitespace().next(),
+        Some(pid),
+        "ACP process restarted unnecessarily: {first_reply} -> {second_reply}"
+    );
+    assert!(second_reply.contains("turns=2 "), "{second_reply}");
+    client.close().await;
+}
+
+#[tokio::test]
+async fn antigravity_steers_mid_turn_with_concurrent_session_prompt() {
+    let state = tempfile::tempdir().unwrap();
+    let mut client = Client::spawn(state.path(), &["--antigravity"]).await;
+    let thread = client.thread(full_access()).await;
+
+    // Start a turn that waits for a concurrent session/prompt before ending.
+    let turn = client.start(&thread, "wait-concurrent-steer").await;
+    // Wait until the first prompt streams activity.
+    let _ = client
+        .until(|frame| {
+            frame["method"] == "item/agentMessage/delta"
+                && frame["params"]["threadId"] == thread
+                && frame["params"]["turnId"] == turn
+        })
+        .await;
+
+    // Steer while the first session/prompt is still open.
+    let steered = client
+        .ok(
+            "turn/steer",
+            json!({
+                "threadId": thread,
+                "expectedTurnId": turn,
+                "input": [{"type": "text", "text": "change course now"}]
+            }),
+        )
+        .await;
+    assert_eq!(steered["turnId"], turn);
+
+    let completed = client.completed(&turn).await;
+    assert_eq!(completed["status"], "completed", "{completed}");
+    let reply = Client::reply(&completed);
+    assert!(
+        reply.contains("working before steer")
+            && reply.contains("steered mid-turn: change course now"),
+        "expected concurrent mid-turn steer reply: {reply}"
+    );
+    // Token usage reflects both the handed-off prompt (20 in, 5 cached, 10 out)
+    // and the concurrent steer prompt (25 in, 10 cached, 15 out).
+    let usage = client
+        .until(|frame| {
+            frame["method"] == "thread/tokenUsage/updated"
+                && frame["params"]["threadId"] == thread
+                && frame["params"]["turnId"] == turn
+                && frame["params"]["tokenUsage"]["total"]["outputTokens"] == 25
+        })
+        .await;
+    assert_eq!(usage["params"]["tokenUsage"]["total"]["inputTokens"], 45);
+    assert_eq!(
+        usage["params"]["tokenUsage"]["total"]["cachedInputTokens"],
+        15
+    );
+    assert_eq!(usage["params"]["tokenUsage"]["total"]["outputTokens"], 25);
+
+    // Next turn still works cleanly on the same warm ACP process.
+    let followup = client.start(&thread, "history").await;
+    let followup_done = client.completed(&followup).await;
+    assert_eq!(followup_done["status"], "completed", "{followup_done}");
+    assert!(
+        Client::reply(&followup_done).contains("turns=3 "),
+        "{followup_done}"
+    );
+    client.close().await;
+}
+
+#[tokio::test]
+async fn antigravity_cancelled_steer_before_opening_end_turn_is_preserved() {
+    let state = tempfile::tempdir().unwrap();
+    let mut client = Client::spawn(state.path(), &["--antigravity"]).await;
+    let thread = client.thread(full_access()).await;
+
+    let turn = client.start(&thread, "wait-concurrent-steer-cancel").await;
+    let _ = client
+        .until(|frame| {
+            frame["method"] == "item/agentMessage/delta"
+                && frame["params"]["threadId"] == thread
+                && frame["params"]["turnId"] == turn
+        })
+        .await;
+    client
+        .ok(
+            "turn/steer",
+            json!({
+                "threadId": thread,
+                "expectedTurnId": turn,
+                "input": [{"type": "text", "text": "cancel this steer"}]
+            }),
+        )
+        .await;
+
+    let completed = client.completed(&turn).await;
+    assert_eq!(completed["status"], "failed", "{completed}");
+    assert_eq!(
+        completed["error"]["message"], "The agent cancelled the turn",
+        "{completed}"
     );
     client.close().await;
 }

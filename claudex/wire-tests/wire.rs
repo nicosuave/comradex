@@ -4092,3 +4092,238 @@ async fn idle_subagent_threads_release_immediately_without_evicting_warm_parent(
     assert_eq!(resume_text, "resumed", "child_p1={child_p1}");
     client.close().await;
 }
+
+#[tokio::test]
+async fn claude_keeps_system_prompt_snapshot_on_unless_instructions_change() {
+    let state = tempfile::tempdir().unwrap();
+    let mut client = Client::spawn(state.path()).await;
+    client.initialize().await;
+
+    let thread = client
+        .ok(
+            "thread/start",
+            json!({"sandbox":"danger-full-access","developerInstructions":"Initial guidance"}),
+        )
+        .await["thread"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let parse_live = |completed: &Value| -> Value {
+        serde_json::from_str(
+            completed["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|i| i["type"] == "agentMessage")
+                .unwrap()["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+
+    let t1 = client.start(&thread, "live-state").await;
+    let s1 = parse_live(&client.completed(&t1).await);
+    assert_eq!(s1["systemPromptSnapshot"], "on", "{s1}");
+
+    // Same-instruction follow-up stays warm with snapshot on.
+    let t2 = client.start(&thread, "live-state").await;
+    let s2 = parse_live(&client.completed(&t2).await);
+    assert_eq!(s2["pid"], s1["pid"]);
+    assert_eq!(s2["systemPromptSnapshot"], "on", "{s2}");
+
+    // Cold resume on the same thread (e.g. switching to bypassPermissions)
+    // still keeps snapshot on because effective instructions did not change.
+    let t_cold = client
+        .ok(
+            "turn/start",
+            json!({
+                "threadId": thread,
+                "input": [{"type":"text","text":"live-state","text_elements":[]}],
+                "approvalPolicy": "never"
+            }),
+        )
+        .await["turn"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let s_cold = parse_live(&client.completed(&t_cold).await);
+    assert_ne!(s_cold["pid"], s1["pid"]);
+    assert_eq!(s_cold["systemPromptSnapshot"], "on", "{s_cold}");
+
+    // Forking allocates a new thread ID and visualization directory, so the
+    // fork disables the parent snapshot rather than inheriting stale paths.
+    let fork = client.ok("thread/fork", json!({"threadId": thread})).await["thread"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tf1 = client.start(&fork, "live-state").await;
+    let sf1 = parse_live(&client.completed(&tf1).await);
+    assert_eq!(sf1["systemPromptSnapshot"], "off", "{sf1}");
+
+    // Changing developerInstructions on the original thread disables snapshot on restart.
+    client
+        .ok(
+            "thread/resume",
+            json!({"threadId": thread, "developerInstructions": "Updated guidance"}),
+        )
+        .await;
+    let t3 = client.start(&thread, "live-state").await;
+    let s3 = parse_live(&client.completed(&t3).await);
+    assert_ne!(s3["pid"], s_cold["pid"]);
+    assert_eq!(s3["systemPromptSnapshot"], "off", "{s3}");
+    client.close().await;
+}
+
+#[tokio::test]
+async fn warm_claude_updates_fast_mode_and_permission_mode_live_without_restart() {
+    let state = tempfile::tempdir().unwrap();
+    let mut client = Client::spawn(state.path()).await;
+    client.initialize().await;
+
+    let thread = client
+        .ok(
+            "thread/start",
+            json!({"sandbox":"danger-full-access","approvalPolicy":"on-request","model":"opus"}),
+        )
+        .await["thread"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let parse_live = |completed: &Value| -> Value {
+        serde_json::from_str(
+            completed["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|i| i["type"] == "agentMessage")
+                .unwrap()["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+
+    let t1 = client.start(&thread, "live-state").await;
+    let s1 = parse_live(&client.completed(&t1).await);
+    assert_eq!(s1["prompts"], 1);
+    assert_eq!(s1["fastMode"], false);
+    assert_eq!(s1["permissionMode"], "manual");
+
+    // Enabling per-turn fast mode + auto_review stays on the warm process.
+    let t2 = client
+        .ok(
+            "turn/start",
+            json!({
+                "threadId": thread,
+                "input": [{"type":"text","text":"live-state","text_elements":[]}],
+                "serviceTierForTurn": "priority",
+                "approvalsReviewer": "auto_review"
+            }),
+        )
+        .await["turn"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let s2 = parse_live(&client.completed(&t2).await);
+    assert_eq!(s2["pid"], s1["pid"], "expected live update: {s1} -> {s2}");
+    assert_eq!(s2["prompts"], 2);
+    assert_eq!(s2["fastMode"], true);
+    assert_eq!(s2["permissionMode"], "auto");
+
+    // Returning to default speed + manual review stays on the warm process.
+    let t3 = client
+        .ok(
+            "turn/start",
+            json!({
+                "threadId": thread,
+                "input": [{"type":"text","text":"live-state","text_elements":[]}],
+                "approvalsReviewer": "user"
+            }),
+        )
+        .await["turn"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let s3 = parse_live(&client.completed(&t3).await);
+    assert_eq!(s3["pid"], s1["pid"], "expected live revert: {s1} -> {s3}");
+    assert_eq!(s3["prompts"], 3);
+    assert_eq!(s3["fastMode"], false);
+    assert_eq!(s3["permissionMode"], "manual");
+
+    // Switching into bypassPermissions requires a launch-time flag, so it restarts cleanly.
+    let t4 = client
+        .ok(
+            "turn/start",
+            json!({
+                "threadId": thread,
+                "input": [{"type":"text","text":"live-state","text_elements":[]}],
+                "approvalPolicy": "never"
+            }),
+        )
+        .await["turn"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let s4 = parse_live(&client.completed(&t4).await);
+    assert_ne!(s4["pid"], s1["pid"], "bypassPermissions must relaunch");
+    assert_eq!(s4["prompts"], 1);
+    assert_eq!(s4["permissionMode"], "bypassPermissions");
+    client.close().await;
+}
+
+#[tokio::test]
+async fn claude_subagent_stays_warm_for_followups_without_evicting_parent() {
+    let state = tempfile::tempdir().unwrap();
+    let mut client = Client::spawn_with_args(state.path(), &["--max-idle-sessions", "2"]).await;
+    client.initialize().await;
+
+    let parent = client.thread().await;
+    let p1_turn = client.start(&parent, "process-info").await;
+    let p1 = agent_texts(&client.completed(&p1_turn).await)
+        .pop()
+        .unwrap();
+
+    let child = client
+        .ok(
+            "thread/start",
+            json!({"sandbox":"danger-full-access","threadSource":"subagent"}),
+        )
+        .await["thread"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let c1_turn = client.start(&child, "process-info").await;
+    let c1 = agent_texts(&client.completed(&c1_turn).await)
+        .pop()
+        .unwrap();
+
+    // Follow-up on the Claude subagent reuses its parked warm process.
+    let c2_turn = client.start(&child, "process-info").await;
+    let c2 = agent_texts(&client.completed(&c2_turn).await)
+        .pop()
+        .unwrap();
+    assert_eq!(
+        c2.split(" prompt ").next(),
+        c1.split(" prompt ").next(),
+        "expected warm Claude subagent reuse: {c1} -> {c2}"
+    );
+    assert!(c2.ends_with("prompt 2"), "{c2}");
+
+    // Parent process is still warm too.
+    let p2_turn = client.start(&parent, "process-info").await;
+    let p2 = agent_texts(&client.completed(&p2_turn).await)
+        .pop()
+        .unwrap();
+    assert_eq!(
+        p2.split(" prompt ").next(),
+        p1.split(" prompt ").next(),
+        "subagent evicted warm parent: {p1} -> {p2}"
+    );
+    assert!(p2.ends_with("prompt 2"), "{p2}");
+    client.close().await;
+}

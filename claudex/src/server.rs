@@ -60,6 +60,7 @@ pub enum Event {
     /// An idle Claude process started work by itself.
     Woke {
         thread_id: String,
+        session_id: String,
         key: Value,
         session: crate::warm::WarmSession,
     },
@@ -438,9 +439,10 @@ impl Server {
                 }
                 Event::Woke {
                     thread_id,
+                    session_id,
                     key,
                     session,
-                } => self.wake(thread_id, key, session),
+                } => self.wake(thread_id, session_id, key, session),
                 Event::PluginToolFinished {
                     thread_id,
                     turn_id,
@@ -715,27 +717,32 @@ impl Server {
         let record = &self.records[&id];
         let ephemeral = record.ephemeral();
         let is_subagent = record.is_subagent();
-        // Finished Claude delegated/subagent children with no running background
-        // tasks release their process immediately so they do not hold RAM or
-        // evict warm user threads. Follow-ups resume via `--resume`.
-        // ACP subagents stay parked because an ACP agent may lack resume/load
-        // or emit reactive wakeups that are not tracked in `session.background`,
-        // but they are isolated from the top-level user idle budget below.
-        if !self.acp() && is_subagent && !ephemeral && session.background.is_empty() {
-            self.close_in_background(&id, session.close());
-            return;
-        }
         // Processes running background work are not idle caches; evicting one
         // would kill that work.
         // Ephemeral chats need this process for their history, so they are not
         // expendable cache entries. Closing the chat releases it.
-        // Subagents never evict top-level user threads (and vice versa).
+        // Subagents keep their own isolated warm pool so follow-up tasks reuse
+        // their process and prompt cache without ever evicting top-level user
+        // threads (and vice versa). Claude subagents use a smaller cap and
+        // 5-minute TTL matching Anthropic's prompt cache window.
         let acp_resumable = !self.acp()
             || !self.acp_lacks("resume")
             || self
                 .acp_agent
                 .as_ref()
                 .is_some_and(|agent| agent["agentCapabilities"]["loadSession"] == true);
+        let pool_limit = if !self.acp() && is_subagent {
+            self.config.max_idle_sessions.min(4)
+        } else {
+            self.config.max_idle_sessions
+        };
+        let idle_timeout = if !self.acp() && is_subagent {
+            self.config
+                .idle_session_timeout
+                .min(Duration::from_secs(300))
+        } else {
+            self.config.idle_session_timeout
+        };
         let evictable = |parked: &crate::warm::Parked| {
             parked.running_background() == 0
                 && parked.key["ephemeral"] != true
@@ -744,8 +751,7 @@ impl Server {
         };
         while !ephemeral
             && (!is_subagent || acp_resumable)
-            && self.idle_sessions.values().filter(|p| evictable(p)).count()
-                >= self.config.max_idle_sessions
+            && self.idle_sessions.values().filter(|p| evictable(p)).count() >= pool_limit
         {
             let Some(oldest) = self
                 .idle_sessions
@@ -762,6 +768,7 @@ impl Server {
         let session_id = self.records[&id].session_id.clone();
         let wake = crate::warm::Wake {
             thread_id: id.clone(),
+            session_id: session_id.clone(),
             events: self.events.clone(),
         };
         let parked = crate::warm::Parked::new(
@@ -769,7 +776,7 @@ impl Server {
             session_id,
             is_subagent,
             session,
-            (!ephemeral).then_some(self.config.idle_session_timeout),
+            (!ephemeral).then_some(idle_timeout),
             wake,
         );
         self.idle_sessions.insert(id, parked);
@@ -816,6 +823,7 @@ impl Server {
             permission_mode: "dontAsk".into(),
             system_prompt: None,
             append_system_prompt: None,
+            system_prompt_snapshot: true,
             effort: None,
             output_schema: None,
             ephemeral: true,
@@ -1050,6 +1058,7 @@ impl Server {
             permission_mode: record.settings.native_permission_mode().into(),
             system_prompt: record.settings.base_instructions.clone(),
             append_system_prompt: record.settings.developer_instructions.clone(),
+            system_prompt_snapshot: record.use_prompt_snapshot(),
             effort: record.settings.effort.clone(),
             output_schema,
             ephemeral: record.ephemeral(),
@@ -1122,13 +1131,14 @@ impl Server {
         if !parked.is_open() || parked.woke() || parked.running_background() != 0 {
             return None;
         }
-        let options = self
-            .session_options(parent, None, parent.settings.service_tier.is_some())
-            .ok()?;
-        let key = crate::warm::launch_key(&options)?;
+        let fast_mode = parent.settings.service_tier.is_some();
+        let options = self.session_options(parent, None, fast_mode).ok()?;
+        let key = crate::warm::launch_key(self.config.backend.protocol, &options)?;
         if crate::warm::mismatch(parked, &options, Some(&key)).is_some()
             || parked.model != options.model
             || parked.effort != options.effort
+            || parked.fast_mode != fast_mode
+            || parked.permission_mode != options.permission_mode
         {
             return None;
         }
@@ -1234,19 +1244,24 @@ impl Server {
     /// Claude started work in an idle process, for example to answer a
     /// background task that finished after its turn. Codex has no equivalent,
     /// so the work becomes a new turn on the thread instead of being discarded.
-    fn wake(&mut self, id: String, key: Value, session: crate::warm::WarmSession) {
+    fn wake(
+        &mut self,
+        id: String,
+        session_id: String,
+        key: Value,
+        session: crate::warm::WarmSession,
+    ) {
         self.idle_sessions.retain(|_, parked| parked.is_open());
-        let available = self
-            .records
-            .get(&id)
-            .is_some_and(|record| !record.archived && !self.active.contains_key(&id));
+        let available = self.records.get(&id).is_some_and(|record| {
+            !record.archived && !self.active.contains_key(&id) && record.session_id == session_id
+        });
         if !available {
             self.close_in_background(&id, session.close());
             return;
         }
         let mut record = self.records[&id].clone();
         // The process keeps its own launch settings, including fast mode.
-        let fast_mode = key["nativeSettings"]["fastMode"] == true;
+        let fast_mode = session.fast_mode;
         let options = match self.session_options(&record, None, fast_mode) {
             Ok(options) => options,
             Err(error) => {
@@ -1255,7 +1270,14 @@ impl Server {
                 return;
             }
         };
-        if !key.is_null() && crate::warm::launch_key(&options).as_ref() != Some(&key) {
+        // Reject wakes whose launch key or live Claude permission mode no longer
+        // matches the thread's current settings (wakes have no user prompt and
+        // skip live permission reconciliation).
+        if (!key.is_null()
+            && crate::warm::launch_key(self.config.backend.protocol, &options).as_ref()
+                != Some(&key))
+            || (!self.acp() && session.permission_mode != options.permission_mode)
+        {
             self.close_in_background(&id, session.close());
             return;
         }
@@ -1312,6 +1334,26 @@ impl Server {
         }
     }
 
+    /// Refuse launch-incompatible mutations on a running/parked ephemeral chat
+    /// before saving so we never destroy its sole in-memory process.
+    fn check_ephemeral_compatibility(&self, id: &str, record: &Record) -> RpcResult<()> {
+        if !(record.ephemeral() && record.has_session) {
+            return Ok(());
+        }
+        let Some(parked) = self.idle_sessions.get(id).filter(|p| p.is_open()) else {
+            return Ok(());
+        };
+        let fast_mode = parked.fast_mode;
+        let options = self.session_options(record, None, fast_mode)?;
+        let key = crate::warm::launch_key(self.config.backend.protocol, &options);
+        if let Some(reason) = crate::warm::mismatch(parked, &options, key.as_ref()) {
+            return Err(RpcError::invalid(format!(
+                "Cannot restart a temporary chat without losing its history: {reason}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Close a parked process only when its launch settings no longer match the
     /// updated record (preserving ephemeral chats and compatible parked sessions).
     fn close_incompatible_idle_session(&mut self, id: &str, record: &Record) {
@@ -1321,12 +1363,12 @@ impl Server {
         if parked.running_background() != 0 {
             return;
         }
-        let fast_mode = parked.key["nativeSettings"]["fastMode"] == true;
+        let fast_mode = parked.fast_mode;
         let compatible = self
             .session_options(record, None, fast_mode)
             .ok()
             .is_some_and(|options| {
-                let key = crate::warm::launch_key(&options);
+                let key = crate::warm::launch_key(self.config.backend.protocol, &options);
                 crate::warm::mismatch(parked, &options, key.as_ref()).is_none()
             });
         if !compatible {
@@ -1604,6 +1646,7 @@ impl Server {
                     "CUA tools can only be attached between turns",
                 ));
             }
+            record.ensure_prompt_snapshot_baseline();
             record
                 .settings
                 .dynamic_tools
@@ -2002,8 +2045,10 @@ impl Server {
                     }
                 } else {
                     let previous_model = record.settings.model.clone();
+                    record.ensure_prompt_snapshot_baseline();
                     record.apply_settings(p)?;
                     self.check_backend_settings(&record.settings)?;
+                    self.check_ephemeral_compatibility(id, &record)?;
                     if record.settings.model != previous_model {
                         self.reconcile_context_window(&mut record, true);
                     }
@@ -2173,6 +2218,12 @@ impl Server {
                 record.has_session = source.has_session;
                 record.session_id = source.session_id.clone();
                 record.fork_from = source.fork_from.clone();
+                record.snapshot_prompt_fingerprint = if source.tracks_prompt_snapshot {
+                    source.snapshot_prompt_fingerprint.clone()
+                } else {
+                    Some(source.prompt_snapshot_fingerprint())
+                };
+                record.tracks_prompt_snapshot = true;
                 record.backend_message_id = source.backend_message_id.clone();
                 record.recover_history(&boundary)?;
                 self.store.save(&record).map_err(RpcError::internal)?;
@@ -2267,6 +2318,9 @@ impl Server {
                     )
                 };
                 record.recover_history(&boundary)?;
+                // Retire any parked watcher for the pre-rollback native session
+                // so a delayed background wake cannot reopen discarded history.
+                self.close_idle_session(id);
                 let result = if method == "thread/revert" {
                     json!({"thread":record.view(false,true),
                         "turnsBackwardsCursor":record.turns.last().map(|turn|resume_cursor(id,"turns",turn["id"].clone())),
@@ -2496,8 +2550,10 @@ impl Server {
                 self.idle(id)?;
                 let mut record = self.record(id)?.clone();
                 let previous_model = record.settings.model.clone();
+                record.ensure_prompt_snapshot_baseline();
                 record.apply_settings(p)?;
                 self.check_backend_settings(&record.settings)?;
+                self.check_ephemeral_compatibility(id, &record)?;
                 if record.settings.model != previous_model {
                     self.reconcile_context_window(&mut record, true);
                 }
@@ -4064,6 +4120,7 @@ impl Server {
             // effort override cannot be applied without invalidating that cache.
         } else {
             let previous_model = record.settings.model.clone();
+            record.ensure_prompt_snapshot_baseline();
             record.apply_settings(p)?;
             self.check_backend_settings(&record.settings)?;
             let model_changed = record.settings.model != previous_model;
@@ -4104,17 +4161,19 @@ impl Server {
                 }
             }
         }
+        record.lock_initial_prompt_snapshot();
         let options = self.session_options(
             &record,
             p.get("outputSchema").filter(|v| !v.is_null()).cloned(),
             fast_mode,
         )?;
-        let launch_key = crate::warm::launch_key(&options).filter(|_| {
-            !record.prediction_mode
-                && (record.ephemeral()
-                    || (self.config.max_idle_sessions > 0
-                        && !self.config.idle_session_timeout.is_zero()))
-        });
+        let launch_key =
+            crate::warm::launch_key(self.config.backend.protocol, &options).filter(|_| {
+                !record.prediction_mode
+                    && (record.ephemeral()
+                        || (self.config.max_idle_sessions > 0
+                            && !self.config.idle_session_timeout.is_zero()))
+            });
         let (codex_input, mut claude_input) = match request {
             TurnRequest::Input { .. } => translate::user_input(&p["input"]).await?,
             TurnRequest::Compaction => (vec![], vec![json!({"type":"text","text":"/compact"})]),
@@ -5226,10 +5285,7 @@ impl Server {
         if request["server_name"] == "codex_desktop"
             && rpc["method"] == "tools/call"
             && self.acp()
-            && let Some(runtime) = self.active[id]
-                .plugins
-                .as_ref()
-                .filter(|runtime| !runtime.tools.is_empty())
+            && let Some(runtime) = self.active[id].plugins.as_ref()
         {
             if name == crate::plugin_runtime::ACP_SEARCH_TOOL {
                 let spec = crate::plugin_runtime::acp_search_tool();
@@ -5500,10 +5556,7 @@ impl Server {
                     "mcp__codex_desktop__{}",
                     crate::plugin_runtime::ACP_SEARCH_TOOL
                 )
-            && self.active[id]
-                .plugins
-                .as_ref()
-                .is_some_and(|runtime| !runtime.tools.is_empty())
+            && self.active[id].plugins.is_some()
         {
             let spec = crate::plugin_runtime::acp_search_tool();
             let mut input = input.clone();
@@ -5589,9 +5642,7 @@ impl Server {
             .is_some_and(|name| {
                 self.active[id].plugins.as_ref().is_some_and(|runtime| {
                     runtime.tools.contains_key(name)
-                        || (self.acp()
-                            && !runtime.tools.is_empty()
-                            && name == crate::plugin_runtime::ACP_CALL_TOOL)
+                        || (self.acp() && name == crate::plugin_runtime::ACP_CALL_TOOL)
                 })
             });
         let full_access = self.acp()
@@ -6636,53 +6687,134 @@ async fn run_backend(turn: BackendTurn) {
             if let Some(previous) = &mut previous_process {
                 let _ = previous.await;
             }
+            let desired_fast_mode = options.native_settings["fastMode"] == true;
             if let Some(mut warm) = warm {
                 let initial_model = warm.model.clone();
+                let initial_effort = warm.effort.clone();
+                let initial_fast_mode = warm.fast_mode;
+                let initial_permission_mode = warm.permission_mode.clone();
                 let mut active_model = warm.model.clone();
                 let mut active_effort = warm.effort.clone();
+                let mut active_fast_mode = warm.fast_mode;
+                let mut active_permission_mode = warm.permission_mode.clone();
+                let mut attempted_model = false;
+                let mut attempted_effort = false;
+                let mut attempted_fast_mode = false;
+                let mut attempted_permission_mode = false;
                 let mut live_update_error = None;
+                let mut cancelled_during_update = false;
                 let mut model_switched = false;
                 if !input.is_empty() {
                     if active_model != options.model {
+                        attempted_model = true;
                         let result = tokio::select! {
-                            _ = startup_cancel.cancelled() => anyhow::bail!("Claude startup cancelled"),
-                            result = warm.backend.set_model(&options.model) => result,
+                            _ = startup_cancel.cancelled() => {
+                                cancelled_during_update = true;
+                                None
+                            }
+                            result = warm.backend.set_model(&options.model) => Some(result),
                         };
                         match result {
-                            Ok(()) => {
+                            Some(Ok(())) => {
                                 active_model = options.model.clone();
                                 model_switched = true;
                             }
-                            Err(error) => live_update_error = Some(error),
+                            Some(Err(error)) => live_update_error = Some(error),
+                            None => {}
                         }
                     }
                     // On ACP, changing models can reset the agent's thought_level,
                     // so always reconcile effort after a model switch as well.
                     let needs_effort = active_effort != options.effort
                         || (model_switched && config.protocol == BackendProtocol::Acp);
-                    if live_update_error.is_none() && needs_effort {
+                    if live_update_error.is_none() && !cancelled_during_update && needs_effort {
+                        attempted_effort = true;
                         let result = tokio::select! {
-                            _ = startup_cancel.cancelled() => anyhow::bail!("Claude startup cancelled"),
-                            result = warm.backend.set_effort(options.effort.as_deref()) => result,
+                            _ = startup_cancel.cancelled() => {
+                                cancelled_during_update = true;
+                                None
+                            }
+                            result = warm.backend.set_effort(options.effort.as_deref()) => Some(result),
                         };
                         match result {
-                            Ok(()) => active_effort = options.effort.clone(),
-                            Err(error) => live_update_error = Some(error),
+                            Some(Ok(())) => active_effort = options.effort.clone(),
+                            Some(Err(error)) => live_update_error = Some(error),
+                            None => {}
+                        }
+                    }
+                    if live_update_error.is_none()
+                        && !cancelled_during_update
+                        && config.protocol == BackendProtocol::Claude
+                        && active_fast_mode != desired_fast_mode
+                    {
+                        attempted_fast_mode = true;
+                        let result = tokio::select! {
+                            _ = startup_cancel.cancelled() => {
+                                cancelled_during_update = true;
+                                None
+                            }
+                            result = warm.backend.set_fast_mode(desired_fast_mode) => Some(result),
+                        };
+                        match result {
+                            Some(Ok(())) => active_fast_mode = desired_fast_mode,
+                            Some(Err(error)) => live_update_error = Some(error),
+                            None => {}
+                        }
+                    }
+                    if live_update_error.is_none()
+                        && !cancelled_during_update
+                        && config.protocol == BackendProtocol::Claude
+                        && active_permission_mode != options.permission_mode
+                    {
+                        attempted_permission_mode = true;
+                        let result = tokio::select! {
+                            _ = startup_cancel.cancelled() => {
+                                cancelled_during_update = true;
+                                None
+                            }
+                            result = warm.backend.set_permission_mode(&options.permission_mode) => Some(result),
+                        };
+                        match result {
+                            Some(Ok(())) => {
+                                active_permission_mode = options.permission_mode.clone()
+                            }
+                            Some(Err(error)) => live_update_error = Some(error),
+                            None => {}
                         }
                     }
                 }
-                if let Some(error) = live_update_error {
+                if live_update_error.is_some() || cancelled_during_update {
                     if options.ephemeral {
-                        if warm.backend.is_running() {
-                            // Restore any partially applied model change so the
-                            // temporary chat keeps its prior state and history.
-                            if active_model != initial_model
-                                && warm.backend.set_model(&initial_model).await.is_ok()
-                            {
-                                active_model = initial_model;
-                            }
-                            warm.model = active_model;
-                            warm.effort = active_effort;
+                        // Unconditionally restore every attempted live setting
+                        // (including timed-out or cancelled RPCs whose side
+                        // effect may have applied without an ack). Only repark
+                        // if every restoration succeeded cleanly.
+                        let mut restored = warm.backend.is_running();
+                        if restored && attempted_model {
+                            restored &= warm.backend.set_model(&initial_model).await.is_ok();
+                        }
+                        if restored && attempted_effort {
+                            restored &= warm
+                                .backend
+                                .set_effort(initial_effort.as_deref())
+                                .await
+                                .is_ok();
+                        }
+                        if restored && attempted_fast_mode {
+                            restored &= warm.backend.set_fast_mode(initial_fast_mode).await.is_ok();
+                        }
+                        if restored && attempted_permission_mode {
+                            restored &= warm
+                                .backend
+                                .set_permission_mode(&initial_permission_mode)
+                                .await
+                                .is_ok();
+                        }
+                        if restored {
+                            warm.model = initial_model;
+                            warm.effort = initial_effort;
+                            warm.fast_mode = initial_fast_mode;
+                            warm.permission_mode = initial_permission_mode;
                             if events
                                 .send(Event::Parked {
                                     thread_id: thread_id.clone(),
@@ -6697,23 +6829,31 @@ async fn run_backend(turn: BackendTurn) {
                         } else {
                             warm.close().await;
                         }
-                        anyhow::bail!(
-                            "Cannot switch model or effort on a temporary chat without losing its history: {error:#}"
-                        );
+                        if let Some(error) = live_update_error {
+                            anyhow::bail!(
+                                "Cannot switch model or effort on a temporary chat without losing its history: {error:#}"
+                            );
+                        }
+                        anyhow::bail!("Claude startup cancelled");
                     }
+                    if cancelled_during_update {
+                        warm.close().await;
+                        anyhow::bail!("Claude startup cancelled");
+                    }
+                    let error = live_update_error.unwrap();
                     let running_background = warm.background.len();
                     if running_background > 0 {
                         let _ = events
                             .send(Event::Warning {
                                 thread_id: thread_id.clone(),
                                 message: format!(
-                                    "Restarting the session after a failed live model/effort switch stopped {running_background} background task(s) that were still running; their results will not be delivered."
+                                    "Restarting the session after a failed live session update stopped {running_background} background task(s) that were still running; their results will not be delivered."
                                 ),
                             })
                             .await;
                     }
                     eprintln!(
-                        "Live model/effort update failed for thread {thread_id}: {error:#}; restarting backend"
+                        "Live session update failed for thread {thread_id}: {error:#}; restarting backend"
                     );
                     warm.close().await;
                 } else {
@@ -6735,6 +6875,8 @@ async fn run_backend(turn: BackendTurn) {
                         warm.replay,
                         active_model,
                         active_effort,
+                        active_fast_mode,
+                        active_permission_mode,
                     ));
                 }
             }
@@ -6767,11 +6909,12 @@ async fn run_backend(turn: BackendTurn) {
                     result = crate::plugin_runtime::Runtime::start_with_native_plugins(plugin_config,&disabled,&desktop,&native_plugins) => result.map_err(|error|anyhow::anyhow!("Codex plugin startup: {error}"))?,
                 };
                 if config.protocol == BackendProtocol::Acp {
-                    if !runtime.tools.is_empty() {
-                        options
-                            .dynamic_tools
-                            .extend(crate::plugin_runtime::acp_proxy_specs());
-                    }
+                    // Always expose the 2 static proxy tools whenever the
+                    // plugin runtime is enabled so the ACP tool inventory stays
+                    // invariant across cold resumes even if discovery is empty.
+                    options
+                        .dynamic_tools
+                        .extend(crate::plugin_runtime::acp_proxy_specs());
                     options.append_system_prompt = Some(format!(
                         "{}\n{}",
                         options.append_system_prompt.as_deref().unwrap_or(""),
@@ -6817,6 +6960,8 @@ async fn run_backend(turn: BackendTurn) {
                 vec![],
                 options.model.clone(),
                 options.effort.clone(),
+                desired_fast_mode,
+                options.permission_mode.clone(),
             ))
         };
         tokio::pin!(future);
@@ -6843,19 +6988,28 @@ async fn run_backend(turn: BackendTurn) {
             }
         }
     };
-    let (mut backend, mut output, plugin_runtime, background, replay, active_model, active_effort) =
-        match spawned {
-            Ok(spawned) => spawned,
-            Err(error) => {
-                input_admission.lock().unwrap().closed = true;
-                send(BackendEvent::Exited {
-                    success: false,
-                    message: format!("Cannot start Claude: {error:#}"),
-                })
-                .await;
-                return;
-            }
-        };
+    let (
+        mut backend,
+        mut output,
+        plugin_runtime,
+        background,
+        replay,
+        active_model,
+        active_effort,
+        active_fast_mode,
+        active_permission_mode,
+    ) = match spawned {
+        Ok(spawned) => spawned,
+        Err(error) => {
+            input_admission.lock().unwrap().closed = true;
+            send(BackendEvent::Exited {
+                success: false,
+                message: format!("Cannot start Claude: {error:#}"),
+            })
+            .await;
+            return;
+        }
+    };
     // A woken process is already working; it continues from its replayed frames.
     let prompt = (!input.is_empty()).then(|| json!({"type": "user", "uuid":protocol::id(), "session_id": options.session_id, "message": {"role": "user", "content": input}, "parent_tool_use_id": null}));
     let mut replay = std::collections::VecDeque::from(replay);
@@ -6890,8 +7044,14 @@ async fn run_backend(turn: BackendTurn) {
                             }
                         }
                         Some(Control::Reply(message)) => {
+                            let cancels_turn =
+                                message["response"]["response"]["interrupt"] == true;
                             if let Err(error) = backend.send(message).await {
                                 return Some(BackendEvent::Exited { success: false, message: format!("Claude control write failed: {error:#}") });
+                            }
+                            if cancels_turn {
+                                interrupt_deadline
+                                    .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(5));
                             }
                         }
                         Some(Control::GrantReply(message, grant)) => {
@@ -6971,6 +7131,8 @@ async fn run_backend(turn: BackendTurn) {
             replay: vec![],
             model: active_model,
             effort: active_effort,
+            fast_mode: active_fast_mode,
+            permission_mode: active_permission_mode,
         };
         // Reserve first so a cancelled delivery still closes the session gracefully.
         let permit = tokio::select! { _ = cancel.cancelled() => None, permit = events.reserve() => permit.ok() };

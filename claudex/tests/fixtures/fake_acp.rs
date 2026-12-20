@@ -1105,16 +1105,35 @@ fn main() {
                 if !agent.flags.has("--no-fork") {
                     session_capabilities["fork"] = json!({});
                 }
+                let (agent_info, extra_meta) = if agent.flags.has("--antigravity") {
+                    (
+                        json!({"name": "Antigravity ACP Server", "title": "Antigravity", "version": "1.6.1"}),
+                        Some(
+                            json!({"antigravity": {"tier": true, "systemPrompt": {"append": true}, "autoReview": true, "turnUsage": true}}),
+                        ),
+                    )
+                } else {
+                    (
+                        json!({"name": "fake-acp", "title": "Fake ACP", "version": "1.0.0"}),
+                        None,
+                    )
+                };
+                let mut capabilities = json!({
+                    "loadSession": !agent.flags.has("--no-load"),
+                    "promptCapabilities": {"image": !agent.flags.has("--no-images"), "audio": false, "embeddedContext": false},
+                    "mcpCapabilities": {"http": false, "sse": false},
+                    "sessionCapabilities": session_capabilities
+                });
+                if let Some(meta) = extra_meta {
+                    capabilities["_meta"] = meta;
+                }
                 agent.respond(
                     &id,
                     "initialize",
                     json!({"protocolVersion": version,
-                        "agentCapabilities": {"loadSession": !agent.flags.has("--no-load"),
-                            "promptCapabilities": {"image": !agent.flags.has("--no-images"), "audio": false, "embeddedContext": false},
-                            "mcpCapabilities": {"http": false, "sse": false},
-                            "sessionCapabilities": session_capabilities},
+                        "agentCapabilities": capabilities,
                         "authMethods": [{"id": "login", "name": "Fake login"}],
-                        "agentInfo": {"name": "fake-acp", "title": "Fake ACP", "version": "1.0.0"}}),
+                        "agentInfo": agent_info}),
                 );
             }
             "session/new" => {
@@ -1213,6 +1232,81 @@ fn main() {
                     .unwrap_or_else(|| fail("prompt for an unknown session"));
                 agent.cancelled = false;
                 let prompt_cmd = script(&params["prompt"]);
+                if prompt_cmd == "wait-concurrent-steer"
+                    || prompt_cmd == "wait-concurrent-steer-cancel"
+                {
+                    // Emit activity for the first prompt, then wait for a
+                    // concurrent `session/prompt` steer BEFORE returning
+                    // `end_turn` for the first prompt (matching agy >= 1.5.0).
+                    self::message(&agent, &session_id, "working before steer");
+                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    let mut steer_msg = None;
+                    while std::time::Instant::now() < deadline {
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        match agent.incoming.recv_timeout(remaining) {
+                            Ok(msg) if msg["method"] == "session/prompt" => {
+                                steer_msg = Some(msg);
+                                break;
+                            }
+                            Ok(msg) if msg["method"] == "session/cancel" => {
+                                agent.cancelled = true;
+                                break;
+                            }
+                            Ok(msg) => agent.buffered.push_back(msg),
+                            Err(_) => break,
+                        }
+                    }
+                    if agent.cancelled {
+                        agent.respond(&id, "session/prompt", json!({"stopReason": "cancelled"}));
+                        continue;
+                    }
+                    let Some(steer_msg) = steer_msg else {
+                        agent.error(
+                            &id,
+                            -32603,
+                            "timed out waiting for concurrent session/prompt steer",
+                        );
+                        continue;
+                    };
+                    let steer_id = steer_msg["id"].clone();
+                    let steer_text = script(&steer_msg["params"]["prompt"]);
+                    if prompt_cmd == "wait-concurrent-steer-cancel" {
+                        // Out-of-order completion: newer steer cancels BEFORE
+                        // prompt 1 returns `end_turn`; cancellation must not be swallowed.
+                        agent.respond(
+                            &steer_id,
+                            "session/prompt",
+                            json!({"stopReason": "cancelled"}),
+                        );
+                        agent.respond(&id, "session/prompt", json!({"stopReason": "end_turn"}));
+                        continue;
+                    }
+                    // 1) Handoff: first prompt completes with end_turn while
+                    //    the concurrent steer prompt carries the turn forward.
+                    agent.respond(
+                        &id,
+                        "session/prompt",
+                        json!({"stopReason": "end_turn",
+                            "usage": {"totalTokens": 30, "inputTokens": 20, "outputTokens": 10, "cachedReadTokens": 5}}),
+                    );
+                    // 2) Second prompt emits the steered reply and finishes the turn.
+                    let steer_reply = format!("steered mid-turn: {steer_text}");
+                    self::message(&agent, &session_id, &steer_reply);
+                    session.prompts.push(params["prompt"].clone());
+                    session.replies.push("working before steer".into());
+                    session.prompts.push(steer_msg["params"]["prompt"].clone());
+                    session.replies.push(steer_reply);
+                    save_session(&agent.flags.store, &session_id, &session);
+                    sessions.insert(session_id.clone(), session);
+                    agent.respond(
+                        &steer_id,
+                        "session/prompt",
+                        json!({"stopReason": "end_turn",
+                            "usage": {"totalTokens": 40, "inputTokens": 25, "outputTokens": 15, "cachedReadTokens": 10}}),
+                    );
+                    continue;
+                }
                 let (stop, reply, usage) =
                     run_prompt(&mut agent, &session_id, &mut session, &params["prompt"]);
                 if stop == "error" {

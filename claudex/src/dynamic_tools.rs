@@ -99,7 +99,10 @@ fn add(tools: &mut Vec<Tool>, spec: &Value, namespace: Option<&str>) -> RpcResul
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
         && !tools.iter().any(|t| t.mcp_name == preferred)
         && !preferred.starts_with("desktop_tool_")
-    {
+        && !matches!(
+            preferred.as_str(),
+            crate::plugin_runtime::ACP_SEARCH_TOOL | crate::plugin_runtime::ACP_CALL_TOOL
+        ) {
         preferred
     } else {
         format!("desktop_tool_{}", tools.len())
@@ -240,5 +243,19 @@ mod tests {
             deferred["_meta"]["anthropic/maxResultSizeChars"],
             json!(CLAUDE_MAX_RESULT_SIZE_CHARS)
         );
+    }
+
+    #[test]
+    fn desktop_tools_do_not_collide_with_reserved_acp_plugin_proxy_names() {
+        let parsed = parse(&json!([
+            {"type":"function","name":"codex_plugin_search","description":"x","inputSchema":{"type":"object"}},
+            {"type":"function","name":"codex_plugin_call","description":"y","inputSchema":{"type":"object"}}
+        ]))
+        .unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_ne!(parsed[0].mcp_name, crate::plugin_runtime::ACP_SEARCH_TOOL);
+        assert_ne!(parsed[1].mcp_name, crate::plugin_runtime::ACP_CALL_TOOL);
+        assert!(parsed[0].mcp_name.starts_with("desktop_tool_"));
+        assert!(parsed[1].mcp_name.starts_with("desktop_tool_"));
     }
 }
