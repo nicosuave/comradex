@@ -83,6 +83,41 @@ facade adoption continues to handle empty chats selected for Claude or ACP.
 An unavailable MLX server retains cached picker metadata and does not change
 the native GPT/Claude/ACP routes or silently replay a request on another model.
 
+## Mobile Remote Control
+
+When the desktop model picker is hosted by the Comradex daemon, Comradex also
+hosts OpenAI Remote Control for mobile clients (such as Codex iOS):
+
+- Desktop's native `codex app-server` launches via the `ATTACH_V2` launcher
+  handshake with `CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED=1` and
+  `--listen unix://<root>/sockets/dc-<pid>-<gen>.sock` (when supported by the
+  installed `codex` binary), keeping genuine `https://chatgpt.com/backend-api`
+  and signed ChatGPT.app ancestry intact.
+- Desktop's Router, iOS (`cli_*`), and OpenAI's push/sync backend
+  (`backend_srv_*`) all share that same live Desktop `codex` Unix WebSocket
+  when Desktop is open, so GPT, Claude, and ACP chats share live state across
+  Desktop and iOS. When Desktop is closed, Remote Control falls back to a
+  daemon-managed `codex app-server --listen unix://<root>/sockets/rc-<pid>-<gen>.sock`.
+- A lightweight sidecar `codex app-server` points `chatgpt_base_url` at a
+  per-run authenticated localhost bridge (`http://127.0.0.1:0/<secret>/backend-api`)
+  solely to own Keychain authentication, enrollment, token refresh, pairing
+  codes, and `remoteControl/*` management RPCs forwarded in FIFO order from
+  Desktop (and blocked for remote clients). On `/enroll`, when the saved
+  `(account_id, installation_id, server_id)` in `<root>/remote-control.json`
+  (seeded on first run from `<CODEX_HOME>/state_5.sqlite`) matches the active
+  account, the bridge transparently upgrades `/enroll` to `/refresh`—falling
+  back to fresh enrollment only on HTTP 404—so paired iOS devices stay
+  connected across daemon restarts when the existing enrollment is still valid.
+- The bridge intercepts the Remote Control v3 WebSocket, demuxes each
+  `(client_id, stream_id)` with bounded chunk assembly and replay framing, and
+  feeds each stream into the normal Comradex router backed by the shared
+  `codex` socket plus the hosted Claude and ACP facades.
+- Because iOS omits `sandbox`/`permissions` on `thread/start` when using
+  configured defaults, ACP `thread/start` verifies effective full access
+  fail-closed via `config/read` and `configRequirements/read` (and empty-thread
+  adoption checks Codex's effective `thread/start` sandbox result) before
+  admitting an ACP chat.
+
 ## Service lifecycle
 
 A facade disconnect must preserve its Claude model ownership. The

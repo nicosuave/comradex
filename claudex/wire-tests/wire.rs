@@ -78,6 +78,7 @@ fn schemas() -> &'static HashMap<String, jsonschema::Validator> {
             "ThreadQueueDeleteResponse",
             "ThreadQueueReorderResponse",
             "ThreadQueueStartResponse",
+            "ThreadBackgroundTerminalsListResponse",
             "ModelListResponse",
             "GetAccountResponse",
             "ConfigReadResponse",
@@ -169,6 +170,7 @@ fn response_schema(method: &str) -> &'static str {
         "thread/queue/delete" => "ThreadQueueDeleteResponse",
         "thread/queue/reorder" => "ThreadQueueReorderResponse",
         "thread/queue/start" => "ThreadQueueStartResponse",
+        "thread/backgroundTerminals/list" => "ThreadBackgroundTerminalsListResponse",
         "model/list" => "ModelListResponse",
         "account/read" => "GetAccountResponse",
         "getAuthStatus" => "GetAuthStatusResponse",
@@ -1783,6 +1785,15 @@ async fn queue_mutations_persist_and_start_consumes_only_on_success() {
             .ok("thread/queue/list", json!({"threadId":thread}))
             .await["data"],
         json!([])
+    );
+    assert_eq!(
+        client
+            .ok(
+                "thread/backgroundTerminals/list",
+                json!({"threadId":thread})
+            )
+            .await,
+        json!({"data": [], "nextCursor": null})
     );
     client.close().await;
 }

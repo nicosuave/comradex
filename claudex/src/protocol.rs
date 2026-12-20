@@ -92,6 +92,7 @@ pub const SUPPORTED_METHODS: &[&str] = &[
     "thread/queue/delete",
     "thread/queue/reorder",
     "thread/queue/start",
+    "thread/backgroundTerminals/list",
     "model/list",
     "account/read",
     "getAuthStatus",

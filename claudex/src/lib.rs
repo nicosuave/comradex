@@ -23,6 +23,8 @@ pub mod orchestrator;
 pub mod plugins;
 pub mod protocol;
 #[cfg(unix)]
+pub mod remote_control;
+#[cfg(unix)]
 pub mod router;
 #[cfg(unix)]
 pub mod router_host;

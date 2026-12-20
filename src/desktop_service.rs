@@ -14,6 +14,7 @@ use claude_codex_server::{
     local_acp::{HostedAcp, LocalAcp},
     local_provider,
     protocol::Provider,
+    remote_control::RemoteControlSeed,
     router_host,
     server::ServerConfig,
     transport,
@@ -560,16 +561,19 @@ pub async fn serve(
         });
     }
     let stop = shutdown.child_token();
+    let remote_control_seed = read_remote_control_seed(&config.plugin_home);
     servers.spawn(async move {
         router_host::serve(
             router_host::HostConfig {
                 root: &config.root,
                 codex: &config.codex,
+                codex_home: &config.plugin_home,
                 facade: &socket,
                 cwd: &cwd,
                 path: config.path.as_deref(),
                 agents: agents.into(),
                 pool_pressure,
+                remote_control: Some(remote_control_seed),
             },
             stop,
         )
@@ -587,6 +591,45 @@ pub async fn serve(
     shutdown.cancel();
     while servers.join_next().await.is_some() {}
     result
+}
+
+fn read_remote_control_seed(codex_home: &Path) -> RemoteControlSeed {
+    let db_path = codex_home.join("state_5.sqlite");
+    if !db_path.is_file() {
+        return RemoteControlSeed::default();
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return RemoteControlSeed::default();
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(250));
+    let mut stmt = match conn.prepare(
+        "SELECT account_id, server_id, environment_id, server_name, remote_control_enabled \
+         FROM remote_control_enrollments \
+         WHERE websocket_url = 'wss://chatgpt.com/backend-api/wham/remote/control/server' \
+           AND app_server_client_name = 'Codex Desktop' \
+         ORDER BY updated_at DESC LIMIT 1",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return RemoteControlSeed::default(),
+    };
+    stmt.query_row([], |row| {
+        let account_id: Option<String> = row.get(0)?;
+        let server_id: Option<String> = row.get(1)?;
+        let environment_id: Option<String> = row.get(2)?;
+        let server_name: Option<String> = row.get(3)?;
+        let enabled: Option<i64> = row.get(4)?;
+        Ok(RemoteControlSeed {
+            enabled: enabled == Some(1),
+            account_id,
+            server_id,
+            environment_id,
+            server_name,
+        })
+    })
+    .unwrap_or_default()
 }
 
 fn private_directory(path: &Path) -> Result<()> {
