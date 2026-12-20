@@ -1447,14 +1447,21 @@ impl Driver {
                 if self.latest_prompt_id == Some(id) {
                     self.latest_prompt_stop = Some(stop.to_owned());
                 }
+                if !matches!(stop, "end_turn" | "cancelled") {
+                    let reason = match stop {
+                        "max_tokens" => "The agent stopped at its maximum token limit".to_owned(),
+                        "max_turn_requests" => {
+                            "The agent stopped at its maximum number of model requests".to_owned()
+                        }
+                        "refusal" => "The agent refused to continue".to_owned(),
+                        other => format!("The agent stopped: {other}"),
+                    };
+                    self.deferred_error.get_or_insert(reason);
+                }
                 if self.is_running() {
                     // A concurrent prompt is still in flight. Wait until every
                     // in-flight prompt finishes before emitting the single
                     // terminal result frame.
-                    if !matches!(stop, "end_turn" | "cancelled") {
-                        self.deferred_error
-                            .get_or_insert_with(|| format!("The agent stopped: {stop}"));
-                    }
                     return Ok(true);
                 }
                 self.prompt_activity = false;
@@ -1481,15 +1488,9 @@ impl Driver {
                 } else {
                     final_stop.as_str()
                 };
-                let error = self.deferred_error.take().or_else(|| match effective_stop {
-                    "end_turn" => None,
-                    "cancelled" => Some("The agent cancelled the turn".to_owned()),
-                    "max_tokens" => Some("The agent stopped at its maximum token limit".to_owned()),
-                    "max_turn_requests" => {
-                        Some("The agent stopped at its maximum number of model requests".to_owned())
-                    }
-                    "refusal" => Some("The agent refused to continue".to_owned()),
-                    other => Some(format!("The agent stopped: {other}")),
+                let error = self.deferred_error.take().or_else(|| {
+                    (effective_stop == "cancelled")
+                        .then(|| "The agent cancelled the turn".to_owned())
                 });
                 self.cancelled = false;
                 let mut result = result_frame(

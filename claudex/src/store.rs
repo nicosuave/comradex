@@ -403,6 +403,11 @@ impl Record {
         self.has_session = false;
         self.fork_from = plan.anchor.as_ref().map(|anchor| anchor.session_id.clone());
         self.backend_message_id = plan.anchor.map(|anchor| anchor.message_id);
+        if self.fork_from.is_none() {
+            self.snapshot_prompt_fingerprint = Some(self.prompt_snapshot_fingerprint());
+            self.snapshot_assembled_prompt_hash = None;
+            self.tracks_prompt_snapshot = true;
+        }
         self.thread["preview"] = json!(
             self.turns
                 .iter()
