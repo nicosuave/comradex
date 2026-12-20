@@ -49,7 +49,8 @@ pub fn acp_call_tool() -> Tool {
         name: ACP_CALL_TOOL.into(),
         namespace: None,
         mcp_name: ACP_CALL_TOOL.into(),
-        description: "Invoke a Codex plugin or connector tool discovered via codex_plugin_search.".into(),
+        description: "Invoke a Codex plugin or connector tool discovered via codex_plugin_search."
+            .into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -414,11 +415,8 @@ impl Runtime {
                 if tokens.is_empty() {
                     return Some((mcp_name, tool, server, native_name));
                 }
-                let haystack = format!(
-                    "{server}/{native_name} {mcp_name} {}",
-                    tool.description
-                )
-                .to_lowercase();
+                let haystack = format!("{server}/{native_name} {mcp_name} {}", tool.description)
+                    .to_lowercase();
                 tokens
                     .iter()
                     .all(|token| haystack.contains(token))

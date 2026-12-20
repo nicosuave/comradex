@@ -733,13 +733,17 @@ fn run_prompt(
             let (name, arguments) = if script(prompt) == "plugin-tool" {
                 let list = tools.as_array().unwrap();
                 if list.iter().any(|tool| {
-                    tool["name"]
-                        .as_str()
-                        .is_some_and(|name| name.starts_with("codex_plugin_") && name != "codex_plugin_search" && name != "codex_plugin_call")
+                    tool["name"].as_str().is_some_and(|name| {
+                        name.starts_with("codex_plugin_")
+                            && name != "codex_plugin_search"
+                            && name != "codex_plugin_call"
+                    })
                 }) {
                     fail(&format!("ACP exposed raw eager plugin tools: {tools}"));
                 }
-                if !list.iter().any(|tool| tool["name"] == "codex_plugin_search")
+                if !list
+                    .iter()
+                    .any(|tool| tool["name"] == "codex_plugin_search")
                     || !list.iter().any(|tool| tool["name"] == "codex_plugin_call")
                 {
                     fail(&format!("missing ACP plugin proxy tools: {tools}"));
