@@ -143,7 +143,8 @@ fn script(
             let reply = mcp.lock().unwrap().request(
                 "tools/call",
                 json!({"name":action["tool"],"arguments":action["arguments"],
-                    "_meta":action.get("meta").cloned().unwrap_or_else(||json!({"threadId":thread}))}),
+                    "_meta":action.get("meta").cloned().unwrap_or_else(||json!({"threadId":thread,
+                        "x-codex-turn-metadata":{"thread_id":thread,"turn_id":turn}}))}),
             );
             let result = reply["result"].clone();
             if let Some(text) = result["content"][0]["text"].as_str()
@@ -761,6 +762,57 @@ fn main() {
                         "params":{"requestId":id,"data":page}}));
                 }
                 Ok(json!({"data": page, "nextCursor": next, "backwardsCursor": "fake-backwards"}))
+            }
+            // A second client starts a native thread without any router RPC.
+            // Desktop sees the thread, but gets neither its permissions nor
+            // turn/started until subscribing with thread/resume.
+            "fake/remoteTurn" => {
+                let config = args
+                    .windows(2)
+                    .find(|pair| {
+                        pair[0] == "-c" && pair[1].starts_with("mcp_servers.comradex_agents=")
+                    })
+                    .expect("missing app-server delegation configuration");
+                let doc: toml::Value = toml::from_str(&config[1]).unwrap();
+                let mcp = Mcp::start(&json!(doc["mcp_servers"]["comradex_agents"]));
+                let parent = p["parent"].as_str().unwrap();
+                let subscribed = effective.insert(parent.into(), settings(p)).is_some();
+                serial += 1;
+                let turn = format!("remote-turn-{parent}-{serial}");
+                let active_turn = json!({
+                    "id":turn,"rootTurnId":"remote-root","items":[],"status":"inProgress"
+                });
+                histories
+                    .lock()
+                    .unwrap()
+                    .entry(parent.into())
+                    .or_default()
+                    .push(active_turn.clone());
+                if subscribed {
+                    // Desktop can opt out of settings updates between turns.
+                    emit(
+                        json!({"method":"turn/started","params":{"threadId":parent,"turn":active_turn}}),
+                    );
+                } else {
+                    let mut started = thread(parent, 2_000_000_000, "gpt-fake", 1);
+                    if let Some(source) = p.get("source") {
+                        started["source"] = source.clone();
+                    }
+                    threads.push(started.clone());
+                    emit(json!({"method":"thread/started","params":{"thread":started}}));
+                }
+                emit(json!({"method":"thread/status/changed","params":{
+                    "threadId":parent,"status":{"type":"active","activeFlags":[]}}}));
+                emit(json!({"id":id,"result":{}}));
+                script(
+                    parent.into(),
+                    turn,
+                    p["actions"].as_array().unwrap().clone(),
+                    Arc::new(Mutex::new(mcp)),
+                    histories.clone(),
+                    Arc::new(AtomicBool::new(false)),
+                );
+                continue;
             }
             "fake/state" => Ok(
                 json!({"unsubscribed": unsubscribed, "requests": requests, "apps": app_params, "threadConfigs":thread_configs,

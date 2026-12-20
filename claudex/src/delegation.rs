@@ -13,6 +13,9 @@ use tokio_util::{
 
 pub const NAMESPACE: &str = "comradex_agents";
 pub const LEGACY_NAMESPACE: &str = "claudex_agents";
+/// The fallback endpoint for native clients which bypass the desktop transport.
+/// Thread-specific scopes are UUIDs and take precedence on routed starts.
+pub(crate) const SERVER_SCOPE: &str = "app-server";
 pub const MAX_DEPTH: u64 = 8;
 pub const MAX_RUNNING: usize = 10;
 
@@ -458,7 +461,9 @@ impl Bridge {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
         let socket = directory.join("m.sock");
-        let listener = tokio::net::UnixListener::bind(&socket)?;
+        let listener = tokio::net::UnixListener::bind(&socket).inspect_err(|_| {
+            let _ = fs::remove_dir(&directory);
+        })?;
         let cancel = CancellationToken::new();
         let serving = cancel.clone();
         let tools = Arc::new(catalog());
@@ -486,6 +491,20 @@ impl Bridge {
     pub fn config(&self) -> Result<Value> {
         let (command, args) = crate::cli::mcp_bridge_command(&self.socket)?;
         Ok(json!({"command":command,"args":args,"tool_timeout_sec":120,"enabled":true}))
+    }
+
+    /// Codex parses -c values as TOML. Keep the override local to this process,
+    /// including when two Desktop windows have different routers.
+    pub(crate) fn launch_config(&self) -> Result<String> {
+        let config = self.config()?;
+        let fields = config
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        Ok(format!("mcp_servers.{NAMESPACE}={{{fields}}}"))
     }
 }
 

@@ -43,6 +43,26 @@ model list and the provider's catalog before creating the child. Existing chats
 whose saved tool schema only accepts the two native harnesses can use
 `harness: "codex"` for an ACP model. Native Codex catalog matches take precedence.
 
+## Threads started from iOS
+
+When iOS connects to a Mac running Codex through Comradex, it can start a
+thread directly in the native app-server. The launcher registers
+`comradex_agents` for that app-server process so these threads can use the
+same Codex, Claude and configured ACP targets as Desktop. This leaves the
+user's Codex configuration and native model picker unchanged. After upgrading
+Comradex, relaunch Desktop so the new app-server receives the registration.
+
+For example, in a full-access chat with Antigravity configured, ask
+
+> Use comradex_agents to spawn gemini-4-neon with harness acp. Ask it to
+> review the pending changes and wait for its report.
+
+The router checks that `_meta.threadId` matches the thread in
+`_meta["x-codex-turn-metadata"]`. On the first call of each remote turn it
+subscribes to the native thread to confirm its effective settings and match
+the reported turn ID against the active turn. This requires a resumable
+top-level thread. Desktop starts retain their own scoped endpoints.
+
 ## Permissions and scope
 
 The caller's thread is bound by its transport. Tool arguments cannot select a
@@ -74,9 +94,9 @@ parent. The child inherits the approval policy and reviewer. An ACP child can
 receive direct input, follow-ups and interruption through its facade, and an ACP
 chat can delegate to Codex, Claude, or ACP children through `comradex_agents`.
 
-The router retains authoritative start/resume/settings snapshots. It avoids
-rejoining an active Codex parent: the installed app-server can invalidate pending
-tool callbacks on that path. If permission settings change without a fresh
+The router retains authoritative start/resume/settings snapshots. For Desktop
+dynamic tools it avoids rejoining an active Codex parent because that can
+invalidate pending tool callbacks. If permission settings change without a fresh
 native settings report, Codex delegation fails until its settings are refreshed
 between turns. Requests alone are not treated as effective settings.
 
@@ -123,7 +143,7 @@ preserves completed reports and interrupts still-active orphaned turns.
 Another live router's children are not stopped during recovery.
 
 These tools are provided by the local router, not by a standalone remote facade
-connection. New Codex chats receive the model-facing declarations at creation;
+connection. New Desktop chats receive the model-facing declarations at creation;
 previously enabled chats retain their saved declarations. Older Claude and ACP
 chats receive the merged catalog on idle resume without losing their existing
 tools.
