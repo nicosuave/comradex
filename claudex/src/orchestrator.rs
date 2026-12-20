@@ -1827,7 +1827,7 @@ pub(crate) fn parse_wake_message(text: &str) -> Option<Vec<WakeActivity>> {
     Some(activities)
 }
 
-fn subagent_activity_path(name: &str) -> String {
+pub(crate) fn subagent_activity_path(name: &str) -> String {
     let cleaned = name.replace('/', " ");
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
@@ -1858,6 +1858,8 @@ pub(crate) fn wake_user_message_activities(item: &Value) -> Option<Vec<Value>> {
     let text = content[0]["text"].as_str()?;
     let activities = parse_wake_message(text)?;
     let base_id = item["id"].as_str().unwrap_or("wake");
+    let started_at_ms = item.get("startedAtMs").cloned();
+    let completed_at_ms = item.get("completedAtMs").cloned();
     let single = activities.len() == 1;
     Some(
         activities
@@ -1869,7 +1871,7 @@ pub(crate) fn wake_user_message_activities(item: &Value) -> Option<Vec<Value>> {
                 } else {
                     format!("{base_id}:subagent:{index}")
                 };
-                json!({
+                let mut value = json!({
                     "type": "subAgentActivity",
                     "id": id,
                     "agentThreadId": activity.agent_id,
@@ -1877,7 +1879,14 @@ pub(crate) fn wake_user_message_activities(item: &Value) -> Option<Vec<Value>> {
                     "kind": activity.kind,
                     "model": Value::Null,
                     "reasoningEffort": Value::Null,
-                })
+                });
+                if let Some(started) = &started_at_ms {
+                    value["startedAtMs"] = started.clone();
+                }
+                if let Some(completed) = &completed_at_ms {
+                    value["completedAtMs"] = completed.clone();
+                }
+                value
             })
             .collect(),
     )

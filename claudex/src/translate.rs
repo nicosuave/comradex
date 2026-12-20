@@ -1,6 +1,6 @@
 //! Stateful conversion of Claude SDK messages into Codex item lifecycles.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -8,6 +8,15 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
 use crate::protocol::{self, RpcError, RpcResult, notification, now_ms};
+
+/// Snapshot of a file's UTF-8 text content distinguishing absent files from
+/// unreadable or oversized files (which must never be treated as deletions).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FileSnapshot {
+    Absent,
+    Text(String),
+    Unreadable,
+}
 
 pub struct Translator {
     thread_id: String,
@@ -26,6 +35,18 @@ pub struct Translator {
     acp: AcpState,
     /// The compaction item opened by Claude's `compacting` status, until its boundary.
     compaction: Option<String>,
+    /// Tool call IDs whose permission request was explicitly declined or denied
+    /// so commandExecution / fileChange items record status `"declined"`.
+    declined_tools: HashSet<String>,
+    /// Pre-edit file snapshots for `Write`/`Edit`/`MultiEdit` so completed
+    /// `fileChange` items can refresh actual post-edit diffs on disk.
+    file_snapshots: HashMap<String, (PathBuf, String, FileSnapshot)>,
+    /// Earliest pre-turn baseline per successfully edited file so
+    /// `turn/diff/updated` reports net per-file diffs (omitting failed edits
+    /// and reverted files).
+    turn_file_baselines: BTreeMap<PathBuf, (String, FileSnapshot)>,
+    /// Latest known post-edit content per successfully edited file.
+    turn_file_latest: HashMap<PathBuf, FileSnapshot>,
 }
 
 /// Item state for ACP session updates.
@@ -63,11 +84,52 @@ impl Translator {
             include_reasoning: true,
             acp: AcpState::default(),
             compaction: None,
+            declined_tools: HashSet::new(),
+            file_snapshots: HashMap::new(),
+            turn_file_baselines: BTreeMap::new(),
+            turn_file_latest: HashMap::new(),
+        }
+    }
+    pub fn mark_declined(&mut self, id: &str) {
+        self.declined_tools.insert(id.to_owned());
+    }
+    /// Classify unphased `agentMessage` items at turn end: messages preceding
+    /// any tool call become `"commentary"`, and on a completed turn the final
+    /// trailing non-empty message becomes `"final_answer"`.
+    pub fn finalize_phases(&mut self, completed: bool) {
+        let last_tool_idx = self.items.iter().rposition(is_tool_item);
+        for (idx, item) in self.items.iter_mut().enumerate() {
+            if item["type"] == "agentMessage"
+                && item["phase"].is_null()
+                && last_tool_idx.is_some_and(|tool_idx| idx < tool_idx)
+            {
+                item["phase"] = json!("commentary");
+            }
+        }
+        if completed {
+            let start = last_tool_idx.map_or(0, |idx| idx + 1);
+            let already_has_final = self.items[start..]
+                .iter()
+                .any(|item| item["type"] == "agentMessage" && item["phase"] == "final_answer");
+            if !already_has_final
+                && let Some(last_msg) = self.items[start..].iter_mut().rev().find(|item| {
+                    item["type"] == "agentMessage"
+                        && item["phase"].is_null()
+                        && item["text"]
+                            .as_str()
+                            .is_some_and(|text| !text.trim().is_empty())
+                })
+            {
+                last_msg["phase"] = json!("final_answer");
+            }
         }
     }
     pub fn with_reasoning(mut self, include: bool) -> Self {
         self.include_reasoning = include;
         self
+    }
+    pub fn set_reasoning(&mut self, include: bool) {
+        self.include_reasoning = include;
     }
     pub fn thread_id(&self) -> &str {
         &self.thread_id
@@ -104,7 +166,9 @@ impl Translator {
     pub fn final_message(&mut self, text: &str) -> Vec<Value> {
         let mut events = vec![];
         let id = protocol::id();
-        self.start(agent_message(&id), &mut events);
+        let mut msg = agent_message(&id);
+        msg["phase"] = json!("final_answer");
+        self.start(msg, &mut events);
         self.text_delta(&id, text, false, &mut events);
         self.complete(&id, &mut events);
         events
@@ -128,17 +192,35 @@ impl Translator {
         if !self.completed.insert(id.to_owned()) {
             return;
         }
-        if let Some(item) = self.items.iter_mut().find(|v| v["id"] == id)
-            && item["type"] == "agentMessage"
-            && let Some(text) = item["text"].as_str()
-        {
-            let normalized = normalize_visualization(text);
-            if is_browser_complete_directive(&normalized) {
-                item["text"] = json!(normalized.trim());
-                item["phase"] = json!("commentary");
-            } else {
-                item["text"] = json!(normalized);
+        let mut reasoning_summary: Option<String> = None;
+        if let Some(item) = self.items.iter_mut().find(|v| v["id"] == id) {
+            if item["type"] == "agentMessage"
+                && let Some(text) = item["text"].as_str()
+            {
+                let normalized = normalize_visualization(text);
+                if is_browser_complete_directive(&normalized) {
+                    item["text"] = json!(normalized.trim());
+                    item["phase"] = json!("commentary");
+                } else {
+                    item["text"] = json!(normalized);
+                }
+            } else if item["type"] == "reasoning"
+                && item["summary"].as_array().is_some_and(Vec::is_empty)
+                && let Some(summary) = reasoning_headline(item["content"][0].as_str().unwrap_or(""))
+            {
+                item["summary"] = json!([summary.clone()]);
+                reasoning_summary = Some(summary);
             }
+        }
+        if let Some(summary) = reasoning_summary {
+            events.push(self.event(
+                "item/reasoning/summaryPartAdded",
+                json!({"itemId": id, "summaryIndex": 0}),
+            ));
+            events.push(self.event(
+                "item/reasoning/summaryTextDelta",
+                json!({"itemId": id, "summaryIndex": 0, "delta": summary}),
+            ));
         }
         if let Some(item) = self.items.iter().find(|v| v["id"] == id) {
             events.push(self.event(
@@ -178,14 +260,17 @@ impl Translator {
         if self.completed.contains(id) {
             return;
         }
-        if let Some(item) = self.items.iter_mut().find(|v| v["id"] == id) {
-            if thinking {
-                let text = format!("{}{delta}", item["content"][0].as_str().unwrap_or(""));
-                item["content"][0] = json!(text);
-            } else {
-                let text = format!("{}{delta}", item["text"].as_str().unwrap_or(""));
-                item["text"] = json!(text);
-            }
+        // Do not emit orphan deltas if reasoning was enabled mid-block after
+        // `content_block_start` skipped creating the item.
+        let Some(item) = self.items.iter_mut().find(|v| v["id"] == id) else {
+            return;
+        };
+        if thinking {
+            let text = format!("{}{delta}", item["content"][0].as_str().unwrap_or(""));
+            item["content"][0] = json!(text);
+        } else {
+            let text = format!("{}{delta}", item["text"].as_str().unwrap_or(""));
+            item["text"] = json!(text);
         }
         let (method, mut p) = if thinking {
             ("item/reasoning/textDelta", json!({"contentIndex": 0}))
@@ -206,6 +291,12 @@ impl Translator {
         if self.items.iter().any(|v| v["id"] == tool_id) {
             return events;
         }
+        // Any prior unphased assistant text before a tool call is mid-turn commentary.
+        for existing in &mut self.items {
+            if existing["type"] == "agentMessage" && existing["phase"].is_null() {
+                existing["phase"] = json!("commentary");
+            }
+        }
         let item = match name {
             "Bash" => {
                 json!({"type": "commandExecution", "id": tool_id, "pluginId": null, "scriptPath": null,
@@ -213,8 +304,31 @@ impl Translator {
                 "source": "agent", "status": "inProgress", "commandActions": [],
                 "aggregatedOutput": null, "exitCode": null, "durationMs": null})
             }
-            "Write" | "Edit" | "MultiEdit" => json!({"type": "fileChange", "id": tool_id,
-                "changes": file_changes(&self.cwd, name, input), "status": "inProgress"}),
+            "Write" | "Edit" | "MultiEdit" => {
+                let path = input["file_path"].as_str().unwrap_or("");
+                let full_path = resolve_tool_path(&self.cwd, path);
+                let before = snapshot_file(&full_path);
+                self.file_snapshots
+                    .insert(tool_id.to_owned(), (full_path, path.to_owned(), before));
+                json!({"type": "fileChange", "id": tool_id,
+                    "changes": file_changes(&self.cwd, name, input), "status": "inProgress"})
+            }
+            "WebSearch" => {
+                let query = input["query"].as_str().unwrap_or("");
+                json!({"type": "webSearch", "id": tool_id, "query": query,
+                    "action": {"type": "search", "query": query, "queries": null},
+                    "results": null})
+            }
+            "WebFetch" => {
+                let url = input["url"].as_str().unwrap_or("");
+                json!({"type": "webSearch", "id": tool_id, "query": url,
+                    "action": {"type": "openPage", "url": url},
+                    "results": null})
+            }
+            "Read" if input["file_path"].as_str().is_some_and(is_image_file_path) => {
+                let path = resolve_tool_path(&self.cwd, input["file_path"].as_str().unwrap_or(""));
+                json!({"type": "imageView", "id": tool_id, "path": path})
+            }
             // Claude lists the tool as Task but calls it Agent.
             "Agent" | "Task" => {
                 self.spawns.push((tool_id.to_owned(), input.clone()));
@@ -267,16 +381,32 @@ impl Translator {
             return;
         }
         let failed = result["is_error"].as_bool().unwrap_or(false);
+        let declined = failed && self.declined_tools.remove(id);
+        let snapshot = self.file_snapshots.remove(id);
         let text = content_text(&result["content"]);
         let mut output_delta = None;
+        let mut patch_updated = None;
+        let mut completed_file_change = false;
         if let Some(item) = self.items.iter_mut().find(|v| v["id"] == id) {
-            item["status"] = json!(if failed { "failed" } else { "completed" });
+            let item_type = item["type"].as_str().unwrap_or("").to_owned();
+            if !matches!(item_type.as_str(), "webSearch" | "imageView") {
+                let status = if declined
+                    && matches!(item_type.as_str(), "commandExecution" | "fileChange")
+                {
+                    "declined"
+                } else if failed {
+                    "failed"
+                } else {
+                    "completed"
+                };
+                item["status"] = json!(status);
+            }
             let duration = self
                 .started_at
                 .get(id)
                 .map(|start| now_ms().saturating_sub(*start));
-            match item["type"].as_str() {
-                Some("commandExecution") => {
+            match item_type.as_str() {
+                "commandExecution" => {
                     item["aggregatedOutput"] = json!(text);
                     item["exitCode"] = metadata
                         .get("exitCode")
@@ -289,12 +419,48 @@ impl Translator {
                         output_delta = Some(text.clone());
                     }
                 }
-                Some("dynamicToolCall") => {
+                "fileChange" if !failed => {
+                    completed_file_change = true;
+                    if let Some((full_path, display_path, before)) = snapshot {
+                        let after = snapshot_file(&full_path);
+                        self.turn_file_baselines
+                            .entry(full_path.clone())
+                            .or_insert_with(|| (display_path.clone(), before.clone()));
+                        self.turn_file_latest
+                            .insert(full_path.clone(), after.clone());
+                        if let (
+                            FileSnapshot::Absent | FileSnapshot::Text(_),
+                            FileSnapshot::Text(after_text),
+                        ) = (&before, &after)
+                        {
+                            let before_text = match &before {
+                                FileSnapshot::Text(t) => t.as_str(),
+                                _ => "",
+                            };
+                            let kind = if matches!(before, FileSnapshot::Text(_)) {
+                                json!({"type": "update", "move_path": null})
+                            } else {
+                                json!({"type": "add"})
+                            };
+                            let diff = similar::TextDiff::from_lines(before_text, after_text)
+                                .unified_diff()
+                                .header(&display_path, &display_path)
+                                .to_string();
+                            let updated =
+                                vec![json!({"path": full_path, "kind": kind, "diff": diff})];
+                            if item["changes"] != json!(updated) {
+                                item["changes"] = json!(updated);
+                                patch_updated = Some(json!(updated));
+                            }
+                        }
+                    }
+                }
+                "dynamicToolCall" => {
                     item["success"] = json!(!failed);
                     item["contentItems"] = json!([{"type": "inputText", "text": text}]);
                     item["durationMs"] = json!(duration);
                 }
-                Some("mcpToolCall") => {
+                "mcpToolCall" => {
                     if failed {
                         item["error"] = json!({"message": text});
                     } else {
@@ -311,7 +477,16 @@ impl Translator {
                 json!({"itemId": id, "delta": delta}),
             ));
         }
+        if let Some(changes) = patch_updated {
+            events.push(self.event(
+                "item/fileChange/patchUpdated",
+                json!({"itemId": id, "changes": changes}),
+            ));
+        }
         self.complete(id, events);
+        if completed_file_change {
+            self.emit_turn_diff(events);
+        }
     }
 
     pub fn receive(&mut self, message: &Value) -> RpcResult<Vec<Value>> {
@@ -417,7 +592,19 @@ impl Translator {
                 if let Some(message_id) = msg["id"].as_str() {
                     self.message_id = message_id.to_owned();
                 }
-                for (index, block) in msg["content"].as_array().into_iter().flatten().enumerate() {
+                let content_blocks: Vec<&Value> =
+                    msg["content"].as_array().into_iter().flatten().collect();
+                let has_any_tool_use = content_blocks
+                    .iter()
+                    .any(|block| block["type"] == "tool_use");
+                let is_end_turn = msg["stop_reason"].as_str() == Some("end_turn");
+                let last_non_empty_text_index = content_blocks.iter().rposition(|block| {
+                    block["type"] == "text"
+                        && block["text"]
+                            .as_str()
+                            .is_some_and(|text| !text.trim().is_empty())
+                });
+                for (index, block) in content_blocks.iter().enumerate() {
                     if block["type"] == "tool_use" {
                         events.extend(self.tool_start(
                             block["id"].as_str().unwrap_or("unknown"),
@@ -432,6 +619,21 @@ impl Translator {
                         let text = block[if thinking { "thinking" } else { "text" }]
                             .as_str()
                             .unwrap_or("");
+                        let inferred_phase = if thinking {
+                            None
+                        } else if content_blocks[index + 1..]
+                            .iter()
+                            .any(|later| later["type"] == "tool_use")
+                        {
+                            Some("commentary")
+                        } else if is_end_turn
+                            && !has_any_tool_use
+                            && last_non_empty_text_index == Some(index)
+                        {
+                            Some("final_answer")
+                        } else {
+                            None
+                        };
                         // SDK assistant frames can contain just one block from an API message.
                         // Their array index is not necessarily the streaming block index.
                         let candidate = self
@@ -467,6 +669,12 @@ impl Translator {
                             if length < text.len() {
                                 self.text_delta(&id, &text[length..], thinking, &mut events);
                             }
+                            if let Some(phase) = inferred_phase
+                                && let Some(item) = self.items.iter_mut().find(|v| v["id"] == id)
+                                && item["phase"].is_null()
+                            {
+                                item["phase"] = json!(phase);
+                            }
                             self.complete(&id, &mut events);
                         } else {
                             let id = format!(
@@ -476,11 +684,14 @@ impl Translator {
                                     .map(str::to_owned)
                                     .unwrap_or_else(protocol::id)
                             );
-                            let item = if thinking {
+                            let mut item = if thinking {
                                 json!({"type": "reasoning", "id": id, "summary": [], "content": [""]})
                             } else {
                                 agent_message(&id)
                             };
+                            if let Some(phase) = inferred_phase {
+                                item["phase"] = json!(phase);
+                            }
                             self.start(item, &mut events);
                             self.text_delta(&id, text, thinking, &mut events);
                             self.complete(&id, &mut events);
@@ -684,13 +895,23 @@ impl Translator {
         let Some(id) = update["toolCallId"].as_str().map(str::to_owned) else {
             return;
         };
-        self.acp_close_text(events);
         if update["desktopTool"] == true {
             self.acp.skipped.insert(id);
             return;
         }
         if self.acp.skipped.contains(&id) || self.completed.contains(&id) {
             return;
+        }
+        let is_new_tool = !self.items.iter().any(|v| v["id"] == id);
+        if is_new_tool {
+            // Only a newly started tool call turns prior unphased narration into
+            // mid-turn commentary; late updates to an existing tool must not.
+            for existing in &mut self.items {
+                if existing["type"] == "agentMessage" && existing["phase"].is_null() {
+                    existing["phase"] = json!("commentary");
+                }
+            }
+            self.acp_close_text(events);
         }
         let call = self
             .acp
@@ -699,7 +920,15 @@ impl Translator {
             .or_insert_with(|| json!({}));
         crate::acp::merge_tool(call, update);
         if call["itemKind"].is_null() {
-            call["itemKind"] = json!(call["kind"].as_str().unwrap_or("other"));
+            let kind = call["kind"].as_str().unwrap_or("other");
+            let resolved = if kind == "read" && acp_image_path(call).is_some() {
+                "imageView"
+            } else if kind == "fetch" || (kind == "search" && is_acp_web_search(call)) {
+                "webSearch"
+            } else {
+                kind
+            };
+            call["itemKind"] = json!(resolved);
         }
         let call = call.clone();
         let item = self.acp_item(&id, &call);
@@ -723,14 +952,112 @@ impl Translator {
             }
         }
         if matches!(call["status"].as_str(), Some("completed" | "failed")) {
+            let is_completed_file_change = call["status"] == "completed"
+                && self
+                    .items
+                    .iter()
+                    .any(|v| v["id"] == id && v["type"] == "fileChange");
+            if is_completed_file_change {
+                for diff in call["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| c["type"] == "diff")
+                {
+                    if let Some(raw_path) = diff["path"].as_str().filter(|p| !p.is_empty()) {
+                        let full = resolve_tool_path(&self.cwd, raw_path);
+                        let before = match diff["oldText"].as_str() {
+                            Some(t) => FileSnapshot::Text(t.to_owned()),
+                            None => FileSnapshot::Absent,
+                        };
+                        let after = if call["itemKind"] == "delete" {
+                            FileSnapshot::Absent
+                        } else {
+                            match diff["newText"].as_str() {
+                                Some(t) => FileSnapshot::Text(t.to_owned()),
+                                None => FileSnapshot::Unreadable,
+                            }
+                        };
+                        self.turn_file_baselines
+                            .entry(full.clone())
+                            .or_insert_with(|| (raw_path.to_owned(), before));
+                        self.turn_file_latest.insert(full, after);
+                    }
+                }
+            }
             self.complete(&id, events);
+            if is_completed_file_change {
+                self.emit_turn_diff(events);
+            }
         }
+    }
+
+    fn emit_turn_diff(&self, events: &mut Vec<Value>) {
+        let mut combined = String::new();
+        if !self.turn_file_baselines.is_empty() {
+            for (full_path, (display_path, original)) in &self.turn_file_baselines {
+                let current = self
+                    .turn_file_latest
+                    .get(full_path)
+                    .cloned()
+                    .unwrap_or_else(|| snapshot_file(full_path));
+                if matches!(original, FileSnapshot::Unreadable)
+                    || matches!(current, FileSnapshot::Unreadable)
+                {
+                    continue;
+                }
+                if *original == current {
+                    continue;
+                }
+                let before_text = match original {
+                    FileSnapshot::Text(t) => t.as_str(),
+                    _ => "",
+                };
+                let after_text = match &current {
+                    FileSnapshot::Text(t) => t.as_str(),
+                    _ => "",
+                };
+                let diff = similar::TextDiff::from_lines(before_text, after_text)
+                    .unified_diff()
+                    .header(display_path, display_path)
+                    .to_string();
+                if !diff.is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&diff);
+                }
+            }
+        } else {
+            for item in &self.items {
+                if item["type"] == "fileChange" && item["status"] == "completed" {
+                    for change in item["changes"].as_array().into_iter().flatten() {
+                        if let Some(diff) = change["diff"].as_str()
+                            && !diff.is_empty()
+                        {
+                            if !combined.is_empty() && !combined.ends_with('\n') {
+                                combined.push('\n');
+                            }
+                            combined.push_str(diff);
+                        }
+                    }
+                }
+            }
+        }
+        events.push(self.event("turn/diff/updated", json!({"diff": combined})));
     }
 
     /// The Codex item for an accumulated ACP tool call.
     fn acp_item(&self, id: &str, call: &Value) -> Value {
+        let item_kind = call["itemKind"].as_str();
         let status = match call["status"].as_str() {
             Some("completed") => "completed",
+            Some("failed")
+                if self.declined_tools.contains(id)
+                    && matches!(item_kind, Some("execute" | "edit" | "delete" | "move")) =>
+            {
+                "declined"
+            }
             Some("failed") => "failed",
             _ => "inProgress",
         };
@@ -820,6 +1147,36 @@ impl Translator {
                         .collect();
                 }
                 json!({"type": "fileChange", "id": id, "changes": changes, "status": status})
+            }
+            Some("webSearch") => {
+                let raw = &call["rawInput"];
+                let url = raw["url"]
+                    .as_str()
+                    .or_else(|| raw["Url"].as_str())
+                    .filter(|s| !s.is_empty());
+                let query_arg = raw["query"]
+                    .as_str()
+                    .or_else(|| raw["Query"].as_str())
+                    .filter(|s| !s.is_empty());
+                let (query, action) = if let Some(url) = url {
+                    (url, json!({"type": "openPage", "url": url}))
+                } else if let Some(q) = query_arg {
+                    (q, json!({"type": "search", "query": q, "queries": null}))
+                } else {
+                    let fallback = call["title"]
+                        .as_str()
+                        .or(call["name"].as_str())
+                        .unwrap_or("");
+                    (fallback, json!({"type": "other"}))
+                };
+                json!({"type": "webSearch", "id": id, "query": query,
+                    "action": action, "results": null})
+            }
+            Some("imageView") => {
+                let path = acp_image_path(call)
+                    .map(|p| resolve_tool_path(&self.cwd, p))
+                    .unwrap_or_else(|| self.cwd.clone());
+                json!({"type": "imageView", "id": id, "path": path})
             }
             _ => {
                 let mut content = vec![];
@@ -978,18 +1335,120 @@ pub fn content_text(content: &Value) -> String {
     }
 }
 
-fn file_changes(cwd: &Path, name: &str, input: &Value) -> Vec<Value> {
-    let path = input["file_path"].as_str().unwrap_or("");
-    let full_path = if Path::new(path).is_absolute() {
+fn is_tool_item(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some(
+            "commandExecution"
+                | "fileChange"
+                | "mcpToolCall"
+                | "dynamicToolCall"
+                | "collabAgentToolCall"
+                | "webSearch"
+                | "imageView"
+        )
+    )
+}
+
+fn reasoning_headline(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let cleaned = line.trim_start_matches(['#', '*', '-', '>', ' ']).trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    const MAX_CHARS: usize = 120;
+    let mut chars = cleaned.chars();
+    let truncated: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        Some(format!("{}…", truncated.trim_end()))
+    } else {
+        Some(truncated)
+    }
+}
+
+fn acp_image_path(call: &Value) -> Option<&str> {
+    let raw = &call["rawInput"];
+    let path = raw["path"]
+        .as_str()
+        .or_else(|| raw["file_path"].as_str())
+        .or_else(|| raw["Path"].as_str())
+        .or_else(|| {
+            call["locations"]
+                .as_array()
+                .and_then(|locs| locs.first())
+                .and_then(|loc| loc["path"].as_str())
+        })?;
+    is_image_file_path(path).then_some(path)
+}
+
+fn is_acp_web_search(call: &Value) -> bool {
+    let label = call["name"]
+        .as_str()
+        .or_else(|| call["title"].as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    label.contains("web")
+        || call["rawInput"]
+            .get("domain")
+            .and_then(Value::as_str)
+            .is_some()
+}
+
+fn is_image_file_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "gif"
+                    | "webp"
+                    | "svg"
+                    | "bmp"
+                    | "ico"
+                    | "heic"
+                    | "tiff"
+                    | "tif"
+                    | "avif"
+            )
+        })
+}
+
+fn resolve_tool_path(cwd: &Path, path: &str) -> PathBuf {
+    if Path::new(path).is_absolute() {
         PathBuf::from(path)
     } else {
         cwd.join(path)
-    };
+    }
+}
+
+fn snapshot_file(path: &Path) -> FileSnapshot {
+    match std::fs::metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => FileSnapshot::Absent,
+        Err(_) => FileSnapshot::Unreadable,
+        Ok(meta) if !meta.is_file() || meta.len() > 2 * 1024 * 1024 => FileSnapshot::Unreadable,
+        Ok(_) => match std::fs::read_to_string(path) {
+            Ok(text) => FileSnapshot::Text(text),
+            Err(_) => FileSnapshot::Unreadable,
+        },
+    }
+}
+
+fn read_small_utf8(path: &Path) -> Option<String> {
+    match snapshot_file(path) {
+        FileSnapshot::Text(text) => Some(text),
+        _ => None,
+    }
+}
+
+fn file_changes(cwd: &Path, name: &str, input: &Value) -> Vec<Value> {
+    let path = input["file_path"].as_str().unwrap_or("");
+    let full_path = resolve_tool_path(cwd, path);
     // Only inspect small UTF-8 files for preview; never read an unbounded device or pipe.
-    let old = std::fs::metadata(&full_path)
-        .ok()
-        .filter(|m| m.is_file() && m.len() <= 2 * 1024 * 1024)
-        .and_then(|_| std::fs::read_to_string(&full_path).ok());
+    let old = read_small_utf8(&full_path);
     let (before, after, kind) = if name == "Write" {
         (
             old.clone().unwrap_or_default(),
@@ -1073,7 +1532,7 @@ pub async fn user_input(input: &Value) -> RpcResult<(Vec<Value>, Vec<Value>)> {
                 claude.push(json!({"type":"text","text":format!("User mentioned {name}: {path}")}));
             }
             Some("image") => {
-                if item.get("detail").is_some() {
+                if item.get("detail").is_some_and(|v| !v.is_null()) {
                     return Err(RpcError::invalid(
                         "Claude images do not support Codex detail selection",
                     ));
@@ -1098,7 +1557,7 @@ pub async fn user_input(input: &Value) -> RpcResult<(Vec<Value>, Vec<Value>)> {
                 claude.push(json!({"type": "image", "source": source}));
             }
             Some("localImage") => {
-                if item.get("detail").is_some() {
+                if item.get("detail").is_some_and(|v| !v.is_null()) {
                     return Err(RpcError::invalid(
                         "Claude images do not support Codex detail selection",
                     ));

@@ -52,24 +52,29 @@ fn schemas() -> &'static HashMap<String, jsonschema::Validator> {
             "ThreadTurnsListResponse",
             "ThreadItemsListResponse",
             "ThreadItemsReadResponse",
+            "ThreadImageReadResponse",
             "HooksListResponse",
             "FeedbackSaveResponse",
             "ThreadMemoryReadResponse",
+            "ThreadMemoryModeSetResponse",
             "ThreadAttachmentOwnerListResponse",
             "ListMcpServerStatusResponse",
             "ThreadReadStateUpdateResponse",
             "ThreadSetNameResponse",
+            "ThreadMetadataListResponse",
             "ThreadMetadataUpdateResponse",
             "ThreadSettingsUpdateResponse",
             "ThreadArchiveResponse",
             "ThreadUnarchiveResponse",
             "ThreadDeleteResponse",
+            "ThreadUnsubscribeResponse",
             "ThreadGoalGetResponse",
             "ThreadSearchOccurrencesResponse",
             "ThreadSectionMoveResponse",
             "TurnStartResponse",
             "TurnInterruptResponse",
             "TurnSteerResponse",
+            "TurnSettingsUpdateResponse",
             "ThreadCompactStartResponse",
             "ThreadInjectItemsResponse",
             "ThreadQueueAddResponse",
@@ -79,11 +84,14 @@ fn schemas() -> &'static HashMap<String, jsonschema::Validator> {
             "ThreadQueueReorderResponse",
             "ThreadQueueStartResponse",
             "ThreadBackgroundTerminalsListResponse",
+            "ThreadBackgroundTerminalsCleanResponse",
+            "ThreadBackgroundTerminalsTerminateResponse",
             "ModelListResponse",
             "GetAccountResponse",
             "ConfigReadResponse",
             "ConfigWriteResponse",
             "FsCreateDirectoryResponse",
+            "FsCreateUniqueDirectoryResponse",
             "FsGetMetadataResponse",
             "FsReadDirectoryResponse",
             "ConfigRequirementsReadResponse",
@@ -144,24 +152,29 @@ fn response_schema(method: &str) -> &'static str {
         "thread/turns/list" => "ThreadTurnsListResponse",
         "thread/items/list" => "ThreadItemsListResponse",
         "thread/items/read" => "ThreadItemsReadResponse",
+        "thread/images/read" => "ThreadImageReadResponse",
         "hooks/list" => "HooksListResponse",
         "feedback/save" => "FeedbackSaveResponse",
         "thread/memory/read" => "ThreadMemoryReadResponse",
+        "thread/memoryMode/set" => "ThreadMemoryModeSetResponse",
         "thread/attachmentOwner/list" => "ThreadAttachmentOwnerListResponse",
         "mcpServerStatus/list" => "ListMcpServerStatusResponse",
         "thread/readState/update" => "ThreadReadStateUpdateResponse",
         "thread/name/set" => "ThreadSetNameResponse",
+        "thread/metadata/list" => "ThreadMetadataListResponse",
         "thread/metadata/update" => "ThreadMetadataUpdateResponse",
         "thread/settings/update" => "ThreadSettingsUpdateResponse",
         "thread/archive" => "ThreadArchiveResponse",
         "thread/unarchive" => "ThreadUnarchiveResponse",
         "thread/delete" => "ThreadDeleteResponse",
+        "thread/unsubscribe" => "ThreadUnsubscribeResponse",
         "thread/goal/get" => "ThreadGoalGetResponse",
         "thread/searchOccurrences" => "ThreadSearchOccurrencesResponse",
         "thread/section/move" => "ThreadSectionMoveResponse",
         "turn/start" => "TurnStartResponse",
         "turn/interrupt" => "TurnInterruptResponse",
         "turn/steer" => "TurnSteerResponse",
+        "turn/settings/update" => "TurnSettingsUpdateResponse",
         "thread/compact/start" => "ThreadCompactStartResponse",
         "thread/inject_items" => "ThreadInjectItemsResponse",
         "thread/queue/add" => "ThreadQueueAddResponse",
@@ -171,12 +184,15 @@ fn response_schema(method: &str) -> &'static str {
         "thread/queue/reorder" => "ThreadQueueReorderResponse",
         "thread/queue/start" => "ThreadQueueStartResponse",
         "thread/backgroundTerminals/list" => "ThreadBackgroundTerminalsListResponse",
+        "thread/backgroundTerminals/clean" => "ThreadBackgroundTerminalsCleanResponse",
+        "thread/backgroundTerminals/terminate" => "ThreadBackgroundTerminalsTerminateResponse",
         "model/list" => "ModelListResponse",
         "account/read" => "GetAccountResponse",
         "getAuthStatus" => "GetAuthStatusResponse",
         "config/read" => "ConfigReadResponse",
         "config/batchWrite" => "ConfigWriteResponse",
         "fs/createDirectory" => "FsCreateDirectoryResponse",
+        "fs/createUniqueDirectory" => "FsCreateUniqueDirectoryResponse",
         "fs/getMetadata" => "FsGetMetadataResponse",
         "fs/readDirectory" => "FsReadDirectoryResponse",
         "configRequirements/read" => "ConfigRequirementsReadResponse",
@@ -1865,7 +1881,7 @@ async fn tool_permissions_round_trip_allow_and_deny() {
     let thread = client.thread().await;
     for (decision, expected, status) in [
         ("accept", "fake tool output", "completed"),
-        ("decline", "Tool denied", "failed"),
+        ("decline", "Tool denied", "declined"),
     ] {
         let turn = client.start(&thread, "tool").await;
         let approval = client
@@ -4336,5 +4352,276 @@ async fn claude_subagent_stays_warm_for_followups_without_evicting_parent() {
         "subagent evicted warm parent: {p1} -> {p2}"
     );
     assert!(p2.ends_with("prompt 2"), "{p2}");
+    client.close().await;
+}
+
+#[tokio::test]
+async fn codex_0179_protocol_deferred_images_revision_metadata_terminals_and_closed() {
+    let state = tempfile::tempdir().unwrap();
+    let mut client = Client::spawn(state.path()).await;
+    client.initialize().await;
+
+    // 1. thread/start accepts isolatedDynamicTools, sets cliVersion to CODEX_VERSION.
+    let started = client
+        .ok(
+            "thread/start",
+            json!({
+                "sandbox": "danger-full-access",
+                "isolatedDynamicTools": false,
+                "useSearchMcp": false,
+            }),
+        )
+        .await;
+    assert_eq!(started["isolatedDynamicTools"], false);
+    assert_eq!(
+        started["thread"]["cliVersion"],
+        claude_codex_server::protocol::CODEX_VERSION
+    );
+    let thread = started["thread"]["id"].as_str().unwrap().to_owned();
+
+    // 2. turn/start accepts inline data: image with explicit detail: null.
+    let data_url = "data:image/png;base64,iVBORw0KGgo=";
+    let turn = client
+        .ok(
+            "turn/start",
+            json!({
+                "threadId": thread,
+                "clientUserMessageId": "msg-img-1",
+                "input": [
+                    {"type": "text", "text": "describe image", "text_elements": []},
+                    {"type": "image", "url": data_url, "detail": null}
+                ]
+            }),
+        )
+        .await["turn"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _ = client.completed(&turn).await;
+
+    // 3. itemsRevision matches across thread/turns/list and thread/resume.
+    let turns_page = client
+        .ok(
+            "thread/turns/list",
+            json!({"threadId": thread, "deferImages": true}),
+        )
+        .await;
+    let rev1 = turns_page["itemsRevision"].as_str().unwrap().to_owned();
+    assert!(!rev1.is_empty());
+    let resumed = client
+        .ok("thread/resume", json!({"threadId": thread}))
+        .await;
+    assert_eq!(resumed["itemsRevision"], rev1);
+
+    // 4. deferImages returns imageRef on turns/list, items/list, items/read and
+    // thread/images/read hydrates the original data URL.
+    let user_item = turns_page["data"][0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "userMessage")
+        .unwrap();
+    let image_ref = &user_item["content"][1]["imageRef"];
+    assert_eq!(image_ref["turnId"], turn);
+    assert_eq!(image_ref["itemId"], user_item["id"]);
+    assert_eq!(image_ref["index"], 1);
+    assert_eq!(image_ref["sourceKey"], "msg-img-1:0");
+
+    let items_list = client
+        .ok(
+            "thread/items/list",
+            json!({"threadId": thread, "turnId": turn, "deferImages": true}),
+        )
+        .await;
+    let listed_user = items_list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["item"]["type"] == "userMessage")
+        .unwrap();
+    assert_eq!(listed_user["item"]["content"][1]["imageRef"], *image_ref);
+
+    let items_read = client
+        .ok(
+            "thread/items/read",
+            json!({
+                "threadId": thread,
+                "turnId": turn,
+                "itemIds": [user_item["id"]],
+                "deferOutput": {"commandExecution": true},
+                "deferImages": true
+            }),
+        )
+        .await;
+    assert_eq!(
+        items_read["data"][0]["item"]["content"][1]["imageRef"],
+        *image_ref
+    );
+
+    let hydrated = client
+        .ok(
+            "thread/images/read",
+            json!({
+                "threadId": thread,
+                "turnId": turn,
+                "itemId": user_item["id"],
+                "index": 1,
+                "sourceKey": "msg-img-1:0"
+            }),
+        )
+        .await;
+    assert_eq!(hydrated["url"], data_url);
+
+    // Mismatched sourceKey fails cleanly.
+    let bad = client
+        .request(
+            "thread/images/read",
+            json!({
+                "threadId": thread,
+                "turnId": turn,
+                "itemId": user_item["id"],
+                "index": 1,
+                "sourceKey": "wrong:0"
+            }),
+        )
+        .await;
+    assert_eq!(bad["error"]["code"], -32602);
+
+    // 5. thread/metadata/list, summary turn metadata, memoryMode/set,
+    // turn/settings/update, and thread/backgroundTerminals/{clean,terminate}.
+    let meta = client
+        .ok("thread/metadata/list", json!({"threadId": thread}))
+        .await;
+    assert!(meta["data"].is_array());
+    assert_eq!(meta["unavailableTurnIds"], json!([]));
+
+    let summary_turns = client
+        .ok(
+            "thread/turns/list",
+            json!({"threadId": thread, "itemsView": "summary"}),
+        )
+        .await;
+    assert!(summary_turns["data"][0]["metadata"]["data"].is_array());
+
+    let _ = client
+        .ok(
+            "thread/memoryMode/set",
+            json!({"threadId": thread, "mode": "disabled"}),
+        )
+        .await;
+    let tsu = client
+        .ok(
+            "turn/settings/update",
+            json!({"threadId": thread, "turnId": turn, "summary": "none"}),
+        )
+        .await;
+    assert_eq!(tsu["status"], "targetUnavailable");
+    let bad_tsu = client
+        .request(
+            "turn/settings/update",
+            json!({"threadId": thread, "turnId": turn, "model": "opus"}),
+        )
+        .await;
+    assert_eq!(bad_tsu["error"]["code"], -32602);
+    let bad_tier_null = client
+        .request(
+            "turn/settings/update",
+            json!({"threadId": thread, "turnId": turn, "serviceTier": null}),
+        )
+        .await;
+    assert_eq!(bad_tier_null["error"]["code"], -32602);
+
+    let _ = client
+        .ok(
+            "thread/backgroundTerminals/clean",
+            json!({"threadId": thread}),
+        )
+        .await;
+    let term = client
+        .ok(
+            "thread/backgroundTerminals/terminate",
+            json!({"threadId": thread, "processId": "proc-1"}),
+        )
+        .await;
+    assert_eq!(term["terminated"], false);
+
+    // 6. fs/getMetadata includes sizeBytes & fs/createUniqueDirectory enforces
+    // symlink boundaries and handles collisions.
+    let probe_file = state.path().join("size-check.txt");
+    std::fs::write(&probe_file, b"12345").unwrap();
+    let fs_meta = client
+        .ok("fs/getMetadata", json!({"path": probe_file}))
+        .await;
+    assert_eq!(fs_meta["sizeBytes"], 5);
+
+    let canonical_root = state.path().canonicalize().unwrap();
+    let preferred = canonical_root.join("unique-workspace");
+    let u1 = client
+        .ok(
+            "fs/createUniqueDirectory",
+            json!({"path": preferred, "subdirectories": ["a", "b"]}),
+        )
+        .await;
+    assert_eq!(u1["path"], json!(preferred));
+    assert_eq!(u1["subdirectoriesCreated"], true);
+    let u2 = client
+        .ok("fs/createUniqueDirectory", json!({"path": preferred}))
+        .await;
+    assert_eq!(u2["path"], json!(canonical_root.join("unique-workspace-2")));
+    assert_eq!(u2["subdirectoriesCreated"], true);
+
+    #[cfg(unix)]
+    {
+        let real_target = canonical_root.join("real-target");
+        std::fs::create_dir(&real_target).unwrap();
+        let sym = canonical_root.join("sym-parent");
+        std::os::unix::fs::symlink(&real_target, &sym).unwrap();
+        // Without resolveSymlinksThrough, traversing through `sym` must fail.
+        let denied = client
+            .request(
+                "fs/createUniqueDirectory",
+                json!({"path": sym.join("nested")}),
+            )
+            .await;
+        assert_eq!(denied["error"]["code"], -32602);
+        // With resolveSymlinksThrough covering `sym`, creation succeeds under the resolved target.
+        let allowed = client
+            .ok(
+                "fs/createUniqueDirectory",
+                json!({"path": sym.join("nested"), "resolveSymlinksThrough": sym}),
+            )
+            .await;
+        assert_eq!(allowed["path"], json!(real_target.join("nested")));
+    }
+
+    // 7. thread/list filters by originators.
+    let matching = client
+        .ok("thread/list", json!({"originators": ["wire-tests"]}))
+        .await;
+    assert!(
+        matching["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == thread)
+    );
+    let non_matching = client
+        .ok("thread/list", json!({"originators": ["other-client"]}))
+        .await;
+    assert!(non_matching["data"].as_array().unwrap().is_empty());
+
+    // 8. thread/unsubscribe emits thread/closed when last subscriber leaves.
+    let unsub = client
+        .ok("thread/unsubscribe", json!({"threadId": thread}))
+        .await;
+    assert_eq!(unsub["status"], "unsubscribed");
+    let closed = loop {
+        let frame = client.read().await;
+        if frame["method"] == "thread/closed" {
+            break frame;
+        }
+    };
+    assert_eq!(closed["params"]["threadId"], thread);
+
     client.close().await;
 }

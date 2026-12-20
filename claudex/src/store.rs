@@ -275,6 +275,9 @@ pub struct Record {
     /// which ordinary listings hide.
     #[serde(default)]
     pub attached_to: Option<String>,
+    /// Thread-scoped memory mode preference (`"enabled"` or `"disabled"`).
+    #[serde(default)]
+    pub memory_mode: Option<String>,
 }
 
 impl Record {
@@ -324,7 +327,7 @@ impl Record {
             "modelProvider": protocol::provider().id, "model": settings.model, "reasoningEffort": settings.effort,
             "createdAt": timestamp, "updatedAt": timestamp, "recencyAt": timestamp, "status": {"type": "idle"},
             "path": if ephemeral { None } else { Some(path.join(format!("{thread_id}.json"))) },
-            "cwd": settings.cwd, "cliVersion": protocol::VERSION, "originator": originator,
+            "cwd": settings.cwd, "cliVersion": protocol::CODEX_VERSION, "originator": originator,
             "source": "appServer", "canAcceptDirectInput": true, "threadSource": p["threadSource"],
             "agentNickname": null, "agentRole": null, "gitInfo": null, "name": null,
             "daybreakEnabled": p["daybreakEnabled"], "turns": []
@@ -360,6 +363,7 @@ impl Record {
             read_revision: None,
             last_published_turn: None,
             attached_to: None,
+            memory_mode: None,
         };
         record.snapshot_prompt_fingerprint = Some(record.prompt_snapshot_fingerprint());
         record
@@ -581,8 +585,89 @@ impl Record {
             response["initialTurnsPage"] = Value::Null;
             response["turnsBackwardsCursor"] = Value::Null;
             response["itemsBackwardsCursor"] = Value::Null;
+            response["itemsRevision"] = json!(self.items_revision());
         }
         response
+    }
+    /// Opaque content revision of this thread's persisted items. Equal across
+    /// consecutive `thread/turns/list` and `thread/resume` reads while items
+    /// remain unchanged, and changes on any turn or item mutation.
+    pub fn items_revision(&self) -> String {
+        fn fnv1a(seed: u64, bytes: &[u8]) -> u64 {
+            let mut h = seed;
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h
+        }
+        let turns = serde_json::to_vec(&self.turns).unwrap_or_default();
+        let times = serde_json::to_vec(&self.item_times).unwrap_or_default();
+        let mut h1 = fnv1a(0xcbf29ce484222325, &turns);
+        h1 = fnv1a(h1, &times);
+        let mut h2 = fnv1a(0xaf63dc4c8601ec8c, &times);
+        h2 = fnv1a(h2, &turns);
+        format!("{}:{h1:016x}{h2:016x}", self.turns.len())
+    }
+    /// Compute the Codex `sourceKey` (`"{clientId}:{image_position}"`) for an
+    /// image entry at `content_index` inside a `userMessage` item.
+    pub fn image_source_key(item: &Value, content_index: usize) -> Option<String> {
+        let client_id = item["clientId"].as_str().filter(|s| !s.is_empty())?;
+        let content = item["content"].as_array()?;
+        let mut image_pos = 0usize;
+        for (idx, part) in content.iter().enumerate() {
+            if matches!(part["type"].as_str(), Some("image" | "localImage")) {
+                if idx == content_index {
+                    return Some(format!("{client_id}:{image_pos}"));
+                }
+                image_pos += 1;
+            }
+        }
+        None
+    }
+    /// Replace inline `data:` image URLs in a `userMessage` item with Codex
+    /// `DeferredImageInput` references when `deferImages: true` is requested.
+    pub fn defer_item_images(turn_id: &str, item: &mut Value) {
+        if item["type"] != "userMessage" {
+            return;
+        }
+        let Some(item_id) = item["id"].as_str().map(str::to_owned) else {
+            return;
+        };
+        let client_id = item["clientId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let Some(content) = item["content"].as_array_mut() else {
+            return;
+        };
+        let mut image_pos = 0usize;
+        for (idx, part) in content.iter_mut().enumerate() {
+            let is_image_slot = matches!(part["type"].as_str(), Some("image" | "localImage"));
+            let is_inline_data = part["type"] == "image"
+                && part["url"]
+                    .as_str()
+                    .is_some_and(|url| url.starts_with("data:"));
+            if is_inline_data {
+                let detail = part.get("detail").cloned().unwrap_or(Value::Null);
+                let source_key = client_id.as_deref().map(|cid| format!("{cid}:{image_pos}"));
+                *part = json!({
+                    "type": "image",
+                    "detail": detail,
+                    "imageRef": {
+                        "turnId": turn_id,
+                        "itemId": item_id,
+                        "index": idx,
+                        "sourceKey": source_key,
+                        "width": null,
+                        "height": null,
+                    }
+                });
+            }
+            if is_image_slot {
+                image_pos += 1;
+            }
+        }
     }
     /// Whether this thread is a delegated or native subagent child.
     pub fn is_subagent(&self) -> bool {

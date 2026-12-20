@@ -60,6 +60,7 @@ const CLAUDE_LIST_FILTERS: &[&str] = &[
     "includeAttachedThreads",
     "includedThreadIds",
     "excludedThreadIds",
+    "originators",
 ];
 
 /// Codex app (connector) methods. A chat's `threadId` only selects Codex's
@@ -1666,9 +1667,12 @@ impl Router {
                 self.cua_turn_ended(thread, "Interrupt", turn_id.as_deref());
             }
         }
-        // Keep the original start payload for recreating an empty prewarm on
-        // either provider; Self-hosted overrides belong only to its native request.
+        // Keep the original start/read payload for recreating prewarms or
+        // filtering reverse-mapped synthetic item IDs on response.
         let tracked_params = message["params"].clone();
+        if message["method"] == "thread/items/read" {
+            self.prepare_agent_items_read(&mut message);
+        }
         if side == Side::Codex
             && let Err(e) = self.apply_local_provider_settings(&mut message)
         {
@@ -2517,6 +2521,14 @@ impl Router {
             MergeKind::Threads => "thread/list",
         };
         if matches!(kind, MergeKind::Threads) {
+            // Local Codex rejects a nonempty `originators` filter; strip it for
+            // the native query and apply it locally when merging results.
+            if codex_params["originators"]
+                .as_array()
+                .is_some_and(|list| !list.is_empty())
+            {
+                codex_params.as_object_mut().unwrap().remove("originators");
+            }
             if agents::shared_listing(&params) {
                 codex_params.as_object_mut().unwrap().remove("cursor");
                 codex_params["limit"] = json!(1000);
@@ -2602,6 +2614,12 @@ impl Router {
                 }
                 if let Some(cursor) = page["nextCursor"].as_str() {
                     let mut query = state.params.clone();
+                    if query["originators"]
+                        .as_array()
+                        .is_some_and(|list| !list.is_empty())
+                    {
+                        query.as_object_mut().unwrap().remove("originators");
+                    }
                     query["limit"] = json!(1000);
                     query["cursor"] = json!(cursor);
                     next_page = Some(("thread/list", query));
@@ -2809,18 +2827,19 @@ impl Router {
                     });
                     after_previous && before_end
                 };
-                let mut merged: Vec<Value> = data
-                    .into_iter()
-                    .filter(|item| {
-                        list_thread(item)["id"]
-                            .as_str()
-                            .is_none_or(|id| self.threads.get(id) == Some(&Side::Codex))
-                    })
-                    .collect();
-                // The facade's thread/list predates the originator filter.
                 let originators = state.params["originators"]
                     .as_array()
                     .filter(|list| !list.is_empty());
+                let mut merged: Vec<Value> = data
+                    .into_iter()
+                    .filter(|item| {
+                        let thread = list_thread(item);
+                        thread["id"]
+                            .as_str()
+                            .is_none_or(|id| self.threads.get(id) == Some(&Side::Codex))
+                            && originators.is_none_or(|list| list.contains(&thread["originator"]))
+                    })
+                    .collect();
                 for (_, thread) in state.facade_items {
                     let placed = if section_order {
                         last_page
@@ -2934,6 +2953,17 @@ impl Router {
             (Some(method), None) => {
                 if side == Side::Codex && self.cua_filter_codex_notification(&method, &mut message)
                 {
+                    return;
+                }
+                if side != Side::Codex && method == "thread/sample/textDelta" {
+                    let req_key = id_key(&message["params"]["requestId"]);
+                    if self
+                        .forwarded
+                        .get(&(side, req_key))
+                        .is_some_and(|forwarded| forwarded.method == "thread/sample")
+                    {
+                        self.send_client(message);
+                    }
                     return;
                 }
                 let ids = thread_ids(&message);
