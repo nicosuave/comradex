@@ -245,6 +245,14 @@ impl Side {
             Self::Acp(index) => Some(format!("{ACP_REQUEST_ID}{index}:")),
         }
     }
+
+    fn pacing_harness(self) -> crate::orchestrator::PacingHarness {
+        match self {
+            Self::Codex => crate::orchestrator::PacingHarness::Codex,
+            Self::Claude => crate::orchestrator::PacingHarness::Claude,
+            Self::Acp(_) => crate::orchestrator::PacingHarness::Acp,
+        }
+    }
 }
 
 enum Input {
@@ -930,12 +938,18 @@ where
             crate::delegation::Registry::open(socket.with_extension("agents"))?;
         router.agents.sync_registry_into_shared();
     }
+    router.sync_shared_agents();
+    let agent_start_completed = router.agents.shared.start_completed_notifier();
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
     loop {
         let input = tokio::select! {
             _ = shutdown.cancelled() => break,
             input = receiver.recv() => match input { Some(input) => input, None => break },
             Some(call) = agent_calls.recv() => { router.agent_mcp_call(call); continue; },
+            _ = agent_start_completed.notified(), if router.agents.has_held_work() => {
+                router.flush_held_agent_work();
+                continue;
+            }
             _ = tick.tick() => { router.agent_tick(); continue; },
         };
         match input {
@@ -1596,6 +1610,9 @@ impl Router {
                 return;
             }
         }
+        if side != Side::Codex && message["method"] == "thread/resume" {
+            self.sync_shared_agents();
+        }
         if side != Side::Codex
             && message["method"] == "thread/resume"
             && message["params"]["threadId"]
@@ -1996,10 +2013,19 @@ impl Router {
                 return;
             }
         }
-        let routed_list_cursor = params["cursor"]
-            .as_str()
-            .is_some_and(|cursor| cursor.starts_with(CURSOR_PREFIX));
-        if method == "thread/list" && (!self.facades.is_empty() || routed_list_cursor) {
+        let routed_list_cursor = params["cursor"].as_str().is_some_and(|cursor| {
+            cursor.starts_with(CURSOR_PREFIX) || agents::is_agent_list_cursor(cursor)
+        });
+        if matches!(
+            method.as_str(),
+            "thread/list" | "thread/search" | "thread/search/stream"
+        ) && self.hold_agent_query(&message)
+        {
+            return;
+        }
+        if method == "thread/list"
+            && (!self.facades.is_empty() || routed_list_cursor || self.has_known_agents())
+        {
             for field in ["includedThreadIds", "excludedThreadIds"] {
                 if let Err(error) = crate::protocol::thread_id_filter(&params, field) {
                     self.send_client(error.response(id));
@@ -2076,22 +2102,31 @@ impl Router {
                 self.start_merge(id, MergeKind::Owners, params);
             }
             "thread/search/stream"
-                if !self.facades.is_empty() || search::is_merged_cursor(&params["cursor"]) =>
+                if !self.facades.is_empty()
+                    || search::is_merged_cursor(&params["cursor"])
+                    || self.has_known_agents() =>
             {
                 self.start_search(id, search::Mode::Streaming, params);
             }
             "thread/search"
-                if !self.facades.is_empty() || search::is_merged_cursor(&params["cursor"]) =>
+                if !self.facades.is_empty()
+                    || search::is_merged_cursor(&params["cursor"])
+                    || self.has_known_agents() =>
             {
                 self.start_search(id, search::Mode::Regular, params);
             }
-            "thread/search/cancel" | "thread/search/stream/cancel" if !self.facades.is_empty() => {
+            "thread/search/cancel" | "thread/search/stream/cancel"
+                if !self.facades.is_empty()
+                    || !self.searches.is_empty()
+                    || self.agents.has_held_work() =>
+            {
                 let mode = search::Mode::from_cancel(&message["method"]).unwrap();
                 self.cancel_search(&message, mode);
             }
             "thread/list"
                 if !self.available_facades().is_empty()
                     || routed_list_cursor
+                    || self.has_known_agents()
                     || (!self.facades.is_empty() && params["includedThreadIds"].is_array()) =>
             {
                 self.start_merge(id, MergeKind::Threads, params);
@@ -2156,6 +2191,7 @@ impl Router {
     }
 
     fn route_by_thread(&mut self, thread: &str, message: Value) {
+        self.sync_shared_agents();
         let side = match self.threads.get(thread) {
             Some(side) => *side,
             None if !self.facades.is_empty() => {
@@ -2170,7 +2206,15 @@ impl Router {
         if side == Side::Codex && self.route_local_provider_selection(thread, &message) {
             return;
         }
-        if let Some(model) = selected_model(&message["params"]).map(str::to_owned) {
+        // Desktop supplies its own launch model/settings when opening a chat,
+        // which `forward` strips for delegated facade threads. Do not reject
+        // the resume on Desktop's default model before stripping occurs.
+        let delegated_facade_resume = side != Side::Codex
+            && method == "thread/resume"
+            && self.agents.registry.agents.contains_key(thread);
+        if !delegated_facade_resume
+            && let Some(model) = selected_model(&message["params"]).map(str::to_owned)
+        {
             let target = self
                 .acp_backend(side)
                 .filter(|agent| agent.uses_qualified_models() && !model.starts_with("acp:"))
@@ -2904,56 +2948,73 @@ impl Router {
                     // A thread that moved to a facade no longer belongs to Codex.
                     return;
                 }
-                self.learn(side, &message);
-                if method == "thread/deleted" {
-                    for id in &ids {
-                        self.forget_thread(id);
-                    }
+                if self.hold_or_suppress_agent_notification(side, &method, &message) {
+                    return;
                 }
-                self.agent_notification(side, &message);
-                self.decorate_agent_message(&mut message);
-                if side == Side::Codex && method == "turn/started" {
-                    for id in &ids {
-                        self.fresh.remove(id);
-                    }
-                }
-                if method == "serverRequest/resolved"
-                    && let Some(request) = message["params"].get("requestId").cloned()
-                {
-                    if let Some(prefix) = side.request_prefix() {
-                        let request_id = format!("{prefix}{request}");
-                        self.facade_requests.remove(&request_id);
-                        message["params"]["requestId"] = json!(request_id);
-                    }
-                    self.agent_server_request_resolved(&id_key(&message["params"]["requestId"]));
-                }
-                if side != Side::Codex
-                    && let Some(thread) = message["params"]["threadId"].as_str()
-                {
-                    match method.as_str() {
-                        "turn/started" => {
-                            self.facade_turns
-                                .insert(thread.to_owned(), message["params"]["turn"].clone());
-                        }
-                        "turn/completed" => {
-                            let prev = self.facade_turns.remove(thread);
-                            let turn_id = message["params"]["turn"]["id"]
-                                .as_str()
-                                .or_else(|| prev.as_ref().and_then(|t| t["id"].as_str()))
-                                .map(str::to_owned);
-                            let hook = if message["params"]["turn"]["status"] == "interrupted" {
-                                "Interrupt"
-                            } else {
-                                "Stop"
-                            };
-                            self.cua_turn_ended(thread, hook, turn_id.as_deref());
-                        }
-                        _ => {}
-                    }
-                }
-                self.send_client(message);
+                self.deliver_backend_notification(side, method, message);
             }
             (None, None) => {}
+        }
+    }
+
+    fn deliver_backend_notification(&mut self, side: Side, method: String, mut message: Value) {
+        let ids = thread_ids(&message);
+        if ids
+            .iter()
+            .any(|id| self.threads.get(id).is_some_and(|owner| *owner != side))
+        {
+            // A thread that moved to a facade no longer belongs to Codex.
+            return;
+        }
+        self.learn(side, &message);
+        if method == "thread/deleted" {
+            for id in &ids {
+                self.forget_thread(id);
+            }
+        }
+        self.agent_notification(side, &message);
+        self.decorate_agent_message(&mut message);
+        if side == Side::Codex && method == "turn/started" {
+            for id in &ids {
+                self.fresh.remove(id);
+            }
+        }
+        if method == "serverRequest/resolved"
+            && let Some(request) = message["params"].get("requestId").cloned()
+        {
+            if let Some(prefix) = side.request_prefix() {
+                let request_id = format!("{prefix}{request}");
+                self.facade_requests.remove(&request_id);
+                message["params"]["requestId"] = json!(request_id);
+            }
+            self.agent_server_request_resolved(&id_key(&message["params"]["requestId"]));
+        }
+        if side != Side::Codex
+            && let Some(thread) = message["params"]["threadId"].as_str()
+        {
+            match method.as_str() {
+                "turn/started" => {
+                    self.facade_turns
+                        .insert(thread.to_owned(), message["params"]["turn"].clone());
+                }
+                "turn/completed" => {
+                    let prev = self.facade_turns.remove(thread);
+                    let turn_id = message["params"]["turn"]["id"]
+                        .as_str()
+                        .or_else(|| prev.as_ref().and_then(|t| t["id"].as_str()))
+                        .map(str::to_owned);
+                    let hook = if message["params"]["turn"]["status"] == "interrupted" {
+                        "Interrupt"
+                    } else {
+                        "Stop"
+                    };
+                    self.cua_turn_ended(thread, hook, turn_id.as_deref());
+                }
+                _ => {}
+            }
+        }
+        for outgoing in self.expand_wake_item_notification(&method, message) {
+            self.send_client(outgoing);
         }
     }
 
@@ -3155,6 +3216,9 @@ impl Router {
                 }
             }
             self.threads.insert(thread.to_owned(), side);
+            if forwarded.method == "thread/start" {
+                self.flush_held_agent_notifications_for_thread(side, thread);
+            }
             if side != Side::Codex
                 && matches!(forwarded.method.as_str(), "thread/start" | "thread/resume")
             {

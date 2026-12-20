@@ -130,8 +130,13 @@ impl Search {
         let cursor = query.remove("cursor").unwrap_or(Value::Null);
         query.remove("sortDirection");
         query.remove("limit");
-        let boundary = if cursor.is_null() {
-            None
+        let (boundary, raw_codex_cursor) = if cursor.is_null() {
+            (None, None)
+        } else if facades.is_empty() && !is_merged_cursor(&cursor) {
+            let raw = cursor
+                .as_str()
+                .ok_or_else(|| RpcError::invalid("Invalid search cursor"))?;
+            (None, Some(raw.to_owned()))
         } else {
             let decoded: Cursor = cursor
                 .as_str()
@@ -144,7 +149,7 @@ impl Search {
                     "Search cursor belongs to a different query or sort direction",
                 ));
             }
-            Some(decoded)
+            (Some(decoded), None)
         };
         let sources = std::iter::once((Side::Codex, "codex".to_owned()))
             .chain(facades)
@@ -161,7 +166,14 @@ impl Search {
                             }
                         })
                     })
-                    .cloned();
+                    .cloned()
+                    .or_else(|| {
+                        if side == Side::Codex {
+                            raw_codex_cursor.clone()
+                        } else {
+                            None
+                        }
+                    });
                 let source = Source {
                     identity,
                     cursor: start_cursor.clone(),
@@ -398,6 +410,7 @@ impl Router {
                 return;
             }
         };
+        self.sync_shared_agents();
         if let Some(kinds) = search.query["sourceKinds"].as_array()
             && kinds
                 .iter()
@@ -437,6 +450,15 @@ impl Router {
             return;
         }
         self.send_client(crate::protocol::response(message["id"].clone(), json!({})));
+        if let Some(pos) = self.agents.held_queries.iter().position(|query| {
+            query["id"] == *target && query["method"].as_str() == Some(mode.method())
+        }) {
+            let held = self.agents.held_queries.remove(pos);
+            self.send_client(
+                RpcError::new(-32600, "thread search cancelled").response(held["id"].clone()),
+            );
+            return;
+        }
         let Some(key) = self.search_key(target, Some(mode)) else {
             return;
         };
@@ -466,6 +488,7 @@ impl Router {
     }
 
     fn search_items(&mut self, key: u64, side: Side, data: &Value) -> Vec<Value> {
+        self.sync_shared_agents();
         let Some(search) = self.searches.get(&key).filter(|search| !search.cancelled) else {
             return Vec::new();
         };
@@ -494,6 +517,9 @@ impl Router {
                 let id = thread["id"].as_str()?;
                 // A native prewarm can retain a stale copy after being adopted.
                 if side == Side::Codex && self.threads.get(id).is_some_and(|owner| *owner != side) {
+                    return None;
+                }
+                if self.agents.shared.is_rejected_agent_thread(id) {
                     return None;
                 }
                 let delegated = self.agents.registry.agents.contains_key(id);

@@ -5304,6 +5304,11 @@ async fn delegation_event_driven_parent_wake_and_blocked_request_visibility() {
         .await;
     let wake_turn = desktop.completed(&parent).await;
     assert_eq!(wake_turn["params"]["turn"]["status"], "completed");
+    let wake_items = wake_turn["params"]["turn"]["items"].as_array().unwrap();
+    assert!(
+        !wake_items.iter().any(|item| item["type"] == "userMessage"),
+        "parent wake turn must not expose synthetic userMessage, got: {wake_items:?}"
+    );
     let wake_reply = streamed_answer(&desktop, &wake_turn);
     assert!(
         wake_reply.contains("Async Worker")
@@ -5361,6 +5366,90 @@ async fn delegation_event_driven_parent_wake_and_blocked_request_visibility() {
         .send(json!({"id": approval["id"], "result": {"decision": "decline"}}))
         .await;
     let _ = desktop.completed(&approval_child).await;
+
+    // A Claude parent (backed by real `server.rs`, which emits userMessage items)
+    // waking from a Codex child must swap the synthetic wake userMessage into a
+    // native `subAgentActivity` item on both live completion and `thread/read`.
+    let claude_parent = desktop
+        .thread(json!({
+            "model": "opus",
+            "cwd": facade._state.path(),
+            "sandboxPolicy": {
+                "type": "workspaceWrite",
+                "writableRoots": [],
+                "networkAccess": false,
+                "excludeTmpdirEnvVar": false,
+                "excludeSlashTmp": false
+            },
+            "approvalPolicy": "never",
+            "approvalsReviewer": "auto_review"
+        }))
+        .await;
+    desktop
+        .turn(
+            &claude_parent,
+            "opus",
+            &script(json!([
+                {"tool": "spawn_agent", "arguments": {
+                    "harness": "codex",
+                    "model": "gpt-fake",
+                    "name": "Codex Reviewer",
+                    "message": "slow",
+                    "notify_parent": true
+                }}
+            ])),
+        )
+        .await;
+    let claude_spawn_turn = desktop.completed(&claude_parent).await;
+    let codex_child = result(&reports(&claude_spawn_turn)[0])["agent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let claude_wake_turn = desktop.completed(&claude_parent).await;
+    let claude_wake_items = claude_wake_turn["params"]["turn"]["items"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !claude_wake_items
+            .iter()
+            .any(|item| item["type"] == "userMessage"),
+        "wake turn should swap synthetic userMessage to subAgentActivity, got: {claude_wake_items:?}"
+    );
+    let live_activity = claude_wake_items
+        .iter()
+        .find(|item| item["type"] == "subAgentActivity")
+        .expect("wake turn should contain native subAgentActivity item");
+    assert_eq!(live_activity["agentThreadId"], codex_child);
+    assert_eq!(live_activity["agentPath"], "/root/Codex Reviewer");
+    assert_eq!(live_activity["kind"], "completed");
+
+    let read_parent = desktop
+        .ok(
+            "thread/read",
+            json!({"threadId": claude_parent, "includeTurns": true}),
+        )
+        .await;
+    let read_wake_items = read_parent["thread"]["turns"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["items"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !read_wake_items
+            .iter()
+            .any(|item| item["type"] == "userMessage"),
+        "thread/read should swap wake userMessage to subAgentActivity, got: {read_wake_items:?}"
+    );
+    let read_activity = read_wake_items
+        .iter()
+        .find(|item| item["type"] == "subAgentActivity")
+        .expect("thread/read wake turn should contain native subAgentActivity item");
+    assert_eq!(read_activity["id"], live_activity["id"]);
+    assert_eq!(read_activity["agentThreadId"], codex_child);
+    assert_eq!(read_activity["agentPath"], "/root/Codex Reviewer");
+    assert_eq!(read_activity["kind"], "completed");
 }
 
 fn init_git_repo(path: &Path) {
