@@ -205,6 +205,42 @@ async fn desktop_provided_tool_keeps_its_original_execution_path() {
     runtime.client.shutdown().await;
 }
 
+#[tokio::test]
+async fn acp_proxy_search_and_resolve_cover_catalog_without_eager_expansion() {
+    let (_dir, config) = fixture();
+    let runtime = Runtime::start(config, &[], &[]).await.unwrap();
+    let specs = claude_codex_server::plugin_runtime::acp_proxy_specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[0]["name"], "codex_plugin_search");
+    assert_eq!(specs[1]["name"], "codex_plugin_call");
+
+    let all = runtime.search_tools(None, 2, 0);
+    assert_eq!(all["total"], runtime.tools.len());
+    assert_eq!(all["tools"].as_array().unwrap().len(), 2);
+    let page2 = runtime.search_tools(None, 2, 2);
+    assert_eq!(
+        page2["tools"].as_array().unwrap().len(),
+        runtime.tools.len().saturating_sub(2)
+    );
+
+    let filtered = runtime.search_tools(Some("fixture_server token"), 20, 0);
+    assert_eq!(filtered["total"], 1);
+    let matched = &filtered["tools"][0];
+    assert_eq!(matched["tool"], "fixture_server/token");
+    assert!(matched["inputSchema"].is_object());
+
+    let (mcp_name, _, server, native) = runtime.resolve_tool("fixture_server/token").unwrap();
+    assert_eq!(server, "fixture_server");
+    assert_eq!(native, "token");
+    assert_eq!(runtime.resolve_tool(mcp_name).unwrap().0, mcp_name);
+    assert!(runtime.resolve_tool("fixture_server/missing").is_none());
+
+    let acp_instructions = runtime.acp_instructions();
+    assert!(acp_instructions.contains("codex_plugin_search"));
+    assert!(acp_instructions.contains("codex_plugin_call"));
+    runtime.client.shutdown().await;
+}
+
 /// Real Codex loads, installs, and executes a local plugin in a fresh private
 /// CODEX_HOME. The home has no copied auth/config; no model turn is submitted.
 /// Run with CODEX_PLUGIN_SMOKE_EXECUTABLE=/absolute/path/to/genuine/codex and

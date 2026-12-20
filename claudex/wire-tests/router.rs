@@ -1158,7 +1158,7 @@ async fn acp_parent_delegates_to_codex_claude_and_acp_children() {
     let mut desktop = Desktop::connect(&facade.socket, 0).await;
 
     // Direct ACP start with sandboxPolicy: dangerFullAccess (as well as adopted
-    // prewarmed chats) receives claudex_agents and can delegate to every harness.
+    // prewarmed chats) receives comradex_agents and can delegate to every harness.
     let parent = desktop
         .thread(json!({"model":"fake-b","cwd":facade._state.path(),
             "sandboxPolicy":{"type":"dangerFullAccess"},
@@ -1235,7 +1235,7 @@ async fn acp_parent_delegates_to_codex_claude_and_acp_children() {
     assert_eq!(spawn_items.len(), 3, "{read}");
 
     // An older ACP thread saved directly without delegation tools receives
-    // claudex_agents when resumed through the router.
+    // comradex_agents when resumed through the router.
     let acp_socket = claude_codex_server::local_acp::LocalAcp::socket(facade._state.path());
     let stream = tokio::net::UnixStream::connect(&acp_socket).await.unwrap();
     let (mut socket, _) = tokio_tungstenite::client_async("ws://localhost/", stream)
@@ -1319,7 +1319,7 @@ async fn acp_parent_delegates_to_codex_claude_and_acp_children() {
     }
     let _ = socket.close(None).await;
     // Implicit resume (sending turn/start directly through the router without
-    // a prior thread/resume) must attach claudex_agents before the turn starts.
+    // a prior thread/resume) must attach comradex_agents before the turn starts.
     let legacy_prompt = format!(
         "delegate:{}",
         json!([
@@ -1671,7 +1671,7 @@ async fn native_shared_delegation() {
             "sandbox":"workspace-write","approvalPolicy":"on-request","approvalsReviewer":"user"}))
             .await;
         let prompt = format!(
-            "Verify cross-harness delegation. Use the claudex_agents MCP tools, not native subagent tools or shell subprocesses. Call spawn_agent with harness={harness}, model={child_model}, name=Native verification, and message=Reply exactly CROSS_HARNESS_CHILD_OK without using other tools. Then call wait_agent on the returned agent_id until it finishes. Finally reply CROSS_HARNESS_PARENT_OK. Do not edit files or run other tools."
+            "Verify cross-harness delegation. Use the comradex_agents MCP tools, not native subagent tools or shell subprocesses. Call spawn_agent with harness={harness}, model={child_model}, name=Native verification, and message=Reply exactly CROSS_HARNESS_CHILD_OK without using other tools. Then call wait_agent on the returned agent_id until it finishes. Finally reply CROSS_HARNESS_PARENT_OK. Do not edit files or run other tools."
         );
         // Change the review mode on the turn, as the desktop composer does. It
         // also restates the workspace with cwd as a writable root, which the
@@ -1698,7 +1698,7 @@ async fn native_shared_delegation() {
                 break message;
             }
             if message["method"] == "mcpServer/elicitation/request"
-                && message["params"]["serverName"] == "claudex_agents"
+                && message["params"]["serverName"] == "comradex_agents"
                 && message["params"]["_meta"]["codex_approval_kind"] == "mcp_tool_call"
             {
                 let arguments = &message["params"]["_meta"]["tool_params"];
@@ -2408,6 +2408,48 @@ async fn resuming_claude_upgrades_the_saved_delegation_efforts() {
             .unwrap()
             .contains(&json!("persistent"))
     );
+}
+
+#[tokio::test]
+async fn resuming_thread_migrates_legacy_claudex_agents_namespace_to_comradex_agents() {
+    let claude = env!("CARGO_BIN_EXE_fake-claude");
+    let mut facade = Facade::start(claude).await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    let started = desktop
+        .ok(
+            "thread/start",
+            json!({"model":"opus","sandbox":"danger-full-access"}),
+        )
+        .await;
+    let thread = &started["thread"]["id"];
+    let path = started["thread"]["path"].as_str().unwrap();
+    drop(desktop);
+    facade._child.kill().await.unwrap();
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap();
+    let mut saved = read();
+    let legacy = claude_codex_server::dynamic_tools::parse(&json!([
+        claude_codex_server::delegation::dynamic_spec_for(
+            claude_codex_server::delegation::LEGACY_NAMESPACE
+        )
+    ]))
+    .unwrap();
+    saved["settings"]["dynamic_tools"] = json!(legacy);
+    std::fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    facade._child = Facade::launch(&facade._state, &facade.socket, claude).await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    desktop
+        .ok("thread/resume", json!({"threadId":thread}))
+        .await;
+    desktop.ok("thread/read", json!({"threadId":thread})).await;
+    let saved = read();
+    let tools = saved["settings"]["dynamic_tools"].as_array().unwrap();
+    assert!(tools.iter().all(|tool| {
+        tool["namespace"] == claude_codex_server::delegation::NAMESPACE
+            && tool["mcp_name"]
+                .as_str()
+                .unwrap()
+                .starts_with("comradex_agents__")
+    }));
 }
 
 #[tokio::test]

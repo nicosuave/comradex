@@ -476,7 +476,7 @@ fn run_prompt(
             .enumerate()
         {
             let short = action["tool"].as_str().unwrap();
-            let mcp_name = format!("claudex_agents__{short}");
+            let mcp_name = format!("comradex_agents__{short}");
             if !tools
                 .as_array()
                 .unwrap()
@@ -730,27 +730,81 @@ fn run_prompt(
             }
             let mut client = McpClient::start(&server);
             let tools = client.desktop_catalog();
-            let (spec, arguments) = if script(prompt) == "plugin-tool" {
-                let spec = tools
+            let (name, arguments) = if script(prompt) == "plugin-tool" {
+                let list = tools.as_array().unwrap();
+                if list.iter().any(|tool| {
+                    tool["name"]
+                        .as_str()
+                        .is_some_and(|name| name.starts_with("codex_plugin_") && name != "codex_plugin_search" && name != "codex_plugin_call")
+                }) {
+                    fail(&format!("ACP exposed raw eager plugin tools: {tools}"));
+                }
+                if !list.iter().any(|tool| tool["name"] == "codex_plugin_search")
+                    || !list.iter().any(|tool| tool["name"] == "codex_plugin_call")
+                {
+                    fail(&format!("missing ACP plugin proxy tools: {tools}"));
+                }
+                let search_tool = "mcp_codex_desktop_codex_plugin_search";
+                let search_args =
+                    json!({"query":"fixture_server token","toolSummary":"Search Codex plugins"});
+                agent.update(
+                    session_id,
+                    tool(
+                        "call-plugin-search",
+                        "other",
+                        search_tool,
+                        json!({"name":search_tool,"rawInput":search_args}),
+                    ),
+                );
+                let search_choice = permission(
+                    agent,
+                    session_id,
+                    json!({"toolCallId":"call-plugin-search","name":search_tool,"title":search_tool,"rawInput":search_args}),
+                );
+                if search_choice != "yes" {
+                    fail(&format!("plugin search permission {search_choice}"));
+                }
+                let search = client
+                    .call(json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+                        "params":{"name":"codex_plugin_search","arguments":search_args}}))
+                    .unwrap();
+                agent.update(
+                    session_id,
+                    json!({"sessionUpdate":"tool_call_update","toolCallId":"call-plugin-search","status":"completed"}),
+                );
+                let payload: Value = serde_json::from_str(
+                    search["result"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap_or(""),
+                )
+                .unwrap_or_else(|_| fail(&format!("invalid search payload: {search}")));
+                let target = payload["tools"]
                     .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|tool| {
-                        tool["description"].as_str().is_some_and(|description| {
-                            description.starts_with("Codex plugin tool fixture_server/token:")
-                        })
+                    .and_then(|items| {
+                        items
+                            .iter()
+                            .find(|item| item["tool"] == "fixture_server/token")
                     })
-                    .unwrap_or_else(|| fail("missing fixture plugin tool"));
-                (spec, json!({"nonce":"acp-catalog"}))
+                    .and_then(|item| item["tool"].as_str())
+                    .unwrap_or_else(|| fail(&format!("missing fixture plugin tool in {payload}")))
+                    .to_owned();
+                (
+                    "codex_plugin_call".to_owned(),
+                    json!({"tool":target,"arguments":{"nonce":"acp-catalog"}}),
+                )
             } else {
-                (&tools[0], json!({"query":"abc"}))
+                (
+                    tools[0]["name"].as_str().unwrap().to_owned(),
+                    json!({"query":"abc"}),
+                )
             };
-            let name = spec["name"].as_str().unwrap().to_owned();
             let mut preview = arguments.clone();
+            let mut call_args = arguments.clone();
             let tool_name = if command.starts_with("desktop-") {
                 preview["toolSummary"] = json!("Look up the fixture");
                 format!("mcp_codex_desktop_{name}")
             } else {
+                call_args["toolSummary"] = json!("Call fixture plugin");
                 format!("mcp__codex_desktop__{name}")
             };
             agent.update(
@@ -772,7 +826,7 @@ fn run_prompt(
             }
             let result = client
                 .call(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                    "params": {"name": name, "arguments": arguments}}))
+                    "params": {"name": name, "arguments": call_args}}))
                 .unwrap();
             agent.update(session_id, json!({"sessionUpdate": "tool_call_update", "toolCallId": "call-desktop", "status": "completed"}));
             if command == "desktop-structured-tool" {

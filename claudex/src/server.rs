@@ -1349,37 +1349,55 @@ impl Server {
             }
             let expected =
                 crate::dynamic_tools::parse(&json!([crate::delegation::dynamic_spec()]))?;
+            let is_delegation_namespace = |ns: Option<&str>| {
+                matches!(
+                    ns,
+                    Some(crate::delegation::NAMESPACE | crate::delegation::LEGACY_NAMESPACE)
+                )
+            };
             let current: Vec<_> = record
                 .settings
                 .dynamic_tools
                 .iter()
-                .filter(|tool| tool.namespace.as_deref() == Some(crate::delegation::NAMESPACE))
+                .filter(|tool| is_delegation_namespace(tool.namespace.as_deref()))
                 .collect();
             if !current.is_empty() {
                 let current = serde_json::to_value(current).map_err(RpcError::internal)?;
-                let mut previous = json!(expected);
-                if current == previous {
+                if current == json!(expected) {
                     return Ok(Some(json!({})));
                 }
-                // Accept only the exact catalog saved before the Persistent
-                // effort was added. Never take over a caller-defined namespace.
-                if let Some(spawn) = previous
-                    .as_array_mut()
-                    .unwrap()
-                    .iter_mut()
-                    .find(|tool| tool["name"] == "spawn_agent")
-                {
-                    spawn["input_schema"]["properties"]["effort"] = json!({"type":"string","enum":["low","medium","high","xhigh","max","ultra"]});
-                }
-                if current != previous {
+                // Accept only exact router-owned catalogs from prior versions
+                // (pre-Persistent effort or the legacy claudex_agents name).
+                // Never take over a caller-defined namespace.
+                let legacy = crate::dynamic_tools::parse(&json!([
+                    crate::delegation::dynamic_spec_for(crate::delegation::LEGACY_NAMESPACE)
+                ]))?;
+                let mut previous_versions = vec![json!(expected), json!(legacy)];
+                let pre_persistent: Vec<Value> = previous_versions
+                    .iter()
+                    .cloned()
+                    .map(|mut catalog| {
+                        if let Some(spawn) = catalog
+                            .as_array_mut()
+                            .unwrap()
+                            .iter_mut()
+                            .find(|tool| tool["name"] == "spawn_agent")
+                        {
+                            spawn["input_schema"]["properties"]["effort"] = json!({"type":"string","enum":["low","medium","high","xhigh","max","ultra"]});
+                        }
+                        catalog
+                    })
+                    .collect();
+                previous_versions.extend(pre_persistent);
+                if !previous_versions.contains(&current) {
                     return Err(RpcError::invalid(
-                        "The claudex_agents namespace is reserved by the router",
+                        "The comradex_agents namespace is reserved by the router",
                     ));
                 }
                 record
                     .settings
                     .dynamic_tools
-                    .retain(|tool| tool.namespace.as_deref() != Some(crate::delegation::NAMESPACE));
+                    .retain(|tool| !is_delegation_namespace(tool.namespace.as_deref()));
             }
             if self.active.contains_key(id) {
                 return Err(RpcError::invalid(
@@ -4873,6 +4891,72 @@ impl Server {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_plugin_tool(
+        &mut self,
+        id: &str,
+        request_id: &str,
+        message_id: Value,
+        runtime: crate::plugin_runtime::Runtime,
+        mcp_name: String,
+        server: String,
+        tool: String,
+        arguments: Value,
+    ) {
+        let turn_id = self.active[id].id.clone();
+        let started = now_ms();
+        let mut item = json!({"type":"mcpToolCall","id":protocol::id(),"server":server,"tool":tool,
+            "status":"inProgress","arguments":arguments,"appContext":null,"mcpAppUi":null,
+            "pluginId":null,"readOnlyHint":null,"result":null,"error":null,"durationMs":null});
+        self.active
+            .get_mut(id)
+            .unwrap()
+            .plugin_calls
+            .insert(item["id"].as_str().unwrap().to_owned(), item.clone());
+        self.translated(
+            id,
+            vec![notification(
+                "item/started",
+                json!({"threadId":id,"turnId":turn_id,"item":item,"startedAtMs":started}),
+            )],
+        );
+        let thread_id = id.to_owned();
+        let events = self.events.clone();
+        let control = self.active[id].control.clone();
+        let request_id = request_id.to_owned();
+        tokio::spawn(async move {
+            let result = match runtime.call(&mcp_name, arguments).await {
+                Ok(result) => result,
+                Err(error) => {
+                    json!({"isError":true,"content":[{"type":"text","text":error.to_string()}]})
+                }
+            };
+            item["durationMs"] = json!(now_ms().saturating_sub(started));
+            item["status"] = json!(if result["isError"] == true {
+                "failed"
+            } else {
+                "completed"
+            });
+            item["result"] = json!({"content":result["content"],"structuredContent":result["structuredContent"],"_meta":result["_meta"]});
+            if result["isError"] == true {
+                item["error"] = json!({"message":"Codex plugin tool returned an error"});
+            }
+            let _ = events
+                .send(Event::PluginToolFinished {
+                    thread_id,
+                    turn_id,
+                    item,
+                })
+                .await;
+            let _ = control
+                .send(Control::Reply(control_reply(
+                    &request_id,
+                    json!({"mcp_response":{"jsonrpc":"2.0","id":message_id,"result":result}}),
+                )))
+                .await;
+        });
+    }
+
     async fn dynamic_tool(&mut self, id: &str, message: &Value) {
         let request = &message["request"];
         let rpc = &request["message"];
@@ -4884,6 +4968,93 @@ impl Server {
             .unwrap_or_else(|| json!({}));
         if request["server_name"] == "codex_desktop"
             && rpc["method"] == "tools/call"
+            && self.acp()
+            && let Some(runtime) = self
+                .active[id]
+                .plugins
+                .as_ref()
+                .filter(|runtime| !runtime.tools.is_empty())
+        {
+            if name == crate::plugin_runtime::ACP_SEARCH_TOOL {
+                let spec = crate::plugin_runtime::acp_search_tool();
+                if let Err(error) = validate_acp_tool_args(true, &spec, &mut arguments) {
+                    let _ = self.active[id]
+                        .control
+                        .try_send(Control::Reply(control_reply(
+                            request_id,
+                            json!({"mcp_response":{"jsonrpc":"2.0","id":rpc["id"],
+                            "error":{"code":-32602,"message":error.to_string()}}}),
+                        )));
+                    return;
+                }
+                let query = arguments["query"].as_str();
+                let limit = arguments["limit"].as_u64().unwrap_or(20) as usize;
+                let offset = arguments["offset"].as_u64().unwrap_or(0) as usize;
+                let payload = runtime.search_tools(query, limit, offset);
+                let result = json!({
+                    "isError": false,
+                    "content": [{"type": "text", "text": payload.to_string()}],
+                    "structuredContent": payload,
+                });
+                let _ = self.active[id]
+                    .control
+                    .try_send(Control::Reply(control_reply(
+                        request_id,
+                        json!({"mcp_response":{"jsonrpc":"2.0","id":rpc["id"],"result":result}}),
+                    )));
+                return;
+            }
+            if name == crate::plugin_runtime::ACP_CALL_TOOL {
+                let spec = crate::plugin_runtime::acp_call_tool();
+                if let Err(error) = validate_acp_tool_args(true, &spec, &mut arguments) {
+                    let _ = self.active[id]
+                        .control
+                        .try_send(Control::Reply(control_reply(
+                            request_id,
+                            json!({"mcp_response":{"jsonrpc":"2.0","id":rpc["id"],
+                            "error":{"code":-32602,"message":error.to_string()}}}),
+                        )));
+                    return;
+                }
+                let target = arguments["tool"].as_str().unwrap_or("");
+                let mut inner_args = arguments
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let Some((mcp_name, target_spec, server, tool)) = runtime.resolve_tool(target)
+                else {
+                    let result = json!({
+                        "isError": true,
+                        "content": [{"type": "text", "text": format!("Unknown Codex plugin tool '{target}'. Call codex_plugin_search to list available tools.")}],
+                    });
+                    let _ = self.active[id]
+                        .control
+                        .try_send(Control::Reply(control_reply(
+                            request_id,
+                            json!({"mcp_response":{"jsonrpc":"2.0","id":rpc["id"],"result":result}}),
+                        )));
+                    return;
+                };
+                let _ = validate_acp_tool_args(true, target_spec, &mut inner_args);
+                let runtime = runtime.clone();
+                let mcp_name = mcp_name.to_owned();
+                let server = server.to_owned();
+                let tool = tool.to_owned();
+                self.dispatch_plugin_tool(
+                    id,
+                    request_id,
+                    rpc["id"].clone(),
+                    runtime,
+                    mcp_name,
+                    server,
+                    tool,
+                    inner_args,
+                );
+                return;
+            }
+        }
+        if request["server_name"] == "codex_desktop"
+            && rpc["method"] == "tools/call"
             && let Some(runtime) = self.active[id]
                 .plugins
                 .as_ref()
@@ -4891,73 +5062,19 @@ impl Server {
         {
             let runtime = runtime.clone();
             let (spec, server, tool) = &runtime.tools[name];
-            if self.acp()
-                && spec.validate_arguments(&arguments).is_err()
-                && spec.input_schema["properties"].get("toolSummary").is_none()
-                && arguments.get("toolSummary").is_some_and(Value::is_string)
-            {
-                let mut candidate = arguments.clone();
-                if let Some(map) = candidate.as_object_mut() {
-                    map.remove("toolSummary");
-                }
-                if spec.validate_arguments(&candidate).is_ok() {
-                    arguments = candidate;
-                }
-            }
-            let turn_id = self.active[id].id.clone();
-            let started = now_ms();
-            let mut item = json!({"type":"mcpToolCall","id":protocol::id(),"server":server,"tool":tool,
-                "status":"inProgress","arguments":arguments,"appContext":null,"mcpAppUi":null,
-                "pluginId":null,"readOnlyHint":null,"result":null,"error":null,"durationMs":null});
-            self.active
-                .get_mut(id)
-                .unwrap()
-                .plugin_calls
-                .insert(item["id"].as_str().unwrap().to_owned(), item.clone());
-            self.translated(
+            let _ = validate_acp_tool_args(self.acp(), spec, &mut arguments);
+            let server = server.clone();
+            let tool = tool.clone();
+            self.dispatch_plugin_tool(
                 id,
-                vec![notification(
-                    "item/started",
-                    json!({"threadId":id,"turnId":turn_id,"item":item,"startedAtMs":started}),
-                )],
+                request_id,
+                rpc["id"].clone(),
+                runtime,
+                name.to_owned(),
+                server,
+                tool,
+                arguments,
             );
-            let thread_id = id.to_owned();
-            let events = self.events.clone();
-            let control = self.active[id].control.clone();
-            let request_id = request_id.to_owned();
-            let message_id = rpc["id"].clone();
-            let name = name.to_owned();
-            tokio::spawn(async move {
-                let result = match runtime.call(&name, arguments).await {
-                    Ok(result) => result,
-                    Err(error) => {
-                        json!({"isError":true,"content":[{"type":"text","text":error.to_string()}]})
-                    }
-                };
-                item["durationMs"] = json!(now_ms().saturating_sub(started));
-                item["status"] = json!(if result["isError"] == true {
-                    "failed"
-                } else {
-                    "completed"
-                });
-                item["result"] = json!({"content":result["content"],"structuredContent":result["structuredContent"],"_meta":result["_meta"]});
-                if result["isError"] == true {
-                    item["error"] = json!({"message":"Codex plugin tool returned an error"});
-                }
-                let _ = events
-                    .send(Event::PluginToolFinished {
-                        thread_id,
-                        turn_id,
-                        item,
-                    })
-                    .await;
-                let _ = control
-                    .send(Control::Reply(control_reply(
-                        &request_id,
-                        json!({"mcp_response":{"jsonrpc":"2.0","id":message_id,"result":result}}),
-                    )))
-                    .await;
-            });
             return;
         }
         let tool = self.records[id]
@@ -5089,6 +5206,26 @@ impl Server {
         }
         let input = &request["input"];
         let tool = request["tool_name"].as_str().unwrap_or("unknown");
+        // Local read-only Codex plugin schema search on ACP mirrors MCP tools/list
+        // and never executes an external plugin call.
+        if self.acp()
+            && tool == format!("mcp__codex_desktop__{}", crate::plugin_runtime::ACP_SEARCH_TOOL)
+            && self.active[id]
+                .plugins
+                .as_ref()
+                .is_some_and(|runtime| !runtime.tools.is_empty())
+        {
+            let spec = crate::plugin_runtime::acp_search_tool();
+            let mut input = input.clone();
+            let data = match validate_acp_tool_args(true, &spec, &mut input) {
+                Ok(()) => json!({"behavior":"allow","updatedInput":input}),
+                Err(error) => json!({"behavior":"deny","message":error.to_string()}),
+            };
+            let _ = active
+                .control
+                .try_send(Control::Reply(control_reply(request_id, data)));
+            return;
+        }
         // Registered desktop tools execute in the client, which owns their
         // approval UI. Authorize only this catalog entry, never arbitrary MCP.
         if let Some(name) = tool.strip_prefix("mcp__codex_desktop__")
@@ -5160,10 +5297,12 @@ impl Server {
         let registered_plugin = tool
             .strip_prefix("mcp__codex_desktop__")
             .is_some_and(|name| {
-                self.active[id]
-                    .plugins
-                    .as_ref()
-                    .is_some_and(|runtime| runtime.tools.contains_key(name))
+                self.active[id].plugins.as_ref().is_some_and(|runtime| {
+                    runtime.tools.contains_key(name)
+                        || (self.acp()
+                            && !runtime.tools.is_empty()
+                            && name == crate::plugin_runtime::ACP_CALL_TOOL)
+                })
             });
         let full_access = self.acp()
             && record.settings.native_permission_mode() == "bypassPermissions"
@@ -6111,6 +6250,29 @@ struct BackendTurn {
     cancel: CancellationToken,
 }
 
+fn validate_acp_tool_args(
+    acp: bool,
+    spec: &crate::dynamic_tools::Tool,
+    arguments: &mut Value,
+) -> RpcResult<()> {
+    let validation = spec.validate_arguments(arguments);
+    if validation.is_err()
+        && acp
+        && spec.input_schema["properties"].get("toolSummary").is_none()
+        && arguments.get("toolSummary").is_some_and(Value::is_string)
+    {
+        let mut candidate = arguments.clone();
+        if let Some(map) = candidate.as_object_mut() {
+            map.remove("toolSummary");
+        }
+        if spec.validate_arguments(&candidate).is_ok() {
+            *arguments = candidate;
+            return Ok(());
+        }
+    }
+    validation
+}
+
 async fn run_backend(turn: BackendTurn) {
     let BackendTurn {
         mut previous_process,
@@ -6136,13 +6298,12 @@ async fn run_backend(turn: BackendTurn) {
             options.append_system_prompt.as_deref().unwrap_or("")
         ));
     } else if config.protocol == BackendProtocol::Acp
-        && options
-            .dynamic_tools
-            .iter()
-            .any(|tool| tool["name"] == "claudex_agents__spawn_agent")
+        && options.dynamic_tools.iter().any(|tool| {
+            tool["name"] == format!("{}__spawn_agent", crate::delegation::NAMESPACE)
+        })
     {
         options.append_system_prompt = Some(format!(
-            "{}\nThis session runs in Codex Desktop through the Comradex router. Native internal subagents (such as invoke_subagent or swarm) do not appear as Codex Desktop child threads and cannot target Codex or Claude models. When the user asks to spawn a subagent or delegate work, prefer the codex_desktop `claudex_agents` tools (`claudex_agents__spawn_agent`, `claudex_agents__wait_agent`, `claudex_agents__list_agents`, `claudex_agents__send_message`, `claudex_agents__followup_task`, `claudex_agents__interrupt_agent`) with harness `codex`, `claude`, or `acp`. Each spawned agent becomes a visible Codex child thread; call `claudex_agents__wait_agent` to collect its result instead of shelling out to another CLI.\n",
+            "{}\nThis session runs in Codex Desktop through the Comradex router. Native internal subagents (such as invoke_subagent or swarm) do not appear as Codex Desktop child threads and cannot target Codex or Claude models. When the user asks to spawn a subagent or delegate work, prefer the codex_desktop `comradex_agents` tools (`comradex_agents__spawn_agent`, `comradex_agents__wait_agent`, `comradex_agents__list_agents`, `comradex_agents__send_message`, `comradex_agents__followup_task`, `comradex_agents__interrupt_agent`) with harness `codex`, `claude`, or `acp`. Each spawned agent becomes a visible Codex child thread; call `comradex_agents__wait_agent` to collect its result instead of shelling out to another CLI.\n",
             options.append_system_prompt.as_deref().unwrap_or("")
         ));
     }
@@ -6221,14 +6382,27 @@ async fn run_backend(turn: BackendTurn) {
                     _ = startup_cancel.cancelled() => anyhow::bail!("Plugin startup cancelled"),
                     result = crate::plugin_runtime::Runtime::start_with_native_plugins(plugin_config,&disabled,&desktop,&native_plugins) => result.map_err(|error|anyhow::anyhow!("Codex plugin startup: {error}"))?,
                 };
-                options
-                    .dynamic_tools
-                    .extend(runtime.tools.values().map(|(tool, _, _)| tool.mcp_spec()));
-                options.append_system_prompt = Some(format!(
-                    "{}\n{}",
-                    options.append_system_prompt.as_deref().unwrap_or(""),
-                    runtime.instructions
-                ));
+                if config.protocol == BackendProtocol::Acp {
+                    if !runtime.tools.is_empty() {
+                        options
+                            .dynamic_tools
+                            .extend(crate::plugin_runtime::acp_proxy_specs());
+                    }
+                    options.append_system_prompt = Some(format!(
+                        "{}\n{}",
+                        options.append_system_prompt.as_deref().unwrap_or(""),
+                        runtime.acp_instructions()
+                    ));
+                } else {
+                    options
+                        .dynamic_tools
+                        .extend(runtime.tools.values().map(|(tool, _, _)| tool.mcp_spec()));
+                    options.append_system_prompt = Some(format!(
+                        "{}\n{}",
+                        options.append_system_prompt.as_deref().unwrap_or(""),
+                        runtime.instructions
+                    ));
+                }
                 plugin_runtime = Some(runtime.clone());
                 events
                     .send(Event::PluginsReady {

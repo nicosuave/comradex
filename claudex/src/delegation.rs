@@ -11,7 +11,8 @@ use tokio_util::{
     sync::CancellationToken,
 };
 
-pub const NAMESPACE: &str = "claudex_agents";
+pub const NAMESPACE: &str = "comradex_agents";
+pub const LEGACY_NAMESPACE: &str = "claudex_agents";
 pub const MAX_DEPTH: u64 = 8;
 pub const MAX_RUNNING: usize = 10;
 
@@ -76,6 +77,10 @@ pub fn catalog() -> Vec<Value> {
 }
 
 pub fn dynamic_spec() -> Value {
+    dynamic_spec_for(NAMESPACE)
+}
+
+pub fn dynamic_spec_for(namespace: &str) -> Value {
     let tools: Vec<Value> = catalog()
         .into_iter()
         .map(|mut t| {
@@ -83,7 +88,7 @@ pub fn dynamic_spec() -> Value {
             t
         })
         .collect();
-    json!({"type":"namespace","name":NAMESPACE,"description":"Cross-harness child agents with native workspace permissions.","tools":tools})
+    json!({"type":"namespace","name":namespace,"description":"Cross-harness child agents with native workspace permissions.","tools":tools})
 }
 
 pub fn validate(name: &str, arguments: &Value) -> Result<()> {
@@ -139,7 +144,7 @@ pub fn child_params(
         "ephemeral":snapshot["thread"]["ephemeral"].as_bool().unwrap_or(false),
         "projectId":snapshot["thread"]["projectId"],"historyMode":snapshot["thread"]["historyMode"],
         "disabledPluginIds":snapshot["disabledPluginIds"].as_array().cloned().unwrap_or_default(),
-        "developerInstructions":"You are a delegated child agent. Complete the supplied task within its scope, preserve user work, and return a concise result with evidence and validation. Use claudex_agents for cross-harness delegation. Do not commit, push, deploy or send messages to others unless the task explicitly authorizes it."});
+        "developerInstructions":"You are a delegated child agent. Complete the supplied task within its scope, preserve user work, and return a concise result with evidence and validation. Use comradex_agents for cross-harness delegation. Do not commit, push, deploy or send messages to others unless the task explicitly authorizes it."});
     match harness {
         Harness::Claude | Harness::Acp => {
             if harness == Harness::Acp && sandbox["type"] != "dangerFullAccess" {
@@ -448,7 +453,7 @@ impl Bridge {
     pub fn bind(scope: String, calls: mpsc::Sender<McpCall>) -> Result<Self> {
         // Match the existing ACP bridge's short socket path on macOS.
         let socket_id = uuid::Uuid::new_v4().simple().to_string();
-        let directory = std::env::temp_dir().join(format!("claudex-agents-{}", &socket_id[..12]));
+        let directory = std::env::temp_dir().join(format!("comradex-agents-{}", &socket_id[..12]));
         fs::create_dir(&directory)?;
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;

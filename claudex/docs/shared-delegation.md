@@ -1,14 +1,14 @@
 # Shared delegation
 
-The local desktop router exposes one `claudex_agents` catalog to Codex, Claude,
+The local desktop router exposes one `comradex_agents` catalog to Codex, Claude,
 and configured ACP harnesses. Codex uses a thread-scoped stdio MCP server
 through the existing `mcp-bridge` helper; the router also supplies model-facing
 dynamic declarations for desktop clients. Claude receives the catalog through
-its native SDK MCP server as `claudex_agents__<tool>` tools. ACP harnesses
+its native SDK MCP server as `comradex_agents__<tool>` tools. ACP harnesses
 receive the same catalog through their `codex_desktop` stdio MCP bridge. All
 transports call the same router dispatcher. Native same-harness delegation
 remains available; for ACP harnesses whose internal subagents do not map onto
-Codex child threads, `claudex_agents` creates visible child sessions across
+Codex child threads, `comradex_agents` creates visible child sessions across
 Codex, Claude, and ACP models.
 
 ## Tools
@@ -72,7 +72,7 @@ permissions cause an error rather than a fallback to broader access.
 ACP agents run tools in the provider's process and require a confirmed full-access
 parent. The child inherits the approval policy and reviewer. An ACP child can
 receive direct input, follow-ups and interruption through its facade, and an ACP
-chat can delegate to Codex, Claude, or ACP children through `claudex_agents`.
+chat can delegate to Codex, Claude, or ACP children through `comradex_agents`.
 
 The router retains authoritative start/resume/settings snapshots. It avoids
 rejoining an active Codex parent: the installed app-server can invalidate pending
