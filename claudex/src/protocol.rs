@@ -17,6 +17,9 @@ pub const ADOPT_THREAD_METHOD: &str = "claudex/thread/adopt";
 /// Facade-only extension for the router: genuine Codex renamed (`section`) or
 /// deleted (`section: null`) the thread section `sectionId`.
 pub const SECTION_CHANGED_METHOD: &str = "claudex/threadSection/changed";
+/// Facade-only extension for the router: synchronize router-bridged `cua_repl`
+/// dynamic tools onto a saved facade thread between turns.
+pub const CUA_ATTACH_METHOD: &str = "claudex/cua/attach";
 pub const SCHEMA: &str = include_str!("../protocol/codex-0.177.3.json");
 pub const SUPPORTED_METHODS: &[&str] = &[
     "skills/list",

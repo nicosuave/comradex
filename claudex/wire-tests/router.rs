@@ -266,6 +266,27 @@ impl Desktop {
         hosted: bool,
         opt_out: &[&str],
     ) -> Self {
+        Self::connect_router_env(
+            socket,
+            seeded_codex_threads,
+            codex,
+            deadline,
+            hosted,
+            opt_out,
+            &[],
+        )
+        .await
+    }
+
+    async fn connect_router_env(
+        socket: &Path,
+        seeded_codex_threads: usize,
+        codex: &str,
+        deadline: Duration,
+        hosted: bool,
+        opt_out: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_comradex"));
         command.arg(if hosted { "--hosted" } else { "desktop" });
         for name in DEPLOYMENT_ENV {
@@ -275,6 +296,9 @@ impl Desktop {
             .arg("--sock")
             .arg(socket)
             .args(["route", "--codex", codex]);
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
         let child = command
             .arg("--")
             .args(DESKTOP_ARGS)
@@ -4917,4 +4941,243 @@ async fn mlx_live_native_tools_stream_interrupt_fork_and_cold_resume() {
     for id in [fork_id, thread, gpt] {
         desktop.ok("thread/delete", json!({"threadId":id})).await;
     }
+}
+
+#[tokio::test]
+async fn cua_repl_bridges_computer_and_browser_to_claude_and_acp() {
+    let facade = Facade::start_with_local_acp().await;
+    let cua_log = facade._state.path().join("cua.jsonl");
+    let cua_log_str = cua_log.to_string_lossy().into_owned();
+    let mut desktop = Desktop::connect_router_env(
+        &facade.socket,
+        0,
+        env!("CARGO_BIN_EXE_fake-codex"),
+        DEADLINE,
+        false,
+        &[],
+        &[
+            ("FAKE_CODEX_CUA", "1"),
+            ("FAKE_CODEX_CUA_LOG", &cua_log_str),
+        ],
+    )
+    .await;
+
+    // Populate model picker so Claude & ACP models are known to the router.
+    let _ = desktop.ok("model/list", json!({})).await;
+
+    // 1) Claude thread: elicitation rewritten to visible threadId, multimodal image returned, turn_ended fired.
+    let claude_thread = desktop
+        .thread(json!({
+            "cwd": facade._state.path(),
+            "model": "opus",
+            "sandbox": "workspace-write",
+            "approvalPolicy": "on-request",
+            "config": {"mcp_servers.cua_repl": {"enabled": true}}
+        }))
+        .await;
+    desktop
+        .turn(&claude_thread, "opus", "cua-call:elicit")
+        .await;
+    let elicitation = desktop
+        .until(|m| m["method"] == "mcpServer/elicitation/request")
+        .await;
+    assert_eq!(
+        elicitation["params"]["threadId"], claude_thread,
+        "{elicitation}"
+    );
+    assert_eq!(
+        elicitation["params"]["serverName"], "cua_repl",
+        "{elicitation}"
+    );
+    desktop
+        .send(json!({"id": elicitation["id"], "result": {"action": "accept", "content": {}}}))
+        .await;
+    let claude_done = desktop.completed(&claude_thread).await;
+    assert_eq!(
+        claude_done["params"]["turn"]["status"], "completed",
+        "{claude_done}"
+    );
+    let claude_answer: Value =
+        serde_json::from_str(&streamed_answer(&desktop, &claude_done)).unwrap();
+    assert_eq!(claude_answer["result"]["isError"], false, "{claude_answer}");
+    assert_eq!(
+        claude_answer["result"]["content"][0]["text"],
+        "cua approved: Chess.app"
+    );
+    assert_eq!(claude_answer["result"]["content"][1]["type"], "image");
+    assert_eq!(
+        claude_answer["result"]["content"][1]["mimeType"],
+        "image/png"
+    );
+    assert_eq!(
+        claude_answer["result"]["content"][1]["data"],
+        "iVBORw0KGgo="
+    );
+
+    // 2) ACP thread: cua_repl tools are eagerly exposed on codex_desktop (without turn_ended),
+    //    Antigravity toolSummary is tolerated, and multimodal result returns intact.
+    let acp_thread = desktop
+        .thread(json!({
+            "cwd": facade._state.path(),
+            "model": "fake-a",
+            "sandbox": "danger-full-access",
+            "approvalPolicy": "never"
+        }))
+        .await;
+    desktop
+        .turn(&acp_thread, "fake-a", "cua:await cua.getState();")
+        .await;
+    let acp_done = desktop.completed(&acp_thread).await;
+    assert_eq!(
+        acp_done["params"]["turn"]["status"], "completed",
+        "{acp_done}"
+    );
+    let acp_answer: Value = serde_json::from_str(&streamed_answer(&desktop, &acp_done)).unwrap();
+    assert_eq!(acp_answer["isError"], false, "{acp_answer}");
+    assert!(
+        acp_answer["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("await cua.getState();")),
+        "{acp_answer}"
+    );
+    assert_eq!(acp_answer["content"][1]["type"], "image");
+    assert_eq!(acp_answer["content"][1]["data"], "iVBORw0KGgo=");
+
+    // 3) Prewarmed Codex thread adopted by Claude also gets cua_repl.
+    let adopted = desktop
+        .thread(json!({
+            "cwd": facade._state.path(),
+            "model": "gpt-fake",
+            "sandbox": "workspace-write",
+            "approvalPolicy": "on-request"
+        }))
+        .await;
+    desktop
+        .turn(&adopted, "opus", "cua-call:await cua.getBrowser();")
+        .await;
+    let adopted_done = desktop.completed(&adopted).await;
+    assert_eq!(
+        adopted_done["params"]["turn"]["status"], "completed",
+        "{adopted_done}"
+    );
+    let adopted_answer: Value =
+        serde_json::from_str(&streamed_answer(&desktop, &adopted_done)).unwrap();
+    assert!(
+        adopted_answer["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("await cua.getBrowser();")),
+        "{adopted_answer}"
+    );
+
+    // Confirm turn_ended hooks fired for all 3 threads (allow brief async flush).
+    let mut entries = Vec::new();
+    for _ in 0..40 {
+        let raw = std::fs::read_to_string(&cua_log).unwrap_or_default();
+        entries = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect();
+        let ended_count = entries.iter().filter(|e| e["tool"] == "turn_ended").count();
+        if ended_count >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let ended: Vec<&Value> = entries
+        .iter()
+        .filter(|e| e["tool"] == "turn_ended")
+        .collect();
+    assert!(
+        ended.len() >= 3,
+        "expected turn_ended for Claude, ACP, and adopted threads; got {entries:?}"
+    );
+    assert!(
+        ended
+            .iter()
+            .all(|e| e["arguments"]["hook_event_name"] == "Stop"),
+        "{ended:?}"
+    );
+
+    // Verify no ephemeral shadow thread/started notifications leaked to Desktop.
+    assert!(
+        !desktop.history.iter().any(|m| {
+            m["method"] == "thread/started" && m["params"]["thread"]["ephemeral"] == json!(true)
+        }),
+        "ephemeral shadow thread leaked to desktop"
+    );
+
+    // Verify cua_repl calls render as native mcpToolCall items (not generic dynamicToolCall).
+    assert!(
+        desktop.history.iter().any(|m| {
+            m["method"] == "item/completed"
+                && m["params"]["item"]["type"] == "mcpToolCall"
+                && m["params"]["item"]["server"] == "cua_repl"
+                && m["params"]["item"]["tool"] == "js"
+                && m["params"]["item"]["pluginId"] == "unified-computer-use@openai-bundled"
+        }),
+        "expected native mcpToolCall item for cua_repl"
+    );
+
+    for id in [claude_thread, acp_thread, adopted] {
+        desktop.ok("thread/delete", json!({"threadId": id})).await;
+    }
+}
+
+#[tokio::test]
+async fn resuming_claude_attaches_cua_repl_tools() {
+    let facade = Facade::start(env!("CARGO_BIN_EXE_fake-claude")).await;
+
+    // First session without CUA creates and saves a Claude thread with no cua_repl tools.
+    let mut legacy = Desktop::connect(&facade.socket, 0).await;
+    let _ = legacy.ok("model/list", json!({})).await;
+    let thread = legacy
+        .thread(json!({
+            "cwd": facade._state.path(),
+            "model": "opus",
+            "sandbox": "workspace-write",
+            "approvalPolicy": "on-request"
+        }))
+        .await;
+    legacy.turn(&thread, "opus", "hello").await;
+    let done = legacy.completed(&thread).await;
+    assert_eq!(done["params"]["turn"]["status"], "completed", "{done}");
+    drop(legacy);
+
+    // Second session with CUA enabled resumes the saved thread and immediately runs cua_repl__js.
+    let mut desktop = Desktop::connect_router_env(
+        &facade.socket,
+        0,
+        env!("CARGO_BIN_EXE_fake-codex"),
+        DEADLINE,
+        false,
+        &[],
+        &[("FAKE_CODEX_CUA", "1")],
+    )
+    .await;
+    let _ = desktop.ok("model/list", json!({})).await;
+    let _ = desktop
+        .ok(
+            "thread/resume",
+            json!({"threadId": thread, "excludeTurns": true}),
+        )
+        .await;
+    desktop
+        .turn(&thread, "opus", "cua-call:await cua.getState();")
+        .await;
+    let resumed_done = desktop.completed(&thread).await;
+    assert_eq!(
+        resumed_done["params"]["turn"]["status"], "completed",
+        "{resumed_done}"
+    );
+    let answer: Value = serde_json::from_str(&streamed_answer(&desktop, &resumed_done)).unwrap();
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    assert!(
+        answer["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("await cua.getState();")),
+        "{answer}"
+    );
+    desktop
+        .ok("thread/delete", json!({"threadId": thread}))
+        .await;
 }

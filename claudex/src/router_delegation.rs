@@ -852,6 +852,7 @@ impl Router {
                         return;
                     }
                 };
+                self.prepare_cua_tools(target, &mut message);
                 let expected = match delegation::permissions(&snapshot) {
                     Ok(expected) => expected,
                     Err(error) => {
@@ -914,6 +915,7 @@ impl Router {
                 self.threads.insert(agent.id.clone(), side);
                 if side != Side::Codex {
                     self.facade_loaded.insert(agent.id.clone());
+                    self.cua_remember_thread(&agent.id, None, &snapshot);
                 }
                 let child = agent.id.clone();
                 if let Err(error) = self.agents.registry.save(&agent) {
