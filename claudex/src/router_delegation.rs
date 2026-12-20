@@ -16,6 +16,15 @@ enum Reply {
     },
 }
 
+impl McpCall {
+    fn reply_to(&self) -> Reply {
+        Reply::Mcp {
+            id: self.message["id"].clone(),
+            sender: self.reply.clone(),
+        }
+    }
+}
+
 struct Call {
     parent: String,
     parent_turn: String,
@@ -46,6 +55,9 @@ struct EarlyCall {
 const EARLY_CALL_GRACE: Duration = Duration::from_secs(10);
 
 pub(super) enum Step {
+    RemoteParent {
+        parent: String,
+    },
     Models {
         call: String,
         harness: Harness,
@@ -95,6 +107,11 @@ pub(super) struct State {
     pub snapshots: HashMap<String, Value>,
     stale_snapshots: HashSet<String>,
     bridges: HashMap<String, Bridge>,
+    /// Calls waiting for the first subscription to an independently started turn.
+    remote_calls: HashMap<String, Vec<McpCall>>,
+    /// Turn confirmed together with its settings. A later thread/read can
+    /// refresh the cached transcript without reporting any permissions.
+    remote_turns: HashMap<String, String>,
     active: HashMap<String, String>,
     /// Root turn ids of the `active` turns that reported one.
     roots: HashMap<String, String>,
@@ -220,10 +237,11 @@ impl Router {
 
     pub(super) fn agent_mcp_call(&mut self, call: McpCall) {
         self.refresh_local_provider_routing();
-        let reply = Reply::Mcp {
-            id: call.message["id"].clone(),
-            sender: call.reply,
-        };
+        if call.scope == delegation::SERVER_SCOPE {
+            self.remote_agent_call(call);
+            return;
+        }
+        let reply = call.reply_to();
         let Some(parent) = self.agents.scopes.get(&call.scope).cloned() else {
             self.agent_reply(reply, Err("Delegation scope has no native thread".into()));
             return;
@@ -243,16 +261,97 @@ impl Router {
             );
             return;
         }
+        self.dispatch_mcp(parent, call);
+    }
+
+    fn dispatch_mcp(&mut self, parent: String, call: McpCall) {
+        let params = &call.message["params"];
         self.agent_call(
             Side::Codex,
             parent,
-            call.message["params"]["name"]
-                .as_str()
-                .unwrap_or("")
-                .to_owned(),
-            call.message["params"]["arguments"].clone(),
-            reply,
+            params["name"].as_str().unwrap_or("").into(),
+            params["arguments"].clone(),
+            call.reply_to(),
         );
+    }
+
+    // A remote client talks to the native app-server directly. Identify its
+    // caller from native MCP metadata, never from a model-supplied argument.
+    fn remote_agent_call(&mut self, call: McpCall) {
+        let meta = &call.message["params"]["_meta"];
+        let origin = &meta["x-codex-turn-metadata"];
+        let native = meta["threadId"].as_str().unwrap_or_default();
+        let parent = self
+            .local_provider
+            .as_ref()
+            .map_or(native, |p| p.public_id(native))
+            .to_owned();
+        if native.is_empty()
+            || origin["thread_id"] != native
+            || origin["turn_id"].as_str().is_none_or(str::is_empty)
+            || self.threads.get(&parent) != Some(&Side::Codex)
+        {
+            self.agent_reply(
+                call.reply_to(),
+                Err("Missing or inconsistent native delegation identity".into()),
+            );
+            return;
+        }
+        // A remote client can change permissions between turns without a
+        // settings notification reaching Desktop. Reuse only a snapshot that
+        // actually reported this active turn.
+        if let Some(active) = self.agents.active.get(&parent)
+            && self.agents.remote_turns.get(&parent) == Some(active)
+        {
+            self.dispatch_remote_call(&parent, call);
+            return;
+        }
+        // A second client gets thread status, but not the turn or permissions
+        // until it subscribes. Join once, without overriding any settings.
+        let calls = self.agents.remote_calls.entry(parent.clone()).or_default();
+        if calls.len() >= 64 {
+            self.agent_reply(
+                call.reply_to(),
+                Err("Too many pending delegation calls".into()),
+            );
+            return;
+        }
+        calls.push(call);
+        if calls.len() == 1 {
+            self.agent_request(
+                Side::Codex,
+                "thread/resume",
+                json!({"threadId":parent,"excludeTurns":true,
+                    "initialTurnsPage":{"limit":1,"itemsView":"notLoaded"}}),
+                Step::RemoteParent { parent },
+            );
+        }
+    }
+
+    fn dispatch_remote_call(&mut self, parent: &str, call: McpCall) {
+        if call.reply.is_closed() {
+            return;
+        }
+        let turn = &call.message["params"]["_meta"]["x-codex-turn-metadata"]["turn_id"];
+        let confirmed = self
+            .agents
+            .active
+            .get(parent)
+            .is_some_and(|id| turn == id.as_str())
+            && self.agents.snapshots.get(parent).is_some_and(|snapshot| {
+                let thread = &snapshot["thread"];
+                thread["id"] == parent
+                    && thread["parentThreadId"].is_null()
+                    && thread["source"]["subAgent"].is_null()
+            });
+        if !confirmed {
+            self.agent_reply(
+                call.reply_to(),
+                Err("Native delegation requires a matching active parent turn".into()),
+            );
+            return;
+        }
+        self.dispatch_mcp(parent.to_owned(), call);
     }
 
     pub(super) fn agent_dynamic_call(&mut self, side: Side, message: &Value) -> bool {
@@ -574,6 +673,30 @@ impl Router {
                 .to_owned()
         });
         match step {
+            Step::RemoteParent { parent } => {
+                let calls = self.agents.remote_calls.remove(&parent).unwrap_or_default();
+                if let Ok(snapshot) = &result
+                    && snapshot["thread"]["id"] == parent
+                    && let Some(turn) =
+                        Self::active_turn(snapshot).and_then(|turn| turn["id"].as_str())
+                    && snapshot["sandbox"].is_object()
+                    && !snapshot["approvalPolicy"].is_null()
+                    && snapshot["approvalsReviewer"].is_string()
+                {
+                    self.agents.remote_turns.insert(parent.clone(), turn.into());
+                    self.restore_active_turn(side, snapshot);
+                    for call in calls {
+                        self.dispatch_remote_call(&parent, call);
+                    }
+                } else {
+                    for call in calls {
+                        self.agent_reply(
+                            call.reply_to(),
+                            Err("Could not confirm native parent settings".into()),
+                        );
+                    }
+                }
+            }
             Step::Models { call, harness } => {
                 let Some(pending) = self.agents.pending.get(&call) else {
                     return;
@@ -1110,6 +1233,7 @@ impl Router {
                     .is_some_and(|turn| p["turn"]["id"] == *turn)
                 {
                     self.agents.active.remove(thread);
+                    self.agents.remote_turns.remove(thread);
                     self.agents.roots.remove(thread);
                 }
                 if self.agents.registry.agents.contains_key(thread) {
@@ -1483,6 +1607,7 @@ impl Router {
 
     pub(super) fn agent_thread_deleted(&mut self, thread: &str) {
         self.agent_thread_unloaded(thread);
+        self.agents.remote_turns.remove(thread);
         self.agents.snapshots.remove(thread);
         self.agents.stale_snapshots.remove(thread);
         // Shared listings would otherwise keep showing a deleted delegate.
@@ -1516,11 +1641,8 @@ impl Router {
         self.agents.attached.remove(thread);
     }
 
-    pub(super) fn restore_active_turn(&mut self, side: Side, result: &Value) {
-        let Some(thread) = result["thread"]["id"].as_str() else {
-            return;
-        };
-        let active_turn = result["thread"]["turns"]
+    fn active_turn(result: &Value) -> Option<&Value> {
+        result["thread"]["turns"]
             .as_array()
             .into_iter()
             .flatten()
@@ -1531,8 +1653,13 @@ impl Router {
                     .into_iter()
                     .flatten(),
             )
-            .find(|turn| turn["status"] == "inProgress");
-        if let Some(turn) = active_turn {
+            .find(|turn| turn["status"] == "inProgress")
+    }
+
+    pub(super) fn restore_active_turn(&mut self, side: Side, result: &Value) {
+        if let Some(thread) = result["thread"]["id"].as_str()
+            && let Some(turn) = Self::active_turn(result)
+        {
             self.agent_notification(
                 side,
                 &json!({"method":"turn/started","params":{"threadId":thread,"turn":turn}}),
@@ -1555,9 +1682,9 @@ impl Router {
         }
     }
 
-    /// Rejoining an active Codex parent can invalidate its tool callbacks. Use
-    /// the native snapshot only while its permission settings remain unchanged;
-    /// never synthesize effective permissions from requested ones.
+    /// Rejoining a routed Codex parent can invalidate pending dynamic tool
+    /// callbacks. Use the native snapshot only while its permission settings
+    /// remain unchanged. Never infer effective permissions from requested ones.
     ///
     /// Codex reports settings only when they change, so a request that restates
     /// the effective permissions in another form must not invalidate them: the

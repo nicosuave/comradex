@@ -52,7 +52,7 @@ pub fn launch(root: &Path, codex: &Path, args: &[String]) -> Result<()> {
         // SSH keeps its original stdio connection connected to the daemon.
         return exec_proxy(&remote_socket(root));
     }
-    let mut control = match StdUnixStream::connect(socket(root)) {
+    let control = match StdUnixStream::connect(socket(root)) {
         Ok(control) => control,
         Err(error)
             if matches!(
@@ -88,6 +88,20 @@ pub fn launch(root: &Path, codex: &Path, args: &[String]) -> Result<()> {
     {
         bail!("Incomplete desktop router attachment");
     }
+    let overrides = launch_overrides(&control)?;
+    drop((control, router));
+    let error = Command::new(codex)
+        .args(overrides)
+        .args(args)
+        .stdin(Stdio::from(OwnedFd::from(backend_input)))
+        .stdout(Stdio::from(OwnedFd::from(backend)))
+        .exec();
+    Err(error).with_context(|| format!("Cannot run {}", codex.display()))
+}
+
+// The original one-byte acknowledgement remains a valid reply when a newer
+// launcher attaches to an older daemon. Old launchers read only the first byte.
+pub(super) fn launch_overrides(mut control: &StdUnixStream) -> Result<Vec<String>> {
     let mut reply = [0];
     control
         .read_exact(&mut reply)
@@ -95,13 +109,31 @@ pub fn launch(root: &Path, codex: &Path, args: &[String]) -> Result<()> {
     if reply != [ATTACH] {
         bail!("Comradex rejected the desktop router attachment");
     }
-    drop((control, router));
-    let error = Command::new(codex)
-        .args(args)
-        .stdin(Stdio::from(OwnedFd::from(backend_input)))
-        .stdout(Stdio::from(OwnedFd::from(backend)))
-        .exec();
-    Err(error).with_context(|| format!("Cannot run {}", codex.display()))
+    // The forked launcher reuses this socket for stdio. Read exactly the
+    // handshake, even if Desktop's initialize request is already queued.
+    let mut size = [0; 2];
+    if control.read(&mut size[..1])? == 0 {
+        return Ok(Vec::new());
+    }
+    control.read_exact(&mut size[1..])?;
+    let mut bytes = vec![0; u16::from_be_bytes(size) as usize];
+    control.read_exact(&mut bytes)?;
+    let config = String::from_utf8(bytes)?;
+    if config.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !config.starts_with("mcp_servers.comradex_agents=") {
+        bail!("Unexpected desktop router launch configuration");
+    }
+    Ok(vec!["-c".into(), config])
+}
+
+pub(super) async fn acknowledge(mut control: UnixStream, config: &str) -> Result<()> {
+    let mut reply = vec![ATTACH];
+    reply.extend_from_slice(&u16::try_from(config.len())?.to_be_bytes());
+    reply.extend_from_slice(config.as_bytes());
+    control.write_all(&reply).await?;
+    Ok(())
 }
 
 pub(crate) fn exec_proxy(socket: &Path) -> Result<()> {
@@ -158,6 +190,7 @@ pub async fn serve(
                         args: &["app-server".into(), "proxy".into()],
                         claude_socket: Some(facade),
                         codex_connection: None,
+                        launcher: None,
                         shutdown,
                         launcher_pid: None,
                         native_environment: Some(NativeEnvironment {
@@ -184,7 +217,7 @@ pub async fn serve(
 }
 
 async fn local_client(
-    mut control: UnixStream,
+    control: UnixStream,
     codex: &Path,
     facade: PathBuf,
     shutdown: CancellationToken,
@@ -204,14 +237,13 @@ async fn local_client(
     if FileType::from_raw_mode(fstat(&backend)?.st_mode) != FileType::Socket {
         bail!("Desktop router's Codex connection must be a socket");
     }
-    control.write_all(&[ATTACH]).await?;
-    drop(control);
     router::run_connection(
         Connection {
             codex,
             args: &[],
             claude_socket: Some(facade),
             codex_connection: Some(StdUnixStream::from(backend)),
+            launcher: Some(control),
             shutdown,
             launcher_pid,
             native_environment: None,
@@ -285,6 +317,28 @@ fn desktop_output(fd: OwnedFd) -> Result<Box<dyn AsyncWrite + Send + Unpin>> {
 mod tests {
     use super::*;
     use crate::install::{facade_launcher_script, launcher_target};
+
+    #[tokio::test]
+    async fn launcher_accepts_legacy_ack_and_preserves_pipelined_desktop_input() {
+        let (mut launcher, router) = StdUnixStream::pair().unwrap();
+        router.set_nonblocking(true).unwrap();
+        let mut sender = UnixStream::from_std(router.try_clone().unwrap()).unwrap();
+        let config = "mcp_servers.comradex_agents={enabled=true}";
+        acknowledge(UnixStream::from_std(router).unwrap(), config)
+            .await
+            .unwrap();
+        sender.write_all(b"initialize\n").await.unwrap();
+        drop(sender);
+        assert_eq!(launch_overrides(&launcher).unwrap(), ["-c", config]);
+        let mut remaining = String::new();
+        launcher.read_to_string(&mut remaining).unwrap();
+        assert_eq!(remaining, "initialize\n");
+
+        let (launcher, mut router) = StdUnixStream::pair().unwrap();
+        std::io::Write::write_all(&mut router, &[ATTACH]).unwrap();
+        drop(router);
+        assert!(launch_overrides(&launcher).unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn serving_a_root_points_its_launcher_here_only_once_the_socket_is_ours() {

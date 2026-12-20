@@ -156,7 +156,9 @@ pub unsafe fn prepare_local_launch(
         return Ok(Some(router));
     }
     drop(router);
+    let overrides = crate::router_host::launch_overrides(&backend)?;
     let error = std::process::Command::new(codex)
+        .args(overrides)
         .args(args)
         .stdin(Stdio::from(OwnedFd::from(backend_input)))
         .stdout(Stdio::from(OwnedFd::from(backend)))
@@ -458,12 +460,22 @@ pub async fn run(
             .with_context(|| format!("Cannot open {}", path.display()))?;
         let _ = LOG.set(std::sync::Mutex::new(file));
     }
+    // For a forked local router, the private socket carries the launch reply
+    // before exec, then becomes Codex's ordinary stdio transport.
+    let launcher = codex_connection
+        .as_ref()
+        .map(|connection| {
+            connection.set_nonblocking(true)?;
+            tokio::net::UnixStream::from_std(connection.try_clone()?)
+        })
+        .transpose()?;
     run_connection(
         Connection {
             codex,
             args,
             claude_socket,
             codex_connection,
+            launcher,
             shutdown: CancellationToken::new(),
             launcher_pid: None,
             native_environment: None,
@@ -480,6 +492,7 @@ pub(crate) struct Connection<'a> {
     pub args: &'a [String],
     pub claude_socket: Option<PathBuf>,
     pub codex_connection: Option<std::os::unix::net::UnixStream>,
+    pub launcher: Option<tokio::net::UnixStream>,
     pub shutdown: CancellationToken,
     pub launcher_pid: Option<u32>,
     pub native_environment: Option<NativeEnvironment<'a>>,
@@ -505,6 +518,7 @@ where
         args,
         claude_socket,
         codex_connection,
+        launcher,
         shutdown,
         launcher_pid,
         native_environment,
@@ -579,6 +593,19 @@ where
         )
     };
 
+    // Remote-control clients create threads directly inside this app-server.
+    // They never send thread/start through the router's stdio connection.
+    let (calls, mut agent_calls) = mpsc::channel(64);
+    let server_bridge = claude_socket.as_ref().and_then(|_| {
+        crate::delegation::Bridge::bind(crate::delegation::SERVER_SCOPE.into(), calls.clone())
+            .and_then(|bridge| Ok((bridge.launch_config()?, bridge)))
+            .inspect_err(|error| note!("Remote delegation is unavailable: {error:#}"))
+            .ok()
+    });
+    let launch_config = server_bridge.as_ref().map(|(config, _)| config.as_str());
+    if let Some(launcher) = launcher {
+        crate::router_host::acknowledge(launcher, launch_config.unwrap_or("")).await?;
+    }
     let (codex_sender, codex_output) = mpsc::channel::<Value>(512);
     let (mut child, _codex_reader, _codex_writer) = if let Some(connection) = codex_connection {
         connection.set_nonblocking(true)?;
@@ -594,6 +621,9 @@ where
         (None, reader, writer)
     } else {
         let mut command = Command::new(codex);
+        if let Some(config) = launch_config {
+            command.arg("-c").arg(config);
+        }
         if let Some(environment) = native_environment {
             command.current_dir(environment.cwd);
             if let Some(path) = environment.path {
@@ -682,7 +712,6 @@ where
             Err(e) => note!("self-hosted provider configuration is unavailable: {e:#}"),
         }
     }
-    let (calls, mut agent_calls) = mpsc::channel(64);
     router.agents.calls = Some(calls);
     if let Some(socket) = &claude_socket {
         router.agents.registry =

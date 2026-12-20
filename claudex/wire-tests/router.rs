@@ -628,6 +628,17 @@ async fn one_daemon_serves_the_relay_facades_and_desktop_router() {
         daemon.id().map(|id| id as _)
     );
     let mut desktop = Desktop::connect_router(&facade, 0, codex, DEADLINE, true, &[]).await;
+    // The hosted launcher must pass the server fallback through the daemon
+    // handshake before it execs the native backend.
+    desktop
+        .ok(
+            "fake/remoteTurn",
+            json!({"parent":"hosted-remote",
+        "actions":[{"tool":"list_agents","arguments":{}}]}),
+        )
+        .await;
+    let replies = reports(&desktop.completed("hosted-remote").await);
+    assert_eq!(result(&replies[0])["agents"], json!([]));
     let pid = desktop._child.id().unwrap();
     let process = Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "comm="])
@@ -885,6 +896,96 @@ async fn failed_local_codex_exec_does_not_leave_the_router_running() {
     .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Cannot run"));
+}
+
+#[tokio::test]
+async fn remote_parent_delegates_to_all_harnesses_without_a_desktop_start() {
+    let facade = Facade::start_with_local_acp().await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    for (harness, model, expected) in [
+        ("codex", "gpt-fake-mini", "Codex: history"),
+        ("claude", "opus", "Echo: history"),
+        ("acp", "fake-a", "model=fake-a"),
+    ] {
+        let parent = format!("remote-{harness}");
+        desktop.ok("fake/remoteTurn", json!({
+            "parent":parent,"cwd":facade._state.path(),"sandbox":"danger-full-access",
+            "approvalPolicy":"never","approvalsReviewer":"user",
+            "actions":[
+                {"tool":"spawn_agent","arguments":{"harness":harness,"model":model,"message":"history"}},
+                {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10000}},
+                {"tool":"list_agents","arguments":{}}
+            ]
+        })).await;
+        let replies = reports(&desktop.completed(&parent).await);
+        let child = result(&replies[0]);
+        assert_eq!(child["parent_thread_id"], parent);
+        assert_eq!(child["harness"], harness);
+        let waited = result(&replies[1]);
+        assert_eq!(waited["status"], "completed", "{waited}");
+        assert!(
+            waited["report"].as_str().unwrap().contains(expected),
+            "{waited}"
+        );
+        assert_eq!(result(&replies[2])["agents"].as_array().unwrap().len(), 1);
+        let snapshot = desktop
+            .ok("thread/resume", json!({"threadId":child["agent_id"]}))
+            .await;
+        assert_eq!(snapshot["approvalPolicy"], "never");
+        assert_eq!(snapshot["sandbox"]["type"], "dangerFullAccess");
+        assert_eq!(snapshot["thread"]["parentThreadId"], parent);
+    }
+}
+
+#[tokio::test]
+async fn remote_delegation_requires_native_identity_current_turn_and_inherited_access() {
+    let facade = Facade::start_with_local_acp().await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    desktop
+        .ok(
+            "fake/remoteTurn",
+            json!({
+                "parent":"mobile","sandbox":"danger-full-access",
+                "actions":[{"tool":"list_agents","arguments":{}}]
+            }),
+        )
+        .await;
+    let first = reports(&desktop.completed("mobile").await);
+    assert_eq!(result(&first[0])["agents"], json!([]));
+    // The second turn must not reuse the first turn's full access.
+    desktop.ok("fake/remoteTurn",json!({
+        "parent":"mobile","sandbox":"workspace-write","actions":[
+            {"tool":"list_agents","arguments":{},"meta":{}},
+            {"tool":"list_agents","arguments":{},"meta":{"threadId":"mobile",
+                "x-codex-turn-metadata":{"thread_id":"another","turn_id":"remote-turn-mobile"}}},
+            {"tool":"list_agents","arguments":{},"meta":{"threadId":"mobile",
+                "x-codex-turn-metadata":{"thread_id":"mobile","turn_id":"stale"}}},
+            {"tool":"spawn_agent","arguments":{"harness":"acp","model":"fake-a","message":"task"}},
+            {"tool":"list_agents","arguments":{}}
+        ]
+    })).await;
+    let replies = reports(&desktop.completed("mobile").await);
+    for (reply, error) in
+        replies
+            .iter()
+            .zip(["identity", "identity", "active parent turn", "full-access"])
+    {
+        assert_eq!(reply["isError"], true, "{reply}");
+        assert!(
+            reply["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(error),
+            "{reply}"
+        );
+    }
+    assert_eq!(result(&replies[4])["agents"], json!([]));
+    desktop.ok("fake/remoteTurn",json!({
+        "parent":"native-child","source":{"subAgent":{"thread_spawn":{"parent_thread_id":"mobile"}}},
+        "actions":[{"tool":"list_agents","arguments":{}}]
+    })).await;
+    let replies = reports(&desktop.completed("native-child").await);
+    assert_eq!(replies[0]["isError"], true);
 }
 
 #[tokio::test]

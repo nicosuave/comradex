@@ -1369,9 +1369,10 @@ impl Server {
                 // Accept only exact router-owned catalogs from prior versions
                 // (pre-Persistent effort or the legacy claudex_agents name).
                 // Never take over a caller-defined namespace.
-                let legacy = crate::dynamic_tools::parse(&json!([
-                    crate::delegation::dynamic_spec_for(crate::delegation::LEGACY_NAMESPACE)
-                ]))?;
+                let legacy =
+                    crate::dynamic_tools::parse(&json!([crate::delegation::dynamic_spec_for(
+                        crate::delegation::LEGACY_NAMESPACE
+                    )]))?;
                 let mut previous_versions = vec![json!(expected), json!(legacy)];
                 let pre_persistent: Vec<Value> = previous_versions
                     .iter()
@@ -4969,8 +4970,7 @@ impl Server {
         if request["server_name"] == "codex_desktop"
             && rpc["method"] == "tools/call"
             && self.acp()
-            && let Some(runtime) = self
-                .active[id]
+            && let Some(runtime) = self.active[id]
                 .plugins
                 .as_ref()
                 .filter(|runtime| !runtime.tools.is_empty())
@@ -5209,7 +5209,11 @@ impl Server {
         // Local read-only Codex plugin schema search on ACP mirrors MCP tools/list
         // and never executes an external plugin call.
         if self.acp()
-            && tool == format!("mcp__codex_desktop__{}", crate::plugin_runtime::ACP_SEARCH_TOOL)
+            && tool
+                == format!(
+                    "mcp__codex_desktop__{}",
+                    crate::plugin_runtime::ACP_SEARCH_TOOL
+                )
             && self.active[id]
                 .plugins
                 .as_ref()
@@ -6298,9 +6302,10 @@ async fn run_backend(turn: BackendTurn) {
             options.append_system_prompt.as_deref().unwrap_or("")
         ));
     } else if config.protocol == BackendProtocol::Acp
-        && options.dynamic_tools.iter().any(|tool| {
-            tool["name"] == format!("{}__spawn_agent", crate::delegation::NAMESPACE)
-        })
+        && options
+            .dynamic_tools
+            .iter()
+            .any(|tool| tool["name"] == format!("{}__spawn_agent", crate::delegation::NAMESPACE))
     {
         options.append_system_prompt = Some(format!(
             "{}\nThis session runs in Codex Desktop through the Comradex router. Native internal subagents (such as invoke_subagent or swarm) do not appear as Codex Desktop child threads and cannot target Codex or Claude models. When the user asks to spawn a subagent or delegate work, prefer the codex_desktop `comradex_agents` tools (`comradex_agents__spawn_agent`, `comradex_agents__wait_agent`, `comradex_agents__list_agents`, `comradex_agents__send_message`, `comradex_agents__followup_task`, `comradex_agents__interrupt_agent`) with harness `codex`, `claude`, or `acp`. Each spawned agent becomes a visible Codex child thread; call `comradex_agents__wait_agent` to collect its result instead of shelling out to another CLI.\n",
