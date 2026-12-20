@@ -83,6 +83,7 @@ pub struct SessionOptions {
     pub permission_mode: String,
     pub system_prompt: Option<String>,
     pub append_system_prompt: Option<String>,
+    pub system_prompt_snapshot: bool,
     pub effort: Option<String>,
     pub output_schema: Option<Value>,
     pub ephemeral: bool,
@@ -186,11 +187,16 @@ fn prepare_launch(config: &BackendConfig, options: &SessionOptions) -> Result<Pr
         "--replay-user-messages",
         "--permission-prompt-tool",
         "stdio",
-        // Desktop instructions and plugin catalogs can change between turns.
-        // Claude's default snapshot otherwise ignores new launch instructions
-        // on resume, even though the transcript is resumed correctly.
+        // Keep Claude's system prompt snapshot enabled by default so the system
+        // prefix stays frozen across turns and resumes for prompt caching. Only
+        // disable it when a resumed or forked session explicitly overrides its
+        // base or developer instructions.
         "--system-prompt-snapshot",
-        "off",
+        if options.system_prompt_snapshot {
+            "on"
+        } else {
+            "off"
+        },
     ]);
     if let Some(settings) = settings {
         cmd.arg(format!("--settings={settings}"));
@@ -958,6 +964,24 @@ impl ClaudeBackend {
         .map(|_| ())
     }
 
+    pub async fn set_fast_mode(&self, fast_mode: bool) -> Result<()> {
+        self.control(
+            json!({"subtype":"apply_flag_settings","settings":{"fastMode":fast_mode}}),
+            Duration::from_secs(10),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn set_permission_mode(&self, mode: &str) -> Result<()> {
+        self.control(
+            json!({"subtype":"set_permission_mode","mode":mode}),
+            Duration::from_secs(10),
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// Ask Claude Code for the active model's raw context window without
     /// running a model turn.
     pub async fn context_window(&self) -> Result<u64> {
@@ -1193,6 +1217,20 @@ impl Backend {
         }
     }
 
+    pub async fn set_fast_mode(&self, fast_mode: bool) -> Result<()> {
+        match self {
+            Self::Claude(backend) => backend.set_fast_mode(fast_mode).await,
+            Self::Acp(_) => Ok(()),
+        }
+    }
+
+    pub async fn set_permission_mode(&self, mode: &str) -> Result<()> {
+        match self {
+            Self::Claude(backend) => backend.set_permission_mode(mode).await,
+            Self::Acp(_) => Ok(()),
+        }
+    }
+
     pub async fn context_window(&self) -> Result<Option<u64>> {
         match self {
             Self::Claude(backend) => backend.context_window().await.map(Some),
@@ -1292,6 +1330,7 @@ mod tests {
             permission_mode: "default".into(),
             system_prompt: None,
             append_system_prompt: None,
+            system_prompt_snapshot: true,
             effort: None,
             output_schema: None,
             ephemeral: true,

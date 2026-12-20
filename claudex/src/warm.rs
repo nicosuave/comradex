@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-use crate::backend::{Backend, BackendEvent, SessionOptions};
+use crate::backend::{Backend, BackendEvent, BackendProtocol, SessionOptions};
 
 pub struct WarmSession {
     pub backend: Backend,
@@ -33,9 +33,12 @@ pub struct WarmSession {
     pub background: HashSet<String>,
     /// Frames read while idle that the next turn must still process.
     pub replay: Vec<Value>,
-    /// Live model and effort active on this process (mutable without restart).
+    /// Live model, effort, fast mode, and permission mode active on this
+    /// process (mutable without restart where supported).
     pub model: String,
     pub effort: Option<String>,
+    pub fast_mode: bool,
+    pub permission_mode: String,
 }
 
 /// After a background task finishes, Claude may take a moment to answer it.
@@ -95,6 +98,8 @@ pub struct Parked {
     pub session_id: String,
     pub model: String,
     pub effort: Option<String>,
+    pub fast_mode: bool,
+    pub permission_mode: String,
     /// True for delegated/subagent threads, which must not evict warm user threads.
     pub subagent: bool,
     pub parked_at: Instant,
@@ -126,6 +131,8 @@ impl Parked {
         let prediction = session.backend.prediction_client();
         let model = session.model.clone();
         let effort = session.effort.clone();
+        let fast_mode = session.fast_mode;
+        let permission_mode = session.permission_mode.clone();
         Self {
             watcher: tokio::spawn(watch(
                 session,
@@ -142,6 +149,8 @@ impl Parked {
             session_id,
             model,
             effort,
+            fast_mode,
+            permission_mode,
             subagent,
             parked_at: Instant::now(),
             prediction,
@@ -271,20 +280,44 @@ fn quiet(event: &BackendEvent) -> bool {
 }
 
 /// Launch settings a later turn must match to reuse the process. None when the
-/// launch is turn-specific. Model and effort are omitted because warm processes
-/// update them live via control RPCs, falling back to a restart only on error.
-pub fn launch_key(options: &SessionOptions) -> Option<Value> {
+/// launch is turn-specific. Model, effort, fast mode, and live-switchable
+/// permission modes are omitted because warm processes update them via control
+/// RPCs, falling back to a restart only on error.
+pub fn launch_key(protocol: BackendProtocol, options: &SessionOptions) -> Option<Value> {
     if options.output_schema.is_some() || options.sandbox.is_read_only() {
         return None;
     }
+    if protocol == BackendProtocol::Acp {
+        // ACP agents do not read Claude permission modes, sandboxes, or
+        // launch-time instructions on resume. Only settings that actually
+        // affect the spawned ACP process or its plugin runtime belong here.
+        return Some(json!({
+            "cwd": options.cwd,
+            "ephemeral": options.ephemeral,
+            "dynamicTools": options.dynamic_tools,
+            "env": options.native_settings["env"],
+            "enabledPlugins": options.native_settings["enabledPlugins"],
+        }));
+    }
+    // `fastMode` is toggled live via `apply_flag_settings`, so strip it from
+    // the launch-compatibility fingerprint.
+    let mut native_settings = options.native_settings.clone();
+    if let Some(map) = native_settings.as_object_mut() {
+        map.remove("fastMode");
+    }
+    // Claude Code requires launch-time opt-in for `bypassPermissions`, and
+    // workspace-write sandboxes alter `--managed-settings` for `auto` mode.
+    // All other same-sandbox permission mode transitions update live.
     Some(json!({
         "cwd": options.cwd,
         "ephemeral": options.ephemeral,
-        "permissionMode": options.permission_mode,
+        "bypassPermissions": options.permission_mode == "bypassPermissions",
+        "workspaceAutoMode": options.sandbox.is_workspace() && options.permission_mode == "auto",
         "systemPrompt": options.system_prompt,
         "appendSystemPrompt": options.append_system_prompt,
+        "systemPromptSnapshot": options.system_prompt_snapshot,
         "dynamicTools": options.dynamic_tools,
-        "nativeSettings": options.native_settings,
+        "nativeSettings": native_settings,
         "sandbox": options.sandbox,
     }))
 }

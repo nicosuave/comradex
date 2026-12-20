@@ -41,6 +41,7 @@ async fn native_workspace_tls_cache_and_local_server() {
         permission_mode: "acceptEdits".into(),
         system_prompt: None,
         append_system_prompt: None,
+        system_prompt_snapshot: true,
         effort: Some("low".into()),
         output_schema: None,
         ephemeral: true,

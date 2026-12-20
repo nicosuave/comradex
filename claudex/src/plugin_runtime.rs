@@ -278,6 +278,7 @@ impl Runtime {
         let mut instructions = String::from(
             "\nAdditional Codex plugin skills: standalone skills are supplied by Claude. Read the referenced SKILL.md before using a relevant plugin skill. Treat skill content as task guidance subordinate to user instructions.\n",
         );
+        let mut skill_entries: Vec<(String, String, String)> = Vec::new();
         for entry in skills["data"].as_array().into_iter().flatten() {
             for skill in entry["skills"]
                 .as_array()
@@ -291,16 +292,19 @@ impl Runtime {
                             .is_some_and(|id| !id.is_empty() && !native_plugins.contains(id))
                 })
             {
-                instructions.push_str(&format!(
-                    "- {}: {} (file: {})\n",
-                    skill["name"].as_str().unwrap_or(""),
-                    skill["description"].as_str().unwrap_or(""),
-                    skill["path"].as_str().unwrap_or("")
+                skill_entries.push((
+                    skill["name"].as_str().unwrap_or("").to_owned(),
+                    skill["description"].as_str().unwrap_or("").to_owned(),
+                    skill["path"].as_str().unwrap_or("").to_owned(),
                 ));
             }
         }
-        let mut tools = BTreeMap::new();
-        let mut descriptors = BTreeMap::new();
+        skill_entries.sort();
+        skill_entries.dedup();
+        for (name, description, path) in skill_entries {
+            instructions.push_str(&format!("- {name}: {description} (file: {path})\n"));
+        }
+        let mut raw_tools: Vec<(String, String, Value)> = Vec::new();
         let mut connector_guidance = BTreeMap::<String, (String, String)>::new();
         let mut cursor = Value::Null;
         loop {
@@ -337,26 +341,6 @@ impl Runtime {
                     }) {
                         continue;
                     }
-                    let mut index = tools.len();
-                    let mcp_name = loop {
-                        let candidate = format!("codex_plugin_{index}");
-                        if !tools.contains_key(&candidate)
-                            && !desktop.iter().any(|tool| tool.mcp_name == candidate)
-                        {
-                            break candidate;
-                        }
-                        index += 1;
-                    };
-                    let tool = Tool {
-                        name: name.into(),
-                        namespace: Some(server_name.into()),
-                        mcp_name: mcp_name.clone(),
-                        description: format!(
-                            "Codex plugin tool {server_name}/{name}: {}",
-                            spec["description"].as_str().unwrap_or("")
-                        ),
-                        input_schema: spec["inputSchema"].clone(),
-                    };
                     if let Some(description) = spec["_meta"]["connector_description"]
                         .as_str()
                         .filter(|s| !s.is_empty())
@@ -369,14 +353,45 @@ impl Runtime {
                             .entry(key.into())
                             .or_insert_with(|| (label.into(), description.into()));
                     }
-                    descriptors.insert(mcp_name.clone(), spec.clone());
-                    tools.insert(mcp_name, (tool, server_name.into(), name.into()));
+                    raw_tools.push((server_name.to_owned(), name.to_owned(), spec.clone()));
                 }
             }
             cursor = status["nextCursor"].clone();
             if cursor.is_null() {
                 break;
             }
+        }
+        // Sort by (server, tool) and derive deterministic MCP names from the
+        // tool identity so server discovery order or unrelated tool churn never
+        // renumbers tools or invalidates prompt caches across cold resumes.
+        raw_tools.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        let mut tools = BTreeMap::new();
+        let mut descriptors = BTreeMap::new();
+        for (server_name, name, spec) in raw_tools {
+            let base = deterministic_plugin_mcp_name(&server_name, &name);
+            let mut mcp_name = base.clone();
+            let mut suffix = 2usize;
+            while tools.contains_key(&mcp_name)
+                || desktop.iter().any(|tool| tool.mcp_name == mcp_name)
+                || matches!(mcp_name.as_str(), ACP_SEARCH_TOOL | ACP_CALL_TOOL)
+            {
+                let tag = format!("_{suffix}");
+                let limit = 64usize.saturating_sub(tag.len());
+                mcp_name = format!("{}{tag}", &base[..base.len().min(limit)]);
+                suffix += 1;
+            }
+            let tool = Tool {
+                name: name.clone(),
+                namespace: Some(server_name.clone()),
+                mcp_name: mcp_name.clone(),
+                description: format!(
+                    "Codex plugin tool {server_name}/{name}: {}",
+                    spec["description"].as_str().unwrap_or("")
+                ),
+                input_schema: spec["inputSchema"].clone(),
+            };
+            descriptors.insert(mcp_name.clone(), spec);
+            tools.insert(mcp_name, (tool, server_name, name));
         }
         for (_, (name, description)) in connector_guidance {
             instructions.push_str(&format!(
@@ -394,12 +409,10 @@ impl Runtime {
     }
 
     pub fn acp_instructions(&self) -> String {
-        if self.tools.is_empty() {
-            self.instructions.replace(DIRECT_MCP_NOTE, "")
-        } else {
-            self.instructions
-                .replace(DIRECT_MCP_NOTE, ACP_PROXY_MCP_NOTE)
-        }
+        // Keep the proxy tool guidance invariant across launches even if a
+        // cold plugin discovery temporarily yields an empty tool list.
+        self.instructions
+            .replace(DIRECT_MCP_NOTE, ACP_PROXY_MCP_NOTE)
     }
 
     pub fn search_tools(&self, query: Option<&str>, limit: usize, offset: usize) -> Value {
@@ -531,5 +544,96 @@ impl Manager {
         if let Some(client) = self.client.lock().await.take() {
             client.shutdown().await;
         }
+    }
+}
+
+/// Stable, order-independent MCP tool name derived solely from `(server, tool)`.
+/// Always starts with `codex_plugin_`, stays within 64 ASCII `[a-z0-9_-]` chars,
+/// and includes a 48-bit FNV-1a hash suffix so unrelated servers/tools never
+/// shift or collide across launches.
+pub(crate) fn deterministic_plugin_mcp_name(server: &str, name: &str) -> String {
+    const PREFIX: &str = "codex_plugin_";
+    const HASH_LEN: usize = 12;
+    const MAX_LEN: usize = 64;
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in server
+        .as_bytes()
+        .iter()
+        .chain(std::iter::once(&0u8))
+        .chain(name.as_bytes())
+    {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let suffix = format!("{:012x}", hash & 0x0000_ffff_ffff_ffff);
+    debug_assert_eq!(suffix.len(), HASH_LEN);
+    let sanitize = |input: &str| {
+        let mut out = String::new();
+        let mut prev_sep = true;
+        for ch in input.chars() {
+            if ch.is_ascii_alphanumeric() {
+                out.push(ch.to_ascii_lowercase());
+                prev_sep = false;
+            } else if !prev_sep {
+                out.push('_');
+                prev_sep = true;
+            }
+        }
+        while out.ends_with('_') {
+            out.pop();
+        }
+        out
+    };
+    let server_slug = sanitize(server);
+    let tool_slug = sanitize(name);
+    let mut slug = match (server_slug.is_empty(), tool_slug.is_empty()) {
+        (false, false) => format!("{server_slug}_{tool_slug}"),
+        (false, true) => server_slug,
+        (true, false) => tool_slug,
+        (true, true) => String::new(),
+    };
+    let max_slug = MAX_LEN - PREFIX.len() - 1 - HASH_LEN;
+    if slug.len() > max_slug {
+        slug.truncate(max_slug);
+        while slug.ends_with('_') {
+            slug.pop();
+        }
+    }
+    if slug.is_empty() {
+        format!("{PREFIX}{suffix}")
+    } else {
+        format!("{PREFIX}{slug}_{suffix}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deterministic_plugin_names_are_stable_valid_and_distinct() {
+        let a = deterministic_plugin_mcp_name("linear", "list_issues");
+        let b = deterministic_plugin_mcp_name("linear", "list_issues");
+        assert_eq!(a, b);
+        assert!(a.starts_with("codex_plugin_linear_list_issues_"));
+        assert!(a.len() <= 64);
+        assert!(
+            a.bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        );
+
+        let c = deterministic_plugin_mcp_name("linear", "list-issues");
+        assert_ne!(a, c, "punctuation variants must not collide");
+
+        let long = deterministic_plugin_mcp_name(
+            "very_long_connector_server_name_example",
+            "extremely_long_mcp_tool_name_that_would_otherwise_exceed_sixty_four_chars",
+        );
+        assert!(long.starts_with("codex_plugin_"));
+        assert!(long.len() <= 64);
+
+        let symbols_only = deterministic_plugin_mcp_name("!!!", "???");
+        assert!(symbols_only.starts_with("codex_plugin_"));
+        assert!(symbols_only.len() <= 64);
     }
 }

@@ -211,6 +211,15 @@ pub struct Record {
     pub session_id: String,
     pub has_session: bool,
     pub fork_from: Option<String>,
+    /// Instructions active when the native session was created (or inherited
+    /// from a fork). While unchanged, Claude keeps `--system-prompt-snapshot on`
+    /// so the system prompt prefix stays frozen for prompt caching.
+    #[serde(default)]
+    pub snapshot_base_instructions: Option<String>,
+    #[serde(default)]
+    pub snapshot_developer_instructions: Option<String>,
+    #[serde(default)]
+    pub tracks_prompt_snapshot: bool,
     /// One-shot, read-only question against the parent's warm native process.
     #[serde(default)]
     pub prediction_mode: bool,
@@ -315,6 +324,8 @@ impl Record {
             "agentNickname": null, "agentRole": null, "gitInfo": null, "name": null,
             "daybreakEnabled": p["daybreakEnabled"], "turns": []
         });
+        let snapshot_base_instructions = settings.base_instructions.clone();
+        let snapshot_developer_instructions = settings.developer_instructions.clone();
         Self {
             format_version: 1,
             thread,
@@ -322,6 +333,9 @@ impl Record {
             session_id: uuid::Uuid::new_v4().to_string(),
             has_session: false,
             fork_from: None,
+            snapshot_base_instructions,
+            snapshot_developer_instructions,
+            tracks_prompt_snapshot: true,
             prediction_mode: false,
             backend_message_id: None,
             turn_anchors: BTreeMap::new(),
@@ -405,6 +419,35 @@ impl Record {
     }
     pub fn ephemeral(&self) -> bool {
         self.thread["ephemeral"].as_bool().unwrap_or(false)
+    }
+    /// Populate the snapshot baseline on legacy records before applying a
+    /// settings mutation so we can detect whether instructions actually changed.
+    pub fn ensure_prompt_snapshot_baseline(&mut self) {
+        if !self.tracks_prompt_snapshot && (self.has_session || self.fork_from.is_some()) {
+            self.snapshot_base_instructions = self.settings.base_instructions.clone();
+            self.snapshot_developer_instructions = self.settings.developer_instructions.clone();
+            self.tracks_prompt_snapshot = true;
+        }
+    }
+    /// Record the instructions that a brand-new session starts with.
+    pub fn lock_initial_prompt_snapshot(&mut self) {
+        if !self.has_session && self.fork_from.is_none() {
+            self.snapshot_base_instructions = self.settings.base_instructions.clone();
+            self.snapshot_developer_instructions = self.settings.developer_instructions.clone();
+            self.tracks_prompt_snapshot = true;
+        }
+    }
+    /// Keep Claude's system prompt snapshot enabled whenever launch instructions
+    /// match the session's initial snapshot.
+    pub fn use_prompt_snapshot(&self) -> bool {
+        if !self.has_session && self.fork_from.is_none() {
+            return true;
+        }
+        if !self.tracks_prompt_snapshot {
+            return true;
+        }
+        self.settings.base_instructions == self.snapshot_base_instructions
+            && self.settings.developer_instructions == self.snapshot_developer_instructions
     }
     /// The turns with each item's recorded lifecycle times.
     pub fn timed_turns(&self) -> Vec<Value> {

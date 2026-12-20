@@ -132,8 +132,14 @@ impl std::error::Error for RpcFailure {}
 
 enum Incoming {
     Message(Value),
-    PromptFinished(Result<Value, RpcFailure>),
-    Closed { success: bool, message: String },
+    PromptFinished {
+        id: i64,
+        result: Result<Value, RpcFailure>,
+    },
+    Closed {
+        success: bool,
+        message: String,
+    },
 }
 
 /// The client side of one agent's JSON-RPC stream.
@@ -212,6 +218,40 @@ impl Agent {
     fn session_capability(&self, name: &str) -> bool {
         self.capabilities["sessionCapabilities"][name].is_object()
     }
+
+    /// Whether this ACP agent treats a concurrent `session/prompt` sent while
+    /// a prompt is already in flight as a mid-turn steer (rather than requiring
+    /// sequential queueing after `end_turn`).
+    ///
+    /// Matches Antigravity ACP Server (`agy acp`) >= 1.5.0 (same version gate
+    /// used by T3 Code's `antigravitySteersWithPrompt`) or an explicit
+    /// `promptCapabilities.concurrentSteer` advertisement.
+    fn supports_concurrent_prompt_steer(&self) -> bool {
+        if self.capabilities["promptCapabilities"]["concurrentSteer"] == true {
+            return true;
+        }
+        let is_antigravity = self.capabilities["_meta"]["antigravity"].is_object()
+            || self.info["name"]
+                .as_str()
+                .is_some_and(|name| name.to_ascii_lowercase().contains("antigravity"));
+        is_antigravity
+            && self.info["version"]
+                .as_str()
+                .and_then(parse_semver_prefix)
+                .is_some_and(|version| version >= (1, 5, 0))
+    }
+}
+
+/// Parse leading `major.minor[.patch]` integers from a version string such as
+/// `"1.6.1"` or `"1.5.0-rc.1"`.
+fn parse_semver_prefix(version: &str) -> Option<(u64, u64, u64)> {
+    let core = version.trim().trim_start_matches('v');
+    let core = core.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().map_or(Some(0), |part| part.parse().ok())?;
+    Some((major, minor, patch))
 }
 
 enum CommandInput {
@@ -286,11 +326,11 @@ impl AcpBackend {
         });
         let cancel = CancellationToken::new();
         let alive = Arc::new(AtomicBool::new(true));
-        let prompt_id = Arc::new(AtomicI64::new(-1));
+        let in_flight_prompts: Arc<Mutex<HashSet<i64>>> = Arc::default();
         let (incoming_tx, mut incoming) = mpsc::unbounded_channel();
         let reader = {
             let pending = connection.pending.clone();
-            let prompt_id = prompt_id.clone();
+            let in_flight_prompts = in_flight_prompts.clone();
             let cancel = cancel.clone();
             let alive = alive.clone();
             tokio::spawn(async move {
@@ -346,11 +386,11 @@ impl AcpBackend {
                                 }),
                                 None => Ok(value["result"].clone()),
                             };
-                            if prompt_id
-                                .compare_exchange(id, -1, Ordering::AcqRel, Ordering::Acquire)
-                                .is_ok()
-                            {
-                                if incoming_tx.send(Incoming::PromptFinished(result)).is_err() {
+                            if in_flight_prompts.lock().unwrap().remove(&id) {
+                                if incoming_tx
+                                    .send(Incoming::PromptFinished { id, result })
+                                    .is_err()
+                                {
                                     return Ok(());
                                 }
                             } else if let Some(sender) = pending.lock().unwrap().remove(&id) {
@@ -475,12 +515,15 @@ impl AcpBackend {
             events: events_tx,
             cancel: cancel.clone(),
             prompt_capabilities: backend.agent.capabilities["promptCapabilities"].clone(),
+            steers_with_prompt: backend.agent.supports_concurrent_prompt_steer(),
             instructions: session.instructions,
             queue: VecDeque::new(),
-            running: false,
             woken: false,
             woken_idle_deadline: None,
-            prompt_id,
+            in_flight_prompts,
+            active_prompts: HashSet::new(),
+            prompt_activity: false,
+            deferred_error: None,
             cancelled: false,
             permissions: HashMap::new(),
             mcp_routes: HashMap::new(),
@@ -985,18 +1028,29 @@ struct Driver {
     events: mpsc::Sender<BackendEvent>,
     cancel: CancellationToken,
     prompt_capabilities: Value,
+    /// True when this agent steers an active turn via a concurrent `session/prompt`.
+    steers_with_prompt: bool,
     instructions: Option<String>,
-    /// Steering input received while a prompt or reactive wakeup runs, sent next.
+    /// Steering input waiting either for the initial prompt's first activity
+    /// (for concurrent steering) or for `end_turn` (for sequential fallback).
     queue: VecDeque<Value>,
-    /// Whether a session/prompt request is in flight; its result arrives on `incoming`.
-    running: bool,
     /// Whether the agent woke up on its own without an in-flight session/prompt.
     woken: bool,
     /// When a woken turn with no active tools, approvals, or MCP calls settles.
     woken_idle_deadline: Option<tokio::time::Instant>,
-    /// JSON-RPC id of the in-flight `session/prompt`, shared with the stdout reader
-    /// so prompt completion stays strictly ordered with `session/update` frames.
-    prompt_id: Arc<AtomicI64>,
+    /// JSON-RPC ids of all in-flight `session/prompt` requests, shared with the
+    /// stdout reader so prompt completions stay strictly ordered with
+    /// `session/update` frames and concurrent steer prompts are never orphaned.
+    in_flight_prompts: Arc<Mutex<HashSet<i64>>>,
+    /// Driver-local mirror of `in_flight_prompts` (prompts dispatched and not
+    /// yet observed via `Incoming::PromptFinished`).
+    active_prompts: HashSet<i64>,
+    /// True once the agent has emitted its first activity for the current
+    /// prompt batch, ensuring concurrent steers never overtake the opening prompt.
+    prompt_activity: bool,
+    /// Error recorded from one prompt while another concurrent prompt is still
+    /// settling, reported once when the turn completes.
+    deferred_error: Option<String>,
     cancelled: bool,
     permissions: HashMap<String, PermissionRequest>,
     mcp_routes: HashMap<String, (mpsc::Sender<Value>, Value)>,
@@ -1057,6 +1111,27 @@ impl TurnUsage {
 }
 
 impl Driver {
+    fn is_running(&self) -> bool {
+        !self.active_prompts.is_empty()
+    }
+
+    fn can_steer_now(&self) -> bool {
+        self.steers_with_prompt
+            && self.is_running()
+            && self.prompt_activity
+            && !self.cancelled
+            && self.permissions.is_empty()
+    }
+
+    async fn flush_concurrent_steers(&mut self) -> Result<()> {
+        while self.can_steer_now()
+            && let Some(next) = self.queue.pop_front()
+        {
+            self.start_prompt(next).await?;
+        }
+        Ok(())
+    }
+
     fn record_usage(&mut self, usage: &Value) {
         if let Some(usage) = TurnUsage::from_acp(usage) {
             self.turn_usage
@@ -1066,7 +1141,7 @@ impl Driver {
     }
     fn arm_woken_deadline(&mut self, delay: Duration) {
         if self.woken
-            && !self.running
+            && !self.is_running()
             && self.active_tools.is_empty()
             && self.permissions.is_empty()
             && self.mcp_routes.is_empty()
@@ -1080,7 +1155,7 @@ impl Driver {
     async fn finish_woken(&mut self) -> Result<()> {
         self.woken_idle_deadline = None;
         if !self.woken
-            || self.running
+            || self.is_running()
             || !self.active_tools.is_empty()
             || !self.permissions.is_empty()
             || !self.mcp_routes.is_empty()
@@ -1110,9 +1185,8 @@ impl Driver {
                 _ = self.cancel.cancelled() => return,
                 message = incoming.recv() => match message {
                     Some(Incoming::Message(message)) => self.agent_message(message).await.map(|_| true),
-                    Some(Incoming::PromptFinished(done)) => {
-                        self.running = false;
-                        self.prompt_finished(done).await
+                    Some(Incoming::PromptFinished { id, result }) => {
+                        self.prompt_finished(id, result).await
                     }
                     Some(Incoming::Closed { success, message }) => {
                         self.emit_exited(success, message).await;
@@ -1228,9 +1302,16 @@ impl Driver {
     async fn frame(&mut self, frame: Value) -> Result<()> {
         match frame["type"].as_str() {
             Some("user") => {
-                if self.running || self.woken {
+                if self.woken {
                     self.queue.push_back(frame);
                     Ok(())
+                } else if self.is_running() {
+                    if self.can_steer_now() && self.queue.is_empty() {
+                        self.start_prompt(frame).await
+                    } else {
+                        self.queue.push_back(frame);
+                        Ok(())
+                    }
                 } else {
                     self.start_prompt(frame).await
                 }
@@ -1262,10 +1343,20 @@ impl Driver {
     }
 
     async fn start_prompt(&mut self, frame: Value) -> Result<()> {
+        let was_running = self.is_running();
         let mut prompt =
             match prompt_content(&frame["message"]["content"], &self.prompt_capabilities) {
                 Ok(prompt) => prompt,
                 Err(error) => {
+                    if was_running {
+                        // Acknowledge consumption so RunState does not stall
+                        // waiting for this input while the prior prompt settles.
+                        self.emit(json!({"type":"user","isReplay":true,"uuid":frame["uuid"],
+                            "parent_tool_use_id":null,"message":{"role":"user","content":[]}}))
+                            .await?;
+                        self.deferred_error.get_or_insert(error);
+                        return Ok(());
+                    }
                     self.queue.clear();
                     self.active_tools.clear();
                     self.woken = false;
@@ -1290,13 +1381,18 @@ impl Driver {
             .await?;
         let id = self.connection.next_id.fetch_add(1, Ordering::Relaxed);
         let params = json!({"sessionId":self.session_id,"prompt":prompt});
-        self.prompt_id.store(id, Ordering::Release);
+        self.in_flight_prompts.lock().unwrap().insert(id);
         if let Err(error) = self
             .connection
             .write(json!({"id":id,"method":"session/prompt","params":params}))
             .await
         {
-            self.prompt_id.store(-1, Ordering::Release);
+            self.in_flight_prompts.lock().unwrap().remove(&id);
+            let message = format!("ACP session/prompt failed: {error:#}");
+            if was_running {
+                self.deferred_error.get_or_insert(message);
+                return Ok(());
+            }
             self.queue.clear();
             self.active_tools.clear();
             self.woken = false;
@@ -1306,24 +1402,40 @@ impl Driver {
             return self
                 .emit(result_frame(
                     interrupted,
-                    Some(&format!("ACP session/prompt failed: {error:#}")),
+                    Some(&message),
                     usage,
                     self.context_window,
                 ))
                 .await;
         }
-        self.running = true;
+        self.active_prompts.insert(id);
+        if !was_running {
+            self.prompt_activity = false;
+        }
         self.woken = false;
         self.woken_idle_deadline = None;
         Ok(())
     }
 
-    async fn prompt_finished(&mut self, done: Result<Value, RpcFailure>) -> Result<bool> {
+    async fn prompt_finished(&mut self, id: i64, done: Result<Value, RpcFailure>) -> Result<bool> {
+        self.active_prompts.remove(&id);
         match done {
             Ok(response) => {
                 self.record_usage(&response["usage"]);
                 let stop = response["stopReason"].as_str().unwrap_or("end_turn");
-                if stop == "end_turn"
+                if self.is_running() {
+                    // A concurrent steer prompt is still carrying this turn.
+                    // Wait until the last in-flight prompt returns before
+                    // emitting the terminal result frame.
+                    if !matches!(stop, "end_turn" | "cancelled") {
+                        self.deferred_error
+                            .get_or_insert_with(|| format!("The agent stopped: {stop}"));
+                    }
+                    return Ok(true);
+                }
+                self.prompt_activity = false;
+                if self.deferred_error.is_none()
+                    && stop == "end_turn"
                     && !self.cancelled
                     && let Some(next) = self.queue.pop_front()
                 {
@@ -1334,7 +1446,7 @@ impl Driver {
                 self.active_tools.clear();
                 self.woken = false;
                 self.woken_idle_deadline = None;
-                let error = match stop {
+                let error = self.deferred_error.take().or_else(|| match stop {
                     "end_turn" => None,
                     "cancelled" => Some("The agent cancelled the turn".to_owned()),
                     "max_tokens" => Some("The agent stopped at its maximum token limit".to_owned()),
@@ -1343,7 +1455,7 @@ impl Driver {
                     }
                     "refusal" => Some("The agent refused to continue".to_owned()),
                     other => Some(format!("The agent stopped: {other}")),
-                };
+                });
                 let interrupted = self.cancelled || stop == "cancelled";
                 self.cancelled = false;
                 let mut result = result_frame(
@@ -1356,15 +1468,22 @@ impl Driver {
                 self.emit(result).await?;
             }
             Err(error) => {
+                let message = format!("ACP session/prompt failed: {error}");
+                if self.is_running() {
+                    self.deferred_error.get_or_insert(message);
+                    return Ok(true);
+                }
+                self.prompt_activity = false;
                 self.queue.clear();
                 self.active_tools.clear();
                 self.woken = false;
                 self.woken_idle_deadline = None;
                 let interrupted = std::mem::take(&mut self.cancelled);
                 let usage = self.turn_usage.take();
+                let final_error = self.deferred_error.take().unwrap_or(message);
                 self.emit(result_frame(
                     interrupted,
-                    Some(&format!("ACP session/prompt failed: {error}")),
+                    Some(&final_error),
                     usage,
                     self.context_window,
                 ))
@@ -1384,7 +1503,7 @@ impl Driver {
                 .respond(&request.id, json!({"outcome":{"outcome":"cancelled"}}))
                 .await;
         }
-        if !self.running {
+        if !self.is_running() {
             let was_woken = std::mem::take(&mut self.woken);
             self.active_tools.clear();
             let usage = self.turn_usage.take();
@@ -1449,6 +1568,7 @@ impl Driver {
                     self.arm_woken_deadline(WOKEN_SETTLE_AFTER_ACTIVITY);
                     self.emit(json!({"type":"control_cancel_request","request_id":key}))
                         .await?;
+                    self.flush_concurrent_steers().await?;
                 }
                 Ok(())
             }
@@ -1460,7 +1580,14 @@ impl Driver {
         let kind = update["sessionUpdate"].as_str().map(str::to_owned);
         match kind.as_deref() {
             // Echoes of the client's own prompt; the facade records input itself.
-            Some("user_message_chunk") | None => return Ok(()),
+            Some("user_message_chunk") => {
+                if self.is_running() && !self.prompt_activity {
+                    self.prompt_activity = true;
+                    self.flush_concurrent_steers().await?;
+                }
+                return Ok(());
+            }
+            None => return Ok(()),
             Some("usage_update") => {
                 self.context_window = update["size"].as_u64().or(self.context_window);
             }
@@ -1493,7 +1620,7 @@ impl Driver {
             }
             _ => {}
         }
-        if !self.running && !self.cancelled {
+        if !self.is_running() && !self.cancelled {
             if !is_quiet_update(kind.as_deref()) {
                 self.woken = true;
             }
@@ -1517,7 +1644,12 @@ impl Driver {
                 }
             }
         }
-        self.emit(json!({"type":"acp","update":update})).await
+        self.emit(json!({"type":"acp","update":update})).await?;
+        if self.is_running() && !self.prompt_activity && !is_quiet_update(kind.as_deref()) {
+            self.prompt_activity = true;
+            self.flush_concurrent_steers().await?;
+        }
+        Ok(())
     }
 
     async fn permission(&mut self, id: Value, params: &Value) -> Result<()> {
@@ -1527,7 +1659,7 @@ impl Driver {
                 .respond(&id, json!({"outcome":{"outcome":"cancelled"}}))
                 .await;
         }
-        if !self.running {
+        if !self.is_running() {
             self.woken = true;
             self.woken_idle_deadline = None;
         }
@@ -1605,12 +1737,13 @@ impl Driver {
             self.interrupt().await?;
         } else {
             self.arm_woken_deadline(WOKEN_SETTLE_AFTER_ACTIVITY);
+            self.flush_concurrent_steers().await?;
         }
         Ok(())
     }
 
     async fn bridge_call(&mut self, call: BridgeCall) -> Result<()> {
-        if !self.running {
+        if !self.is_running() {
             self.woken = true;
             self.woken_idle_deadline = None;
         }
@@ -1620,7 +1753,12 @@ impl Driver {
             .insert(key.clone(), (call.reply, call.message["id"].clone()));
         self.emit(json!({"type":"control_request","request_id":key,"request":{
             "subtype":"mcp_message","server_name":DESKTOP_SERVER,"message":call.message}}))
-            .await
+            .await?;
+        if self.is_running() && !self.prompt_activity {
+            self.prompt_activity = true;
+            self.flush_concurrent_steers().await?;
+        }
+        Ok(())
     }
 }
 
@@ -2026,5 +2164,44 @@ mod tests {
         let interrupted = result_frame(true, Some("cancelled"), None, None);
         assert_eq!(interrupted["is_error"], false);
         assert_eq!(interrupted["subtype"], "error_during_execution");
+    }
+
+    #[test]
+    fn concurrent_prompt_steer_detects_antigravity_1_5_plus_and_explicit_capability() {
+        let agent = |name: &str, version: &str, capabilities: Value| Agent {
+            capabilities,
+            auth_methods: Value::Null,
+            info: json!({"name": name, "version": version}),
+        };
+        assert!(
+            agent("Antigravity ACP Server", "1.6.1", json!({})).supports_concurrent_prompt_steer()
+        );
+        assert!(
+            agent("Antigravity ACP Server", "1.5.0", json!({})).supports_concurrent_prompt_steer()
+        );
+        assert!(
+            agent("Antigravity ACP Server", "1.5.0-rc.1", json!({}))
+                .supports_concurrent_prompt_steer()
+        );
+        assert!(
+            !agent("Antigravity ACP Server", "1.4.9", json!({})).supports_concurrent_prompt_steer()
+        );
+        assert!(!agent("fake-acp", "2.0.0", json!({})).supports_concurrent_prompt_steer());
+        assert!(
+            agent(
+                "custom-agy",
+                "1.5.0",
+                json!({"_meta":{"antigravity":{"tier":true}}})
+            )
+            .supports_concurrent_prompt_steer()
+        );
+        assert!(
+            agent(
+                "generic",
+                "0.1.0",
+                json!({"promptCapabilities":{"concurrentSteer":true}})
+            )
+            .supports_concurrent_prompt_steer()
+        );
     }
 }
