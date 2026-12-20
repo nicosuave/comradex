@@ -757,9 +757,10 @@ impl Agent {
         )
     }
     pub fn decorate(&self, thread: &mut Value) {
+        let path = crate::orchestrator::subagent_activity_path(&self.name);
         thread["parentThreadId"] = json!(self.parent);
         thread["source"] = json!({"subAgent":{"thread_spawn":{"parent_thread_id":self.parent,
-            "depth":self.depth,"agent_path":null,"agent_nickname":self.name,"agent_role":"delegate"}}});
+            "depth":self.depth,"agent_path":path,"agent_nickname":self.name,"agent_role":"delegate"}}});
         thread["threadSource"] = json!("subagent");
         thread["agentNickname"] = json!(self.name);
         thread["agentRole"] = json!("delegate");

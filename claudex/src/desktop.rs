@@ -83,6 +83,51 @@ pub fn normalize(method: &str, params: &Value) -> RpcResult<(Value, Vec<String>)
                 "daybreakEnabled is not supported for ephemeral threads",
             ));
         }
+        if let Some(isolated) = object
+            .remove("isolatedDynamicTools")
+            .filter(|value| !value.is_null())
+        {
+            if !isolated.is_boolean() {
+                return Err(RpcError::invalid("isolatedDynamicTools must be a boolean"));
+            }
+            if isolated == true {
+                warnings.push("Claude does not apply Codex's isolatedDynamicTools startup policy; native tools remain configured per thread.".into());
+            }
+        }
+        // Desktop metadata / Codex-only session startup fields that do not
+        // change Claude execution.
+        object.remove("serviceName");
+        object.remove("sessionStartSource");
+        if object
+            .remove("selectedCapabilityRoots")
+            .is_some_and(|v| !v.is_null())
+        {
+            warnings.push("Codex capability root scoping does not configure Claude's native workspace permissions.".into());
+        }
+    }
+    if matches!(method, "thread/start" | "thread/resume" | "thread/fork")
+        && let Some(use_search_mcp) = object
+            .remove("useSearchMcp")
+            .filter(|value| !value.is_null())
+    {
+        if !use_search_mcp.is_boolean() {
+            return Err(RpcError::invalid("useSearchMcp must be a boolean"));
+        }
+        if use_search_mcp == true {
+            warnings.push(
+                "Claude uses its native web search tools rather than Codex's search MCP.".into(),
+            );
+        }
+    }
+    if method == "thread/fork" {
+        object.remove("deferGoalContinuation");
+    }
+    if method == "turn/start"
+        && object
+            .remove("cyberAccessProgram")
+            .is_some_and(|v| !v.is_null())
+    {
+        warnings.push("Codex cyberAccessProgram selection does not apply to Claude.".into());
     }
     if let Some(profile) = object
         .remove("permissions")

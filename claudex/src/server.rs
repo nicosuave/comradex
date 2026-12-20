@@ -2021,7 +2021,8 @@ impl Server {
                 record.validate_read_only_helper()?;
                 self.store.save(&record).map_err(RpcError::internal)?;
                 let thread_id = record.id().to_owned();
-                let result = record.response(false, false);
+                let mut result = record.response(false, false);
+                result["isolatedDynamicTools"] = json!(false);
                 let view = record.view(false, true);
                 self.records.insert(thread_id.clone(), record);
                 self.subscribe(client, &thread_id);
@@ -2494,7 +2495,14 @@ impl Server {
             "thread/turns/list" => {
                 supported_fields(
                     p,
-                    &["threadId", "cursor", "limit", "sortDirection", "itemsView"],
+                    &[
+                        "threadId",
+                        "cursor",
+                        "limit",
+                        "sortDirection",
+                        "itemsView",
+                        "deferImages",
+                    ],
                 )?;
                 let id = required_str(p, "threadId")?;
                 turns_page(self.record(id)?, p).map(Some)
@@ -2511,6 +2519,7 @@ impl Server {
                         "limit",
                         "sortDirection",
                         "deferOutput",
+                        "deferImages",
                     ],
                 )?;
                 let id = required_str(p, "threadId")?;
@@ -2520,15 +2529,19 @@ impl Server {
                 {
                     return Err(RpcError::invalid("Turn not found"));
                 }
+                let defer_images = p["deferImages"] == true;
                 let mut items: Vec<Value> = record
                     .turns
                     .iter()
                     .flat_map(|turn| {
-                        turn["items"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .map(|item| record.item_entry(&turn["id"], item))
+                        let turn_id = turn["id"].as_str().unwrap_or("");
+                        turn["items"].as_array().unwrap().iter().map(move |item| {
+                            let mut entry = record.item_entry(&turn["id"], item);
+                            if defer_images {
+                                Record::defer_item_images(turn_id, &mut entry["item"]);
+                            }
+                            entry
+                        })
                     })
                     .collect();
                 let mut options = p.clone();
@@ -2543,7 +2556,16 @@ impl Server {
                 .map(Some)
             }
             "thread/items/read" => {
-                supported_fields(p, &["threadId", "turnId", "itemIds"])?;
+                supported_fields(
+                    p,
+                    &[
+                        "threadId",
+                        "turnId",
+                        "itemIds",
+                        "deferOutput",
+                        "deferImages",
+                    ],
+                )?;
                 let ids = p["itemIds"].as_array().unwrap();
                 if !(1..=100).contains(&ids.len()) {
                     return Err(RpcError::invalid("itemIds must contain 1 to 100 IDs"));
@@ -2554,15 +2576,80 @@ impl Server {
                     .iter()
                     .find(|turn| turn["id"] == p["turnId"])
                     .ok_or_else(|| RpcError::invalid("Turn not found"))?;
+                let defer_images = p["deferImages"] == true;
+                let turn_id = turn["id"].as_str().unwrap_or("");
                 // As in Codex: stored order, and unknown ids are omitted.
                 let data: Vec<Value> = turn["items"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .filter(|item| ids.contains(&item["id"]))
-                    .map(|item| record.item_entry(&turn["id"], item))
+                    .map(|item| {
+                        let mut entry = record.item_entry(&turn["id"], item);
+                        if defer_images {
+                            Record::defer_item_images(turn_id, &mut entry["item"]);
+                        }
+                        entry
+                    })
                     .collect();
                 Ok(Some(json!({"data": data})))
+            }
+            "thread/images/read" => {
+                supported_fields(p, &["threadId", "turnId", "itemId", "index", "sourceKey"])?;
+                let record = self.record(required_str(p, "threadId")?)?;
+                let turn_id = required_str(p, "turnId")?;
+                let item_id = required_str(p, "itemId")?;
+                let index = p["index"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| RpcError::invalid("index must be a non-negative integer"))?;
+                let turn = record
+                    .turns
+                    .iter()
+                    .find(|turn| turn["id"] == turn_id)
+                    .ok_or_else(|| RpcError::invalid("Turn not found"))?;
+                let item = turn["items"]
+                    .as_array()
+                    .and_then(|items| items.iter().find(|item| item["id"] == item_id))
+                    .ok_or_else(|| RpcError::invalid("Item not found"))?;
+                if item["type"] != "userMessage" {
+                    return Err(RpcError::invalid(
+                        "Requested item does not contain deferred user images",
+                    ));
+                }
+                let part = item["content"]
+                    .as_array()
+                    .and_then(|content| content.get(index))
+                    .ok_or_else(|| RpcError::invalid("Image index out of bounds"))?;
+                if let Some(expected) = p["sourceKey"].as_str()
+                    && Record::image_source_key(item, index).as_deref() != Some(expected)
+                {
+                    return Err(RpcError::invalid(
+                        "sourceKey does not match the saved image",
+                    ));
+                }
+                let url = match part["type"].as_str() {
+                    Some("image") => {
+                        let url = required_str(part, "url")?;
+                        if !url.starts_with("data:") {
+                            return Err(RpcError::invalid(
+                                "Only saved deferred inline data images can be hydrated via thread/images/read",
+                            ));
+                        }
+                        url.to_owned()
+                    }
+                    _ => {
+                        return Err(RpcError::invalid(
+                            "Requested content entry is not a deferred inline image",
+                        ));
+                    }
+                };
+                Ok(Some(json!({"url": url})))
+            }
+            "thread/metadata/list" => {
+                supported_fields(p, &["threadId", "turnId", "cursor", "limit"])?;
+                let id = required_str(p, "threadId")?;
+                metadata_page(self.record(id)?, p).map(Some)
             }
             "thread/metadata/update" => {
                 supported_fields(p, &["threadId", "projectId", "gitInfo", "daybreakEnabled"])?;
@@ -2689,7 +2776,7 @@ impl Server {
                     ),
                 );
                 if method == "thread/archive" {
-                    self.loaded.remove(id);
+                    self.unload_thread(id, true);
                 }
                 Ok(None)
             }
@@ -2769,6 +2856,24 @@ impl Server {
                 // Codex memories are not part of a Claude thread's context.
                 Ok(Some(json!({"summary": null})))
             }
+            "thread/memoryMode/set" => {
+                supported_fields(p, &["threadId", "mode"])?;
+                let id = required_str(p, "threadId")?;
+                let mode = required_str(p, "mode")?;
+                if !matches!(mode, "enabled" | "disabled") {
+                    return Err(RpcError::invalid("mode must be enabled or disabled"));
+                }
+                let mut record = self.record(id)?.clone();
+                if record.ephemeral() {
+                    return Err(RpcError::invalid(
+                        "Memory mode updates require a persistent thread",
+                    ));
+                }
+                record.memory_mode = Some(mode.to_owned());
+                self.store.save(&record).map_err(RpcError::internal)?;
+                self.records.insert(id.to_owned(), record);
+                Ok(Some(json!({})))
+            }
             // Genuine Codex 0.166 answers the same way.
             "thread/prediction/request" => Err(RpcError::new(
                 -32601,
@@ -2825,6 +2930,7 @@ impl Server {
                         "turnTrigger",
                         "responsesapiClientMetadata",
                         "disableMcp",
+                        "stream",
                     ],
                 )?;
                 let id = required_str(p, "threadId")?;
@@ -2860,6 +2966,10 @@ impl Server {
                 let output = self.connections[&client].output.clone();
                 let rpc_id = rpc_id.clone();
                 let source_turn = p["expectedTurnId"].clone();
+                let stream_deltas = p["stream"] == true
+                    && !self.connections[&client]
+                        .opt_out
+                        .contains("thread/sample/textDelta");
                 tokio::spawn(async move {
                     let answer = match question {
                         Some(question) => question.ask(&prompt, &cancel).await.ok(),
@@ -2872,6 +2982,15 @@ impl Server {
                     let text = answer
                         .filter(|answer| answer["synthetic"] != true)
                         .and_then(|answer| answer["response"].as_str().map(str::to_owned));
+                    if stream_deltas && let Some(delta) = text.as_deref().filter(|s| !s.is_empty())
+                    {
+                        let _ = output
+                            .send(notification(
+                                "thread/sample/textDelta",
+                                json!({"requestId": rpc_id, "delta": delta}),
+                            ))
+                            .await;
+                    }
                     // Native side questions report no per-request usage.
                     let result = json!({"responseId": protocol::id(), "sourceTurnId": source_turn,
                         "text": text, "inputTokens": null, "cachedInputTokens": null,
@@ -2934,19 +3053,21 @@ impl Server {
                 } else {
                     "notSubscribed"
                 };
-                if !self
+                let should_unload = !self
                     .connections
                     .values()
                     .any(|c| c.subscriptions.contains(id))
-                    && !self.active.contains_key(id)
-                {
-                    self.loaded.remove(id);
-                    if self.records.get(id).is_some_and(Record::ephemeral) {
+                    && !self.active.contains_key(id);
+                let ephemeral = self.records.get(id).is_some_and(Record::ephemeral);
+                self.send(client, response(rpc_id.clone(), json!({"status": status})));
+                if should_unload {
+                    self.unload_thread(id, false);
+                    if ephemeral {
                         self.close_idle_session(id);
                         self.records.remove(id);
                     }
                 }
-                Ok(Some(json!({"status": status})))
+                Ok(None)
             }
             "turn/start" => {
                 let request = TurnRequest::Input {
@@ -2974,9 +3095,52 @@ impl Server {
                 let _ = self.record(id)?;
                 Ok(Some(json!({"data": [], "nextCursor": null})))
             }
+            "thread/backgroundTerminals/clean" => {
+                supported_fields(p, &["threadId"])?;
+                let id = required_str(p, "threadId")?;
+                let _ = self.record(id)?;
+                Ok(Some(json!({})))
+            }
+            "thread/backgroundTerminals/terminate" => {
+                supported_fields(p, &["threadId", "processId"])?;
+                let id = required_str(p, "threadId")?;
+                let _ = required_str(p, "processId")?;
+                let _ = self.record(id)?;
+                Ok(Some(json!({"terminated": false})))
+            }
             "turn/steer" => {
                 self.steer_turn(client, rpc_id, p).await?;
                 Ok(None)
+            }
+            "turn/settings/update" => {
+                // Unsupported turn-scoped overrides must be rejected explicitly
+                // rather than silently ignored or leaked into parked warm sessions.
+                // `serviceTier: null` clears the tier in the protocol, so reject
+                // its presence even when null.
+                if p.get("serviceTier").is_some() {
+                    return Err(RpcError::invalid(
+                        "serviceTier cannot be changed on an active turn",
+                    ));
+                }
+                supported_fields(p, &["threadId", "turnId", "summary", "environments"])?;
+                let id = required_str(p, "threadId")?;
+                let turn_id = required_str(p, "turnId")?;
+                if p["environments"]
+                    .as_array()
+                    .is_some_and(|envs| !envs.is_empty())
+                {
+                    return Err(RpcError::invalid(
+                        "Remote environments are not supported by Claude",
+                    ));
+                }
+                let _ = self.record(id)?;
+                let Some(active) = self.active.get_mut(id).filter(|a| a.id == turn_id) else {
+                    return Ok(Some(json!({"status": "targetUnavailable"})));
+                };
+                if let Some(summary) = p["summary"].as_str() {
+                    active.translator.set_reasoning(summary != "none");
+                }
+                Ok(Some(json!({"status": "applied"})))
             }
             "turn/interrupt" => {
                 supported_fields(p, &["threadId", "turnId"])?;
@@ -3051,7 +3215,7 @@ impl Server {
                     Ok(Some(
                         json!({"isDirectory": metadata.is_dir(), "isFile": metadata.is_file(),
                         "isSymlink": link.is_symlink(), "createdAtMs": millis(metadata.created()),
-                        "modifiedAtMs": millis(metadata.modified())}),
+                        "modifiedAtMs": millis(metadata.modified()), "sizeBytes": metadata.len()}),
                     ))
                 } else {
                     let mut directory = tokio::fs::read_dir(&path)
@@ -3084,6 +3248,104 @@ impl Server {
                 }
                 .map_err(RpcError::internal)?;
                 Ok(Some(json!({})))
+            }
+            "fs/createUniqueDirectory" => {
+                supported_fields(p, &["path", "resolveSymlinksThrough", "subdirectories"])?;
+                let raw_path = PathBuf::from(required_str(p, "path")?);
+                if !raw_path.is_absolute()
+                    || raw_path.components().any(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::CurDir | std::path::Component::ParentDir
+                        )
+                    })
+                {
+                    return Err(RpcError::invalid(
+                        "path must be a normalized absolute path without '.' or '..'",
+                    ));
+                }
+                let file_name = raw_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty() && n.len() <= 218)
+                    .ok_or_else(|| {
+                        RpcError::invalid(
+                            "path must end with a valid UTF-8 component of at most 218 bytes",
+                        )
+                    })?
+                    .to_owned();
+                let parent = raw_path
+                    .parent()
+                    .ok_or_else(|| RpcError::invalid("path must have a parent directory"))?;
+                let mut subdirs: Vec<String> = Vec::new();
+                if let Some(list) = p["subdirectories"].as_array() {
+                    if list.len() > 16 {
+                        return Err(RpcError::invalid(
+                            "subdirectories accepts at most 16 entries",
+                        ));
+                    }
+                    let mut seen = HashSet::new();
+                    for entry in list {
+                        let name = entry
+                            .as_str()
+                            .filter(|s| {
+                                !s.is_empty()
+                                    && !s.contains('/')
+                                    && !s.contains('\\')
+                                    && *s != "."
+                                    && *s != ".."
+                            })
+                            .ok_or_else(|| {
+                                RpcError::invalid(
+                                    "subdirectories entries must be valid single directory names",
+                                )
+                            })?;
+                        if !seen.insert(name.to_owned()) {
+                            return Err(RpcError::invalid(
+                                "subdirectories must contain distinct names",
+                            ));
+                        }
+                        subdirs.push(name.to_owned());
+                    }
+                }
+                // Enforce the symlink boundary with directory-handle-relative
+                // `openat(O_NOFOLLOW)` / `mkdirat` traversal below `resolveSymlinksThrough`.
+                let (base_dir, remainder): (PathBuf, PathBuf) = if let Some(through) =
+                    p["resolveSymlinksThrough"].as_str()
+                {
+                    let through_path = std::path::Path::new(through);
+                    if !through_path.is_absolute()
+                        || through_path.components().any(|c| {
+                            matches!(
+                                c,
+                                std::path::Component::CurDir | std::path::Component::ParentDir
+                            )
+                        })
+                    {
+                        return Err(RpcError::invalid(
+                            "resolveSymlinksThrough must be a normalized absolute path",
+                        ));
+                    }
+                    let rel = parent.strip_prefix(through_path).map_err(|_| {
+                        RpcError::invalid("resolveSymlinksThrough must be an ancestor of path")
+                    })?;
+                    let base = tokio::fs::canonicalize(through_path).await.map_err(|err| {
+                        RpcError::invalid(format!("Cannot resolve resolveSymlinksThrough: {err}"))
+                    })?;
+                    (base, rel.to_path_buf())
+                } else {
+                    let rel = parent
+                        .strip_prefix(std::path::Path::new("/"))
+                        .unwrap_or(parent);
+                    (PathBuf::from("/"), rel.to_path_buf())
+                };
+                let (claimed, all_subdirs) =
+                    create_unique_directory_nofollow(base_dir, remainder, file_name, subdirs)
+                        .await?;
+                Ok(Some(json!({
+                    "path": claimed,
+                    "subdirectoriesCreated": all_subdirs,
+                })))
             }
             "model/list" => {
                 supported_fields(p, &["cursor", "limit", "includeHidden", "modelProvider"])?;
@@ -3426,6 +3688,7 @@ impl Records {
                 "attachedToThreadId",
                 "includeAttachedThreads",
                 "currentAccountOnly",
+                "originators",
             ],
         )?;
         let included = protocol::thread_id_filter(p, "includedThreadIds")?;
@@ -3507,6 +3770,9 @@ impl Records {
                         .is_none_or(|v| *v == r.thread["section"]["id"])
                     && p["modelProviders"].as_array().is_none_or(|v| {
                         v.is_empty() || v.iter().any(|p| *p == provider)
+                    })
+                    && p["originators"].as_array().is_none_or(|v| {
+                        v.is_empty() || v.contains(&r.thread["originator"])
                     })
                     && (p["cwd"].is_null()
                         || p["cwd"] == r.thread["cwd"]
@@ -3722,6 +3988,26 @@ impl Server {
                     self.send(client, message.clone());
                 }
             }
+        }
+    }
+
+    fn announce_closed(&self, id: &str) {
+        let message = notification("thread/closed", json!({"threadId": id}));
+        for (&client, connection) in &self.connections {
+            if connection.ready && !connection.opt_out.contains("thread/closed") {
+                self.send(client, message.clone());
+            }
+        }
+    }
+
+    fn unload_thread(&mut self, id: &str, drop_subscriptions: bool) {
+        if drop_subscriptions {
+            for connection in self.connections.values_mut() {
+                connection.subscriptions.remove(id);
+            }
+        }
+        if self.loaded.remove(id) {
+            self.announce_closed(id);
         }
     }
 
@@ -4649,6 +4935,12 @@ impl Server {
         let _ = active.worker.await;
         let events = active.translator.finish();
         self.translated(id, events);
+        active.translator.finalize_phases(status == "completed");
+        if let Some(record) = self.records.get_mut(id) {
+            for item in active.translator.snapshot() {
+                record.update_item(item.clone(), false);
+            }
+        }
         for (_, mut item) in active.plugin_calls.drain() {
             item["status"] = json!("failed");
             item["error"] = json!({"message":"Turn ended before the plugin tool returned"});
@@ -4749,7 +5041,7 @@ impl Server {
             .values()
             .any(|c| c.subscriptions.contains(id))
         {
-            self.loaded.remove(id);
+            self.unload_thread(id, false);
         }
         if turn["status"] == "failed" {
             self.emit(id, notification("error", json!({"threadId": id, "turnId": active.id, "error": turn["error"], "willRetry": false})));
@@ -5090,6 +5382,7 @@ impl Server {
             events.extend(turn.translator.final_message(text));
         }
         events.extend(turn.translator.finish());
+        turn.translator.finalize_phases(status == "completed");
         let snapshot = turn.translator.snapshot().to_vec();
         self.thread_events(&thread, events, snapshot);
         let record = self.records.get_mut(&thread).unwrap();
@@ -5753,11 +6046,23 @@ impl Server {
                     request["decision_reason"].as_str().map(str::to_owned).unwrap_or_else(|| format!("{agent_name} requests permission to run this command"))),
                 "availableDecisions": ["accept", "acceptForSession", "decline", "cancel"]}),
             ),
-            "Write" | "Edit" | "MultiEdit" => (
-                "item/fileChange/requestApproval",
-                json!({"startedAtMs": now_ms(),
-                "reason": format!("{agent_name} requests permission for {tool}: {}. Session approval applies only to this exact tool input in this thread and working directory.", input["file_path"].as_str().unwrap_or(""))}),
-            ),
+            "Write" | "Edit" | "MultiEdit" => {
+                let file_path = input["file_path"].as_str().unwrap_or("");
+                let full_path = if std::path::Path::new(file_path).is_absolute() {
+                    PathBuf::from(file_path)
+                } else {
+                    record.settings.cwd.join(file_path)
+                };
+                let grant_root = full_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| json!(p));
+                (
+                    "item/fileChange/requestApproval",
+                    json!({"startedAtMs": now_ms(), "grantRoot": grant_root,
+                    "reason": format!("{agent_name} requests permission for {tool}: {file_path}. Session approval applies only to this exact tool input in this thread and working directory.")}),
+                )
+            }
             "Read" if input["file_path"].as_str().is_some() => {
                 let path = record
                     .settings
@@ -5932,6 +6237,13 @@ impl Server {
         };
         let active = self.active.get_mut(&id).unwrap();
         let trip = active.breaker.record(!allowed);
+        if !allowed && let Some(item_id) = review.target.as_str() {
+            mark_declined_item(
+                active,
+                &review.pending.request["params"]["threadId"],
+                item_id,
+            );
+        }
         let _ = active.control.try_send(Control::Reply(control_reply(
             &review.pending.claude_request_id,
             data,
@@ -6211,6 +6523,9 @@ impl Server {
             .filter(|a| a.id == pending.turn_id)
         {
             active.interrupting |= cancelled;
+            if !allowed && let Some(item_id) = pending.request["params"]["itemId"].as_str() {
+                mark_declined_item(active, &pending.request["params"]["threadId"], item_id);
+            }
             let reply = control_reply(&pending.claude_request_id, data);
             let command = if allowed && decision == crate::approvals::Decision::Session {
                 Control::GrantReply(
@@ -6280,13 +6595,21 @@ impl Server {
                 timeout.pause();
             }
         }
-        self.loaded.retain(|id| {
-            self.active.contains_key(id)
-                || self
-                    .connections
-                    .values()
-                    .any(|c| c.subscriptions.contains(id))
-        });
+        let to_close: Vec<String> = self
+            .loaded
+            .iter()
+            .filter(|id| {
+                !self.active.contains_key(*id)
+                    && !self
+                        .connections
+                        .values()
+                        .any(|c| c.subscriptions.contains(*id))
+            })
+            .cloned()
+            .collect();
+        for id in to_close {
+            self.unload_thread(&id, false);
+        }
     }
 }
 
@@ -6412,14 +6735,546 @@ fn turns_page(record: &Record, options: &Value) -> RpcResult<Value> {
     let mut turns = record.timed_turns();
     let mut options = options.clone();
     apply_resume_boundary(&mut turns, &mut options, record.id(), "turns")?;
+    let want_summary = options["itemsView"] == "summary";
     if options["itemsView"] == "notLoaded" {
         for turn in &mut turns {
             turn["items"] = json!([]);
             turn["itemsView"] = json!("notLoaded");
         }
+    } else if options["deferImages"] == true {
+        for turn in &mut turns {
+            let turn_id = turn["id"].as_str().unwrap_or("").to_owned();
+            if let Some(items) = turn["items"].as_array_mut() {
+                for item in items {
+                    Record::defer_item_images(&turn_id, item);
+                }
+            }
+        }
     }
     // Full items also satisfy summary requests, and remain labelled as full.
-    page(turns, &options, true, &format!("turns:{}", record.id()))
+    let mut result = page(turns, &options, true, &format!("turns:{}", record.id()))?;
+    // Compute summary metadata only for turns on the returned page.
+    if want_summary && let Some(page_turns) = result["data"].as_array_mut() {
+        for turn in page_turns {
+            if let Some(turn_id) = turn["id"].as_str().map(str::to_owned) {
+                turn["metadata"] = metadata_page_for_turn(record, &turn_id);
+            }
+        }
+    }
+    result["itemsRevision"] = json!(record.items_revision());
+    Ok(result)
+}
+
+fn metadata_page_for_turn(record: &Record, turn_id: &str) -> Value {
+    let Ok(page) = metadata_page(
+        record,
+        &json!({"threadId": record.id(), "turnId": turn_id, "limit": 128}),
+    ) else {
+        return Value::Null;
+    };
+    json!({
+        "data": page["data"],
+        "nextCursor": page["nextCursor"],
+    })
+}
+
+fn mark_declined_item(active: &mut ActiveTurn, view_thread: &Value, item_id: &str) {
+    if let Some(target_thread) = view_thread.as_str()
+        && let Some(run) = active
+            .agents
+            .runs
+            .values_mut()
+            .find(|run| run.thread_id.as_deref() == Some(target_thread))
+        && let Some(turn) = run.turn.as_mut()
+    {
+        turn.translator.mark_declined(item_id);
+        return;
+    }
+    active.translator.mark_declined(item_id);
+}
+
+/// Parse unified diff hunks cleanly (only counting `+`/`-` lines inside `@@`
+/// hunks, so content lines starting with `++`/`--` are never mistaken for headers).
+fn hunk_aware_net_counts(patches: &[String]) -> (i64, i64) {
+    let parse_hunk_lines = |diff: &str| -> (Vec<String>, Vec<String>) {
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        let mut in_hunk = false;
+        for line in diff.lines() {
+            if line.starts_with("@@") {
+                in_hunk = true;
+                continue;
+            }
+            if !in_hunk {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix('+') {
+                added.push(rest.to_owned());
+            } else if let Some(rest) = line.strip_prefix('-') {
+                removed.push(rest.to_owned());
+            } else if !line.starts_with(' ') && !line.starts_with('\\') {
+                in_hunk = false;
+            }
+        }
+        (added, removed)
+    };
+    if patches.len() == 1 {
+        let (a, r) = parse_hunk_lines(&patches[0]);
+        return (a.len() as i64, r.len() as i64);
+    }
+    let mut balance: HashMap<String, i64> = HashMap::new();
+    for patch in patches {
+        let (a, r) = parse_hunk_lines(patch);
+        for line in a {
+            *balance.entry(line).or_insert(0) += 1;
+        }
+        for line in r {
+            *balance.entry(line).or_insert(0) -= 1;
+        }
+    }
+    let mut added = 0i64;
+    let mut removed = 0i64;
+    for delta in balance.into_values() {
+        if delta > 0 {
+            added += delta;
+        } else if delta < 0 {
+            removed += -delta;
+        }
+    }
+    (added, removed)
+}
+
+#[cfg(unix)]
+async fn create_unique_directory_nofollow(
+    base_dir: PathBuf,
+    remainder: PathBuf,
+    file_name: String,
+    subdirs: Vec<String>,
+) -> RpcResult<(PathBuf, bool)> {
+    tokio::task::spawn_blocking(move || {
+        use rustix::fs::{Mode, OFlags, mkdirat, openat};
+        use rustix::io::Errno;
+        let mode = Mode::RUSR
+            | Mode::WUSR
+            | Mode::XUSR
+            | Mode::RGRP
+            | Mode::XGRP
+            | Mode::ROTH
+            | Mode::XOTH;
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let nofollow_flags = dir_flags | OFlags::NOFOLLOW;
+
+        let mut dir_fd = openat(rustix::fs::CWD, &base_dir, dir_flags, Mode::empty())
+            .map_err(|err| RpcError::invalid(format!("Cannot open parent directory: {err}")))?;
+        let mut resolved_parent = base_dir;
+        for component in remainder.components() {
+            let std::path::Component::Normal(part) = component else {
+                continue;
+            };
+            match mkdirat(&dir_fd, part, mode) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(err) => return Err(RpcError::internal(err)),
+            }
+            dir_fd = openat(&dir_fd, part, nofollow_flags, Mode::empty()).map_err(|err| {
+                if err == Errno::LOOP || err == Errno::NOTDIR {
+                    RpcError::invalid(
+                        "Symlink traversal is not permitted outside resolveSymlinksThrough",
+                    )
+                } else {
+                    RpcError::internal(err)
+                }
+            })?;
+            resolved_parent.push(part);
+        }
+        let mut claimed_name = None;
+        for suffix in 1u32..=100 {
+            let candidate = if suffix == 1 {
+                file_name.clone()
+            } else {
+                format!("{file_name}-{suffix}")
+            };
+            match mkdirat(&dir_fd, &candidate, mode) {
+                Ok(()) => {
+                    claimed_name = Some(candidate);
+                    break;
+                }
+                Err(Errno::EXIST) => continue,
+                Err(err) => return Err(RpcError::internal(err)),
+            }
+        }
+        let claimed_name = match claimed_name {
+            Some(name) => name,
+            None => {
+                let fallback = format!("{file_name}-{}", uuid::Uuid::new_v4());
+                mkdirat(&dir_fd, &fallback, mode).map_err(RpcError::internal)?;
+                fallback
+            }
+        };
+        let claimed_path = resolved_parent.join(&claimed_name);
+        let mut all_subdirs = true;
+        if !subdirs.is_empty() {
+            match openat(&dir_fd, &claimed_name, nofollow_flags, Mode::empty()) {
+                Ok(claimed_fd) => {
+                    for child in subdirs {
+                        if mkdirat(&claimed_fd, &child, mode).is_err() {
+                            all_subdirs = false;
+                        }
+                    }
+                }
+                Err(_) => all_subdirs = false,
+            }
+        }
+        Ok((claimed_path, all_subdirs))
+    })
+    .await
+    .map_err(RpcError::internal)?
+}
+
+#[cfg(not(unix))]
+async fn create_unique_directory_nofollow(
+    base_dir: PathBuf,
+    remainder: PathBuf,
+    file_name: String,
+    subdirs: Vec<String>,
+) -> RpcResult<(PathBuf, bool)> {
+    let mut cur = base_dir;
+    for component in remainder.components() {
+        let std::path::Component::Normal(part) = component else {
+            continue;
+        };
+        cur.push(part);
+        if let Err(err) = tokio::fs::create_dir(&cur).await
+            && err.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(RpcError::internal(err));
+        }
+    }
+    let mut claimed = None;
+    for suffix in 1u32..=100 {
+        let candidate = if suffix == 1 {
+            cur.join(&file_name)
+        } else {
+            cur.join(format!("{file_name}-{suffix}"))
+        };
+        match tokio::fs::create_dir(&candidate).await {
+            Ok(()) => {
+                claimed = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(RpcError::internal(err)),
+        }
+    }
+    let claimed = match claimed {
+        Some(path) => path,
+        None => {
+            let fallback = cur.join(format!("{file_name}-{}", uuid::Uuid::new_v4()));
+            tokio::fs::create_dir(&fallback)
+                .await
+                .map_err(RpcError::internal)?;
+            fallback
+        }
+    };
+    let mut all_subdirs = true;
+    for child in subdirs {
+        if tokio::fs::create_dir(claimed.join(child)).await.is_err() {
+            all_subdirs = false;
+        }
+    }
+    Ok((claimed, all_subdirs))
+}
+
+/// Project one turn's items into `(anchor_key, ThreadMetadataEntry)` pairs.
+/// `firstSeenOrdinal` records the originating item's index in the turn, and for
+/// repeated `fileChange` patches on the same path only the final occurrence
+/// carries net added/removed counts (with `null` on earlier occurrences and on
+/// fully reverted files).
+fn turn_metadata_entries(record: &Record, turn: &Value) -> Vec<((String, String, usize), Value)> {
+    let Some(turn_id) = turn["id"].as_str() else {
+        return vec![];
+    };
+    let items = turn["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    // Find the final completed `fileChange` occurrence and hunk-aware counts per path.
+    let mut final_file_occ: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut path_patches: HashMap<String, Vec<String>> = HashMap::new();
+    for (item_idx, item) in items.iter().enumerate() {
+        if item["type"] == "fileChange" && item["status"] == "completed" {
+            for (chg_idx, change) in item["changes"].as_array().into_iter().flatten().enumerate() {
+                if let Some(path) = change["path"].as_str() {
+                    final_file_occ.insert(path.to_owned(), (item_idx, chg_idx));
+                    path_patches
+                        .entry(path.to_owned())
+                        .or_default()
+                        .push(change["diff"].as_str().unwrap_or("").to_owned());
+                }
+            }
+        }
+    }
+    let net_counts: HashMap<String, (i64, i64)> = path_patches
+        .into_iter()
+        .map(|(path, patches)| (path, hunk_aware_net_counts(&patches)))
+        .collect();
+    let mut out = Vec::new();
+    for (item_idx, item) in items.iter().enumerate() {
+        let source_id_str = item["id"].as_str().unwrap_or("").to_owned();
+        let source_id = if source_id_str.is_empty() {
+            Value::Null
+        } else {
+            json!(source_id_str)
+        };
+        let mut fact_idx = 0usize;
+        let mut push = |rec: Value| {
+            let anchor = (turn_id.to_owned(), source_id_str.clone(), fact_idx);
+            out.push((
+                anchor,
+                json!({
+                    "turnId": turn_id,
+                    "sourceItemId": source_id,
+                    "firstSeenOrdinal": item_idx as i64,
+                    "record": rec,
+                }),
+            ));
+            fact_idx += 1;
+        };
+        match item["type"].as_str() {
+            Some("fileChange") if item["status"] == "completed" => {
+                let files: Vec<Value> = item["changes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter_map(|(chg_idx, change)| {
+                        let path = change["path"].as_str()?;
+                        let is_final = final_file_occ.get(path) == Some(&(item_idx, chg_idx));
+                        let (added, removed) = if is_final {
+                            let (a, r) = net_counts.get(path).copied().unwrap_or((0, 0));
+                            if a == 0 && r == 0 {
+                                (Value::Null, Value::Null)
+                            } else {
+                                (
+                                    json!(u32::try_from(a).unwrap_or(u32::MAX)),
+                                    json!(u32::try_from(r).unwrap_or(u32::MAX)),
+                                )
+                            }
+                        } else {
+                            (Value::Null, Value::Null)
+                        };
+                        let renamed_to = change["kind"]["move_path"]
+                            .as_str()
+                            .map(|s| json!(s))
+                            .unwrap_or(Value::Null);
+                        Some(json!({
+                            "path": path,
+                            "added": added,
+                            "removed": removed,
+                            "renamedTo": renamed_to,
+                        }))
+                    })
+                    .collect();
+                if !files.is_empty() {
+                    push(json!({
+                        "type": "fileEdits",
+                        "cwd": record.settings.cwd,
+                        "files": files,
+                    }));
+                }
+            }
+            Some("mcpToolCall") => {
+                if let (Some(server), Some(tool)) = (item["server"].as_str(), item["tool"].as_str())
+                {
+                    push(json!({
+                        "type": "mcpToolCall",
+                        "server": server,
+                        "tool": tool,
+                        "hasExplicitResourceActivities": false,
+                        "resources": [],
+                        "requiresFullItem": item["status"] == "failed",
+                        "pluginId": item["pluginId"],
+                        "appContext": item["appContext"],
+                        "resourceUri": item["mcpAppResourceUri"],
+                    }));
+                }
+            }
+            Some("collabAgentToolCall") => {
+                if let (Some(sender), Some(status), Some(tool)) = (
+                    item["senderThreadId"].as_str(),
+                    item["status"].as_str(),
+                    item["tool"].as_str(),
+                ) {
+                    let preview = item["prompt"]
+                        .as_str()
+                        .map(|p| p.chars().take(160).collect::<String>());
+                    push(json!({
+                        "type": "agent",
+                        "activity": {
+                            "type": "collaboration",
+                            "senderThreadId": sender,
+                            "status": status,
+                            "tool": tool,
+                            "model": item["model"],
+                            "assignmentPreview": preview,
+                        }
+                    }));
+                    for (idx, recv) in item["receiverThreadIds"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                    {
+                        if let Some(tid) = recv.as_str() {
+                            let st = item["agentsStates"][tid]["status"].clone();
+                            push(json!({
+                                "type": "agent",
+                                "activity": {
+                                    "type": "participant",
+                                    "threadId": tid,
+                                    "receiverIndex": idx as u32,
+                                    "status": st,
+                                }
+                            }));
+                        }
+                    }
+                }
+            }
+            Some("subAgentActivity") => {
+                if let (Some(path), Some(tid), Some(kind)) = (
+                    item["agentPath"].as_str(),
+                    item["agentThreadId"].as_str(),
+                    item["kind"].as_str(),
+                ) {
+                    push(json!({
+                        "type": "agent",
+                        "activity": {
+                            "type": "lifecycle",
+                            "agentPath": path,
+                            "agentThreadId": tid,
+                            "kind": kind,
+                            "model": item["model"],
+                        }
+                    }));
+                }
+            }
+            Some("userMessage") => {
+                if let Some(activities) = crate::orchestrator::wake_user_message_activities(item) {
+                    for act in activities {
+                        push(json!({
+                            "type": "agent",
+                            "activity": {
+                                "type": "lifecycle",
+                                "agentPath": act["agentPath"],
+                                "agentThreadId": act["agentThreadId"],
+                                "kind": act["kind"],
+                                "model": act["model"],
+                            }
+                        }));
+                    }
+                }
+            }
+            Some("commandExecution") => push(json!({"type": "command"})),
+            Some("reasoning") => push(json!({"type": "reasoning"})),
+            Some("agentMessage") if item["phase"] == "commentary" => {
+                push(json!({"type": "commentary"}));
+            }
+            Some("webSearch") => {
+                let query = item["query"].as_str().unwrap_or("");
+                let queries: Vec<Value> = item["action"]["queries"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        if query.is_empty() {
+                            vec![]
+                        } else {
+                            vec![json!(query)]
+                        }
+                    });
+                let viewed_url = item["action"]["url"].clone();
+                push(json!({
+                    "type": "webSearch",
+                    "query": if query.is_empty() { Value::Null } else { json!(query) },
+                    "queries": queries,
+                    "links": [],
+                    "viewedUrl": viewed_url,
+                }));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn metadata_page(record: &Record, params: &Value) -> RpcResult<Value> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let turn_filter = params["turnId"].as_str();
+    if let Some(turn_id) = turn_filter
+        && !record.turns.iter().any(|turn| turn["id"] == turn_id)
+    {
+        return Err(RpcError::invalid("Turn not found"));
+    }
+    let scope = format!("metadata:{}:{}", record.id(), turn_filter.unwrap_or(""));
+    let mut all_entries: Vec<((String, String, usize), Value)> = Vec::new();
+    // Newest turns first, source order within each turn.
+    for turn in record.turns.iter().rev() {
+        let Some(turn_id) = turn["id"].as_str() else {
+            continue;
+        };
+        if turn_filter.is_some_and(|want| want != turn_id) {
+            continue;
+        }
+        all_entries.extend(turn_metadata_entries(record, turn));
+    }
+    let start = match params["cursor"].as_str() {
+        None => 0usize,
+        Some(cursor) => {
+            let decoded: Value = URL_SAFE_NO_PAD
+                .decode(cursor)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .ok_or_else(|| RpcError::invalid("Invalid metadata cursor"))?;
+            if decoded["scope"] != scope {
+                return Err(RpcError::invalid(
+                    "Metadata cursor belongs to a different thread or turn scope",
+                ));
+            }
+            let anchor_turn = required_str(&decoded, "turnId")?;
+            let anchor_item = decoded["itemId"].as_str().unwrap_or("");
+            let anchor_fact = decoded["factIndex"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| RpcError::invalid("Invalid metadata cursor"))?;
+            let pos = all_entries
+                .iter()
+                .position(|((t, i, f), _)| {
+                    t == anchor_turn && i == anchor_item && *f == anchor_fact
+                })
+                .ok_or_else(|| {
+                    RpcError::invalid("Metadata cursor anchor is no longer in saved history")
+                })?;
+            pos + 1
+        }
+    };
+    let limit = params["limit"].as_u64().unwrap_or(128).clamp(1, 128) as usize;
+    let end = (start + limit).min(all_entries.len());
+    let next_cursor = (end < all_entries.len()).then(|| {
+        let (anchor_turn, anchor_item, anchor_fact) = &all_entries[end - 1].0;
+        URL_SAFE_NO_PAD.encode(
+            json!({
+                "scope": scope,
+                "turnId": anchor_turn,
+                "itemId": anchor_item,
+                "factIndex": anchor_fact,
+            })
+            .to_string(),
+        )
+    });
+    let data: Vec<Value> = all_entries[start..end]
+        .iter()
+        .map(|(_, entry)| entry.clone())
+        .collect();
+    Ok(json!({
+        "data": data,
+        "nextCursor": next_cursor,
+        "unavailableTurnIds": [],
+    }))
 }
 
 /// Cursors anchor to an item rather than an offset, so inserts ahead of a page do not shift it.

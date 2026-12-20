@@ -602,7 +602,7 @@ async fn agent_permission_requests_use_codex_approvals() {
     let completed = client.completed(&turn).await;
     assert_eq!(
         Client::item(&completed, "commandExecution")["status"],
-        "failed"
+        "declined"
     );
     assert_eq!(Client::reply(&completed), "denied");
 
@@ -673,10 +673,10 @@ async fn agent_permission_requests_use_codex_approvals() {
         .await;
     let completed = client.completed(&turn).await;
     assert_eq!(Client::reply(&completed), "fetch no");
-    let fetch = Client::item(&completed, "dynamicToolCall");
-    assert_eq!(fetch["namespace"], "fake");
-    assert_eq!(fetch["tool"], "Fetch example");
-    assert_eq!(fetch["contentItems"][0]["text"], "page");
+    let fetch = Client::item(&completed, "webSearch");
+    assert_eq!(fetch["query"], "https://example.com");
+    assert_eq!(fetch["action"]["type"], "openPage");
+    assert_eq!(fetch["action"]["url"], "https://example.com");
 
     // Full Access honors the action without prompting or storing a grant.
     let turn = client

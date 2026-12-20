@@ -1,6 +1,6 @@
-# Compatibility with Codex app-server 0.177.3
+# Compatibility with Codex app-server 0.179.0
 
-The wire schema is `protocol/codex-0.177.3.json`. The facade advertises the supported subset below in `initialize`. The [0.170 conformance notes](docs/codex-0.170-conformance.md) document the previous upgrade.
+The wire schema is `protocol/codex-0.179.0.json`. The facade advertises the supported subset below in `initialize`. The [0.170 conformance notes](docs/codex-0.170-conformance.md) document the previous upgrade.
 
 ## Client methods
 
@@ -20,12 +20,15 @@ Accepted requests are validated against the pinned schema before execution, with
 | `thread/list` | `cursor`, `limit`, `sortKey`, `sortDirection`, `modelProviders`, `sourceKinds`, `archived`, `projectId`, `sectionId`, `cwd`, `searchTerm`, `useStateDbOnly`, `parentThreadId`, `ancestorThreadId`, `includedThreadIds` and `excludedThreadIds` (up to 100 IDs each, exclusions win, empty inclusion matches nothing), `attachedToThreadId` (that source’s side chats, including empty ones), `includeAttachedThreads` (requires a non-empty `searchTerm`), `currentAccountOnly` (facade history has no ChatGPT login scope); all records come from facade state. As in Codex, a null `sectionId` selects threads in no section, `sortKey: section_position` lists one `sectionId` in its own order, and attached side chats are listed by parent or an opted-in title search; subagent child threads are excluded by default and selected by `parentThreadId` (direct children), `ancestorThreadId` (all descendants), or `sourceKinds` `subAgent`/`subAgentThreadSpawn`; a relation filter without `sourceKinds` spans all sources |
 | `thread/loaded/list` | `cursor`, `limit` |
 | `thread/search` | Experimental. Case-insensitive name, preview, and visible user and final assistant text, with a matching snippet. Honors sort, archive, source and attached-thread filters. Scopes cursors to the query and sort direction |
-| `thread/turns/list` | `threadId`, `cursor`, `limit`, `sortDirection`, `itemsView` |
-| `thread/items/list` | `threadId`, optional `turnId`, `cursor`, `limit`, `sortDirection`, `deferOutput`. Codex may hand deferred outputs back through `thread/items/read`; the facade keeps every output inline and never sets `outputDeferred` |
-| `thread/items/read` | `threadId`, `turnId`, 1 to 100 `itemIds`; stored order, unknown ids omitted |
+| `thread/turns/list` | `threadId`, `cursor`, `limit`, `sortDirection`, `itemsView`, `deferImages`; returns `itemsRevision` matching `thread/resume` |
+| `thread/items/list` | `threadId`, optional `turnId`, `cursor`, `limit`, `sortDirection`, `deferOutput`, `deferImages`. Codex may hand deferred outputs back through `thread/items/read`; the facade keeps outputs inline and defers inline `data:` images when `deferImages: true` |
+| `thread/items/read` | `threadId`, `turnId`, 1 to 100 `itemIds`, `deferOutput`, `deferImages`; stored order, unknown ids omitted |
+| `thread/images/read` | `threadId`, `turnId`, `itemId`, `index`, optional `sourceKey`; hydrates saved deferred `userMessage` inline `data:` images |
+| `thread/metadata/list` | `threadId`, optional `turnId`, `cursor`, `limit`; projects persisted turn items into `ThreadMetadataEntry` records (`fileEdits`, `mcpToolCall`, `agent`, `command`, `reasoning`, `commentary`, `webSearch`) |
+| `thread/backgroundTerminals/{list,clean,terminate}` | `threadId` (and `processId` for `terminate`); facade threads report no persistent background terminals |
 | `thread/attachmentOwner/list` | `attachmentType`, `identityKey`, `archived`, `cursor`, `limit`; persisted owners. Behind the router, Claude owners follow Codex's |
 | `thread/sample`, `thread/sample/cancel` | A read-only question on the loaded parent's warm process at its latest settled `expectedTurnId`; `null` text when the parent is not eligible. See [prompt predictions](docs/prompt-predictions.md) |
-| `thread/memory/read` | `threadId`; `summary: null`, since Codex memories are not part of a Claude thread |
+| `thread/memory/read`, `thread/memoryMode/set` | `threadId` (and `mode` for `set`); `summary: null`, since Codex memories are not part of a Claude thread; `memoryMode/set` persists the thread preference |
 | `thread/prediction/request` | `-32601`, as genuine Codex 0.166 answers |
 | `feedback/save` | Delegated to genuine Codex, which writes the archive; a Claude thread adds its saved record as an extra log file |
 | `thread/timeline/list` | `threadId`, `cursor`, `limit`; newest bounded page in chronological order, earlier pages via cursor |
@@ -43,12 +46,13 @@ Accepted requests are validated against the pinned schema before execution, with
 | `thread/compact/start` | `threadId`; idle thread with history. Answers `{}`, then runs Claude's `/compact` as a turn without a user message, whose `contextCompaction` item is in progress until Claude's compaction boundary. Context queued by `thread/inject_items` waits for the next user turn. Not available with ACP agents |
 | `thread/queue/{add,list,update,delete,reorder,start}` | Persisted queue with client message identity, notifications, and atomic dequeue/start |
 | `turn/interrupt` | `threadId`, `turnId`; ACK acknowledges the request, `turn/completed` is the terminal event |
+| `turn/settings/update` | `threadId`, `turnId`, `summary` (and empty `environments`); returns `targetUnavailable` when no matching active turn exists, otherwise updates reasoning visibility for that active turn only without mutating thread defaults; unsupported mid-turn overrides fail explicitly |
 | `model/list` | `cursor`, `limit`, `includeHidden`, `modelProvider` (the facade provider ID); native Claude initialize catalog, cached per service process; preserves versioned display names and per-model effort levels, including Fable; models Claude reports as fast-capable advertise Codex's `priority` (Fast) service tier |
 | `account/read` | Returns `account: null`, `requiresOpenaiAuth: false`; `refreshToken: true` rejected |
 | `getAuthStatus` | Legacy desktop discovery; null OpenAI auth method/token, `requiresOpenaiAuth: false`; token flags have no effect for this provider |
 | `config/read` | `includeLayers`, `cwd`; facade defaults and genuine Codex plugin enable state; empty facade origins/layers |
 | `config/batchWrite` | Atomic `upsert` of `model`, `model_reasoning_effort` and `service_tier`; persists in facade state. Plugin-only edits are forwarded to genuine Codex; mixed facade/plugin transactions are rejected |
-| `fs/createDirectory` | Absolute `path`, optional `recursive` (defaults true); creates the desktop task workspace |
+| `fs/createDirectory`, `fs/createUniqueDirectory` | Absolute `path`, optional `recursive` (defaults true); `createUniqueDirectory` atomically claims a unique directory name (`-2`..`-100`, then UUID) and optional immediate `subdirectories` |
 | `fs/getMetadata`, `fs/readDirectory` | Absolute `path`; metadata and direct child entries for the remote project folder picker; follows directory symlinks |
 | `fs/readFile`, `fs/writeFile` | Absolute path, base64 binary payload; 16 MiB regular-file limit |
 | `fs/copy`, `fs/remove` | Absolute paths; explicit recursive copy, recursive removal defaults true; symlinks preserved on copy |
@@ -158,7 +162,7 @@ With `--acp-agent`, the same Codex surface is served by an [Agent Client Protoco
 | Turn | `initialize`, then `session/new` (first turn), `session/resume`, or `session/load` (history replay suppressed), then `session/prompt`. As for Claude, a cleanly finished thread keeps its agent process for `--idle-session-timeout-seconds`, and the next turn with unchanged settings reuses it with another `session/prompt`. If an idle agent wakes up on its own after background work finishes, the facade opens a new turn, handles permission requests normally, and completes and re-parks the session once output settles. A turn that needs a new process resumes or loads the session; an agent with neither cannot continue a thread in a new process. |
 | Instructions | ACP has no system prompt. Base/developer instructions, Codex plugin guidance and the desktop visualization directory are sent once, as a text block ahead of the first prompt of a new session. |
 | Streaming | `agent_message_chunk` → `agentMessage` deltas (one item per message id); `agent_thought_chunk` → `reasoning` (hidden with `summary: none`). |
-| Tools | `tool_call`/`tool_call_update`: `execute` → `commandExecution` (command from `rawInput`, output from content/`rawOutput`, streamed deltas, exit code); `edit`/`delete`/`move` → `fileChange` with unified diffs from ACP diff content; other kinds → `dynamicToolCall` under the provider namespace (falling back to `rawOutput` when `content` is empty). The item type is fixed by the call's first kind. |
+| Tools | `tool_call`/`tool_call_update`: `execute` → `commandExecution` (command from `rawInput`, output from content/`rawOutput`, streamed deltas, exit code); `edit`/`delete`/`move` → `fileChange` with unified diffs from ACP diff content (plus `turn/diff/updated` on completion); `fetch` and web `search` → `webSearch` (`openPage`/`search`); `read` on image files → `imageView`; other kinds → `dynamicToolCall` under the provider namespace (falling back to `rawOutput` when `content` is empty). The item type is fixed by the call's first kind. |
 | Plans, notices | `plan` → `turn/plan/updated`; completed `compaction_update` → `contextCompaction`; `notice` → `warning`. Mode, command, config and session-info updates are ignored. |
 | Approvals | `session/request_permission` → command, file-change or file-read approval by tool kind; other kinds use the generic once/session/deny question. Accept selects the agent's `allow_once` (else `allow_always`) option; decline selects `reject_once`; cancel answers `cancelled` and interrupts. Session grants and `approvalPolicy: never` behave as for Claude. An agent's `$/cancel_request` resolves the pending approval. |
 | Interrupt | `session/cancel`; outstanding permission requests are answered `cancelled`. |

@@ -73,6 +73,7 @@ struct Call {
     deadline: Instant,
     child: Option<String>,
     queued_count: usize,
+    collab_started_ms: Option<u64>,
     phase: CallPhase,
 }
 
@@ -211,6 +212,13 @@ pub(super) struct State {
     seen_revisions: HashMap<String, u64>,
     shutting_down: HashSet<String>,
     dynamic_replies: VecDeque<(Side, Value, Value)>,
+    /// Native `collabAgentToolCall` items synthesized for non-spawn delegation
+    /// calls (`wait`, `sendMessage`, `followupTask`, `interruptAgent`, `listAgents`),
+    /// keyed by parent thread id -> list of `(turn_id, item)`.
+    collab_items: HashMap<String, Vec<(String, Value)>>,
+    /// Raw backend item IDs observed as router-generated parent wake messages,
+    /// so `thread/searchOccurrences` can exclude them without substring heuristics.
+    wake_item_ids: HashSet<String>,
     recovered: bool,
 }
 
@@ -583,6 +591,49 @@ impl Router {
             } else {
                 None
             };
+            let collab_item = call.collab_started_ms.and_then(|started_ms| {
+                let tool = collab_tool_name(&call.name)?;
+                let completed_ms = crate::protocol::now_ms();
+                let item = self.build_collab_item(
+                    id,
+                    tool,
+                    &call,
+                    if result.is_ok() {
+                        "completed"
+                    } else {
+                        "failed"
+                    },
+                    true,
+                );
+                self.send_client(json!({
+                    "method": "item/completed",
+                    "params": {
+                        "threadId": call.parent,
+                        "turnId": call.parent_turn,
+                        "item": item,
+                        "completedAtMs": completed_ms,
+                    }
+                }));
+                let mut timed = item;
+                timed["startedAtMs"] = json!(started_ms);
+                timed["completedAtMs"] = json!(completed_ms);
+                Some((call.parent.clone(), call.parent_turn.clone(), timed))
+            });
+            if let Some((parent_id, turn_id, timed)) = collab_item {
+                let entries = self.agents.collab_items.entry(parent_id).or_default();
+                if let Some((_, existing)) = entries
+                    .iter_mut()
+                    .find(|(t, e)| *t == turn_id && e["id"] == timed["id"])
+                {
+                    *existing = timed;
+                } else {
+                    entries.push((turn_id, timed));
+                    if entries.len() > 256 {
+                        let excess = entries.len() - 256;
+                        entries.drain(..excess);
+                    }
+                }
+            }
             self.agent_reply(call.reply, result.clone());
             if let Some(key) = idem_key
                 && let Some(waiters) = self.agents.idempotent_waiters.remove(&key)
@@ -772,11 +823,20 @@ impl Router {
             .get(&parent)
             .cloned()
             .unwrap_or_else(|| parent_turn.clone());
+        // Enforce task-tree visibility before emitting synthetic collab items so
+        // unauthorized target lookups never leak another tree's agent state.
+        let collab_allowed = collab_tool_name(&name).is_some_and(|tool| {
+            tool == "listAgents"
+                || arguments["agent_id"]
+                    .as_str()
+                    .is_some_and(|target| self.agents.registry.target(&parent, target).is_ok())
+        });
+        let collab_started_ms = collab_allowed.then(crate::protocol::now_ms);
         self.agents.pending.insert(
             id.clone(),
             Call {
                 parent: parent.clone(),
-                parent_turn,
+                parent_turn: parent_turn.clone(),
                 parent_root,
                 side,
                 name: name.clone(),
@@ -785,9 +845,23 @@ impl Router {
                 deadline: Instant::now() + Duration::from_millis(timeout),
                 child: None,
                 queued_count: 0,
+                collab_started_ms,
                 phase: CallPhase::Simple,
             },
         );
+        if let (Some(tool), Some(started_ms)) = (collab_tool_name(&name), collab_started_ms) {
+            let item =
+                self.build_collab_item(&id, tool, &self.agents.pending[&id], "inProgress", false);
+            self.send_client(json!({
+                "method": "item/started",
+                "params": {
+                    "threadId": parent,
+                    "turnId": parent_turn,
+                    "item": item,
+                    "startedAtMs": started_ms,
+                }
+            }));
+        }
         if name == "list_capabilities" {
             let filter_harness: Option<Harness> = arguments
                 .get("harness")
@@ -1547,6 +1621,7 @@ impl Router {
                             agent.turn_id = Some(turn.into());
                             if agent.running() {
                                 agent.status = "running".into();
+                                sync_spawn_item_state(agent);
                                 self.agents.active.insert(child.clone(), turn.into());
                             }
                         }
@@ -1702,6 +1777,7 @@ impl Router {
                 agent.report = None;
                 agent.turn_id = None;
                 agent.owner_pid = self.owner_pid;
+                sync_spawn_item_state(agent);
                 let updated = agent.clone();
                 let params = pending.child_turn(&child, &messages.join("\n\n"));
                 self.agents.owned.insert(child.clone());
@@ -2172,6 +2248,7 @@ impl Router {
         if !agent.running() {
             agent.thread["status"] = json!({"type":"idle"});
         }
+        sync_spawn_item_state(agent);
         let snapshot = agent.clone();
         if let Err(error) = self.agents.registry.save(&snapshot) {
             note!("Cannot persist delegation state: {error:#}");
@@ -2290,6 +2367,7 @@ impl Router {
                             agent.turn_id = Some(turn.into());
                             agent.status = "running".into();
                             agent.spawn_accepted = true;
+                            sync_spawn_item_state(agent);
                         }
                         if let Some(agent) = self.agents.registry.agents.get(thread).cloned() {
                             let _ = self.agents.registry.save(&agent);
@@ -2651,7 +2729,152 @@ impl Router {
         }
     }
 
-    pub(super) fn expand_wake_item_notification(&self, method: &str, message: Value) -> Vec<Value> {
+    fn enrich_subagent_activity(&self, activity: &mut Value) {
+        if let Some(child_id) = activity["agentThreadId"].as_str()
+            && let Some(agent) = self.agents.registry.agents.get(child_id)
+        {
+            if activity["model"].is_null() {
+                let model = agent
+                    .thread
+                    .get("model")
+                    .filter(|v| v.is_string())
+                    .or_else(|| agent.spawn_item.get("model").filter(|v| v.is_string()));
+                if let Some(model) = model {
+                    activity["model"] = model.clone();
+                }
+            }
+            if activity["reasoningEffort"].is_null() {
+                let effort = agent
+                    .thread
+                    .get("reasoningEffort")
+                    .filter(|v| v.is_string())
+                    .or_else(|| {
+                        agent
+                            .spawn_item
+                            .get("reasoningEffort")
+                            .filter(|v| v.is_string())
+                    });
+                if let Some(effort) = effort {
+                    activity["reasoningEffort"] = effort.clone();
+                }
+            }
+        }
+    }
+
+    fn build_collab_item(
+        &self,
+        call_id: &str,
+        tool: &str,
+        call: &Call,
+        status: &str,
+        include_states: bool,
+    ) -> Value {
+        let mut receiver_ids: Vec<String> = Vec::new();
+        let mut states = serde_json::Map::new();
+        let mut model = Value::Null;
+        let mut effort = Value::Null;
+        if tool == "listAgents" {
+            let root = self.agents.registry.root(&call.parent).to_owned();
+            for agent in self
+                .agents
+                .registry
+                .agents
+                .values()
+                .filter(|agent| agent.root == root)
+            {
+                receiver_ids.push(agent.id.clone());
+                if include_states {
+                    states.insert(
+                        agent.id.clone(),
+                        json!({
+                            "status": collab_agent_status(&agent.status),
+                            "message": agent.report,
+                        }),
+                    );
+                }
+            }
+        } else if let Some(target_id) = call.arguments["agent_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+        {
+            if let Ok(agent) = self.agents.registry.target(&call.parent, target_id) {
+                receiver_ids.push(target_id.to_owned());
+                model = agent
+                    .thread
+                    .get("model")
+                    .filter(|v| v.is_string())
+                    .cloned()
+                    .or_else(|| agent.spawn_item.get("model").cloned())
+                    .unwrap_or(Value::Null);
+                effort = agent
+                    .thread
+                    .get("reasoningEffort")
+                    .filter(|v| v.is_string())
+                    .cloned()
+                    .or_else(|| agent.spawn_item.get("reasoningEffort").cloned())
+                    .unwrap_or(Value::Null);
+                if include_states {
+                    states.insert(
+                        target_id.to_owned(),
+                        json!({
+                            "status": collab_agent_status(&agent.status),
+                            "message": agent.report,
+                        }),
+                    );
+                }
+            } else if include_states {
+                states.insert(
+                    target_id.to_owned(),
+                    json!({"status": "notFound", "message": null}),
+                );
+            }
+        }
+        let prompt = call.arguments["message"]
+            .as_str()
+            .map(|s| json!(s))
+            .unwrap_or(Value::Null);
+        json!({
+            "type": "collabAgentToolCall",
+            "id": format!("collab-{call_id}"),
+            "tool": tool,
+            "status": status,
+            "senderThreadId": call.parent,
+            "receiverThreadIds": receiver_ids,
+            "prompt": prompt,
+            "model": model,
+            "reasoningEffort": effort,
+            "agentsStates": Value::Object(states),
+        })
+    }
+
+    pub(super) fn prepare_agent_items_read(&self, message: &mut Value) {
+        let Some(ids) = message
+            .pointer_mut("/params/itemIds")
+            .and_then(Value::as_array_mut)
+        else {
+            return;
+        };
+        let mut mapped = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::new();
+        for id in ids.iter() {
+            let raw = id
+                .as_str()
+                .map(strip_synthetic_subagent_suffix)
+                .unwrap_or("");
+            if !raw.is_empty() && seen.insert(raw.to_owned()) {
+                mapped.push(json!(raw));
+            } else if raw.is_empty() {
+                mapped.push(id.clone());
+            }
+        }
+        *ids = mapped;
+    }
+
+    pub(super) fn expand_wake_item_notification(
+        &mut self,
+        method: &str,
+        message: Value,
+    ) -> Vec<Value> {
         if !matches!(method, "item/started" | "item/completed") {
             return vec![message];
         }
@@ -2660,9 +2883,13 @@ impl Router {
         else {
             return vec![message];
         };
+        if let Some(raw_id) = message["params"]["item"]["id"].as_str() {
+            self.agents.wake_item_ids.insert(raw_id.to_owned());
+        }
         activities
             .into_iter()
-            .map(|activity| {
+            .map(|mut activity| {
+                self.enrich_subagent_activity(&mut activity);
                 let mut cloned = message.clone();
                 cloned["params"]["item"] = activity;
                 cloned
@@ -2670,7 +2897,10 @@ impl Router {
             .collect()
     }
 
-    fn decorate_agent_turn(&self, turn: &mut Value) {
+    fn decorate_agent_turn(&mut self, turn: &mut Value) {
+        if turn["itemsView"] == "notLoaded" {
+            return;
+        }
         let Some(id) = turn["id"].as_str().map(str::to_owned) else {
             return;
         };
@@ -2678,7 +2908,13 @@ impl Router {
             let mut rewritten = Vec::with_capacity(items.len());
             for item in items.drain(..) {
                 if let Some(activities) = crate::orchestrator::wake_user_message_activities(&item) {
-                    rewritten.extend(activities);
+                    if let Some(raw_id) = item["id"].as_str() {
+                        self.agents.wake_item_ids.insert(raw_id.to_owned());
+                    }
+                    for mut activity in activities {
+                        self.enrich_subagent_activity(&mut activity);
+                        rewritten.push(activity);
+                    }
                 } else {
                     rewritten.push(item);
                 }
@@ -2698,16 +2934,53 @@ impl Router {
                     items.push(agent.spawn_item.clone());
                 }
             }
+            for entries in self.agents.collab_items.values() {
+                for (turn_id, item) in entries {
+                    if *turn_id == id && !items.iter().any(|existing| existing["id"] == item["id"])
+                    {
+                        items.push(item.clone());
+                    }
+                }
+            }
         }
+    }
+
+    fn mix_delegation_revision(&self, thread_id: &str, revision: &mut Value) {
+        let Some(base) = revision.as_str() else {
+            return;
+        };
+        let spawns: Vec<&Value> = self
+            .agents
+            .registry
+            .agents
+            .values()
+            .filter(|agent| agent.parent == thread_id)
+            .map(|agent| &agent.spawn_item)
+            .collect();
+        let collab = self.agents.collab_items.get(thread_id);
+        if spawns.is_empty() && collab.is_none_or(Vec::is_empty) {
+            return;
+        }
+        let payload = serde_json::to_vec(&(&spawns, collab)).unwrap_or_default();
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in &payload {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        *revision = json!(format!("{base}:d{h:016x}"));
     }
 
     pub(super) fn decorate_agent_pages(
         &mut self,
         method: &str,
-        _params: &Value,
+        params: &Value,
         message: &mut Value,
     ) {
         self.sync_shared_agents();
+        let thread_id = params["threadId"]
+            .as_str()
+            .or_else(|| message.pointer("/result/thread/id").and_then(Value::as_str))
+            .map(str::to_owned);
         if method == "thread/turns/list"
             && let Some(turns) = message["result"]["data"].as_array_mut()
         {
@@ -2715,12 +2988,122 @@ impl Router {
                 self.decorate_agent_turn(turn);
             }
         }
+        if matches!(method, "thread/items/list" | "thread/items/read")
+            && let Some(entries) = message["result"]["data"].as_array_mut()
+        {
+            let requested_ids: Option<HashSet<&str>> = if method == "thread/items/read" {
+                params["itemIds"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            } else {
+                None
+            };
+            let mut rewritten = Vec::with_capacity(entries.len());
+            for entry in entries.drain(..) {
+                if let Some(activities) =
+                    crate::orchestrator::wake_user_message_activities(&entry["item"])
+                {
+                    if let Some(raw_id) = entry["item"]["id"].as_str() {
+                        self.agents.wake_item_ids.insert(raw_id.to_owned());
+                    }
+                    for mut activity in activities {
+                        if let Some(requested) = &requested_ids
+                            && !activity["id"]
+                                .as_str()
+                                .is_some_and(|aid| requested.contains(aid))
+                        {
+                            continue;
+                        }
+                        self.enrich_subagent_activity(&mut activity);
+                        let mut cloned = entry.clone();
+                        if activity.get("startedAtMs").is_none()
+                            && let Some(started) = entry.get("startedAtMs")
+                        {
+                            activity["startedAtMs"] = started.clone();
+                        }
+                        if activity.get("completedAtMs").is_none()
+                            && let Some(completed) = entry.get("completedAtMs")
+                        {
+                            activity["completedAtMs"] = completed.clone();
+                        }
+                        cloned["item"] = activity;
+                        rewritten.push(cloned);
+                    }
+                } else if requested_ids.as_ref().is_none_or(|requested| {
+                    entry["item"]["id"]
+                        .as_str()
+                        .is_some_and(|id| requested.contains(id))
+                }) {
+                    rewritten.push(entry);
+                }
+            }
+            *entries = rewritten;
+        }
+        if method == "thread/timeline/list"
+            && let Some(entries) = message["result"]["data"].as_array_mut()
+        {
+            const POSITION_STRIDE: u64 = 1024;
+            let mut rewritten = Vec::with_capacity(entries.len());
+            for mut entry in entries.drain(..) {
+                let raw_pos = entry["position"].as_u64();
+                if entry["type"] == "item"
+                    && let Some(activities) =
+                        crate::orchestrator::wake_user_message_activities(&entry["item"])
+                {
+                    if let Some(raw_id) = entry["item"]["id"].as_str() {
+                        self.agents.wake_item_ids.insert(raw_id.to_owned());
+                    }
+                    for (sub_idx, mut activity) in activities.into_iter().enumerate() {
+                        self.enrich_subagent_activity(&mut activity);
+                        let mut cloned = entry.clone();
+                        if let Some(pos) = raw_pos {
+                            cloned["position"] = json!(
+                                pos.saturating_mul(POSITION_STRIDE)
+                                    .saturating_add(sub_idx as u64)
+                            );
+                        }
+                        cloned["item"] = activity;
+                        rewritten.push(cloned);
+                    }
+                } else {
+                    if entry["type"] == "item" && entry["item"]["type"] == "subAgentActivity" {
+                        self.enrich_subagent_activity(&mut entry["item"]);
+                    }
+                    if let Some(pos) = raw_pos {
+                        entry["position"] = json!(pos.saturating_mul(POSITION_STRIDE));
+                    }
+                    rewritten.push(entry);
+                }
+            }
+            *entries = rewritten;
+        }
+        if method == "thread/searchOccurrences"
+            && let Some(entries) = message["result"]["data"].as_array_mut()
+        {
+            entries.retain(|entry| {
+                let known_wake_id = entry["itemId"]
+                    .as_str()
+                    .is_some_and(|id| self.agents.wake_item_ids.contains(id));
+                let exact_wake_snippet = entry["snippet"].as_str().is_some_and(|snippet| {
+                    crate::orchestrator::parse_wake_message(snippet).is_some()
+                });
+                !known_wake_id && !exact_wake_snippet
+            });
+        }
         if let Some(turns) = message
             .pointer_mut("/result/initialTurnsPage/data")
             .and_then(Value::as_array_mut)
         {
             for turn in turns {
                 self.decorate_agent_turn(turn);
+            }
+        }
+        if let Some(tid) = thread_id.as_deref() {
+            if let Some(rev) = message.pointer_mut("/result/itemsRevision") {
+                self.mix_delegation_revision(tid, rev);
+            }
+            if let Some(rev) = message.pointer_mut("/result/initialTurnsPage/itemsRevision") {
+                self.mix_delegation_revision(tid, rev);
             }
         }
     }
@@ -3089,6 +3472,7 @@ impl Router {
         self.agents.remote_turns.remove(thread);
         self.agents.snapshots.remove(thread);
         self.agents.stale_snapshots.remove(thread);
+        self.agents.collab_items.remove(thread);
         // Shared listings would otherwise keep showing a deleted delegate.
         if let Some(agent) = self.agents.registry.agents.get(thread).cloned()
             && !agent.running()
@@ -3401,6 +3785,50 @@ fn process_alive(pid: u32) -> bool {
     unsafe {
         libc::kill(pid as i32, 0) == 0
             || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+}
+
+fn collab_tool_name(name: &str) -> Option<&'static str> {
+    match name {
+        "wait_agent" => Some("wait"),
+        "send_message" => Some("sendMessage"),
+        "followup_task" => Some("followupTask"),
+        "interrupt_agent" => Some("interruptAgent"),
+        "list_agents" => Some("listAgents"),
+        _ => None,
+    }
+}
+
+fn collab_agent_status(status: &str) -> &'static str {
+    match status {
+        "starting" | "pending" | "pendingInit" => "pendingInit",
+        "running" | "interrupting" => "running",
+        "completed" => "completed",
+        "interrupted" => "interrupted",
+        "shutdown" => "shutdown",
+        "notFound" => "notFound",
+        _ => "errored",
+    }
+}
+
+fn sync_spawn_item_state(agent: &mut Agent) {
+    if agent.spawn_item.is_object() {
+        let collab_status = collab_agent_status(&agent.status);
+        agent.spawn_item["agentsStates"][&agent.id] = json!({
+            "status": collab_status,
+            "message": agent.report,
+        });
+    }
+}
+
+fn strip_synthetic_subagent_suffix(id: &str) -> &str {
+    if let Some((base, rest)) = id.rsplit_once(":subagent:")
+        && !base.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        base
+    } else {
+        id
     }
 }
 
@@ -4379,5 +4807,338 @@ mod tests {
         assert_eq!(turns[1]["items"][1]["type"], "subAgentActivity");
         assert_eq!(turns[1]["items"][1]["id"], "wake-item-2:subagent:1");
         assert_eq!(turns[1]["items"][2]["type"], "agentMessage");
+    }
+
+    #[test]
+    fn delegation_pages_timestamps_model_agent_path_spawn_status_and_collab_items() {
+        let (client, mut client_rx) = mpsc::channel(64);
+        let (codex, _codex_rx) = mpsc::channel(64);
+        let mut router = Router::new(client, codex, HashMap::new(), Vec::new());
+
+        let child_id = "child-enrich-1";
+        let agent = Agent {
+            id: child_id.into(),
+            parent: "parent-1".into(),
+            root: "parent-1".into(),
+            depth: 1,
+            name: "Async Reviewer".into(),
+            harness: Harness::Claude,
+            status: "running".into(),
+            turn_id: Some("ct-1".into()),
+            report: None,
+            queued: vec![],
+            spawn_parent_turn: "turn-spawn".into(),
+            owner_pid: std::process::id(),
+            archived: false,
+            spawn_item: json!({
+                "type": "collabAgentToolCall",
+                "id": "call-spawn-1",
+                "tool": "spawnAgent",
+                "status": "completed",
+                "senderThreadId": "parent-1",
+                "receiverThreadIds": [child_id],
+                "prompt": "Review diff",
+                "model": "claude-opus-4-7",
+                "reasoningEffort": "high",
+                "agentsStates": {child_id: {"status": "running", "message": null}},
+            }),
+            thread: json!({
+                "id": child_id,
+                "model": "claude-opus-4-7",
+                "reasoningEffort": "high",
+                "status": {"type": "active", "activeFlags": []},
+            }),
+            worktree: None,
+            notify_parent: true,
+            idempotency_key: None,
+            spawn_accepted: true,
+        };
+        // Decorated child thread carries aligned agent_path.
+        let mut decorated_thread = agent.thread.clone();
+        agent.decorate(&mut decorated_thread);
+        assert_eq!(
+            decorated_thread["source"]["subAgent"]["thread_spawn"]["agent_path"],
+            "/root/Async Reviewer"
+        );
+        router.agents.registry.agents.insert(child_id.into(), agent);
+
+        // mark_agent updates spawn_item's agentsStates to terminal status + report.
+        router.mark_agent(child_id, "completed", Some("LGTM".into()));
+        let updated = &router.agents.registry.agents[child_id];
+        assert_eq!(
+            updated.spawn_item["agentsStates"][child_id],
+            json!({"status": "completed", "message": "LGTM"})
+        );
+
+        let single_wake = format!(
+            "Delegated agent \"Async Reviewer\" ({child_id}) finished (completed). Read its report with comradex_agents wait_agent {{\"agent_id\":\"{child_id}\",\"timeout_ms\":0}} or list_agents."
+        );
+
+        // thread/items/list rewrites wake userMessage -> subAgentActivity, preserves
+        // timestamps, and enriches model + reasoningEffort from the registry.
+        let mut items_list = json!({
+            "id": 10,
+            "result": {
+                "data": [{
+                    "turnId": "turn-wake",
+                    "startedAtMs": 1000,
+                    "completedAtMs": 1005,
+                    "item": {
+                        "id": "wake-1",
+                        "type": "userMessage",
+                        "startedAtMs": 1000,
+                        "completedAtMs": 1005,
+                        "content": [{"type": "text", "text": single_wake, "text_elements": []}]
+                    }
+                }]
+            }
+        });
+        router.decorate_agent_pages("thread/items/list", &json!({}), &mut items_list);
+        let entry = &items_list["result"]["data"][0];
+        assert_eq!(entry["item"]["type"], "subAgentActivity");
+        assert_eq!(entry["item"]["startedAtMs"], 1000);
+        assert_eq!(entry["item"]["completedAtMs"], 1005);
+        assert_eq!(entry["item"]["model"], "claude-opus-4-7");
+        assert_eq!(entry["item"]["reasoningEffort"], "high");
+
+        // thread/timeline/list rewrites wake userMessage -> subAgentActivity.
+        let mut timeline = json!({
+            "id": 11,
+            "result": {
+                "data": [{
+                    "type": "item",
+                    "position": 1,
+                    "turnId": "turn-wake",
+                    "item": {
+                        "id": "wake-1",
+                        "type": "userMessage",
+                        "content": [{"type": "text", "text": single_wake, "text_elements": []}]
+                    }
+                }]
+            }
+        });
+        router.decorate_agent_pages("thread/timeline/list", &json!({}), &mut timeline);
+        assert_eq!(
+            timeline["result"]["data"][0]["item"]["type"],
+            "subAgentActivity"
+        );
+        assert_eq!(
+            timeline["result"]["data"][0]["item"]["model"],
+            "claude-opus-4-7"
+        );
+
+        // thread/searchOccurrences drops synthetic wake snippets while keeping user matches.
+        let mut occ = json!({
+            "id": 12,
+            "result": {
+                "data": [
+                    {"turnId": "t1", "itemId": "wake-1", "snippet": single_wake},
+                    {"turnId": "t2", "itemId": "u1", "snippet": "Please check the Async Reviewer results."}
+                ]
+            }
+        });
+        router.decorate_agent_pages("thread/searchOccurrences", &json!({}), &mut occ);
+        assert_eq!(occ["result"]["data"].as_array().unwrap().len(), 1);
+        assert_eq!(occ["result"]["data"][0]["itemId"], "u1");
+
+        // Non-spawn delegation call (wait_agent) emits native collabAgentToolCall
+        // item/started + item/completed and populates decorate_agent_turn.
+        router
+            .agents
+            .active
+            .insert("parent-1".into(), "turn-wait".into());
+        let (reply_tx, mut reply_rx) = mpsc::channel(4);
+        router.agent_call(
+            Side::Codex,
+            "parent-1".into(),
+            "wait_agent".into(),
+            json!({"agent_id": child_id, "timeout_ms": 0}),
+            Reply::Mcp {
+                id: json!(99),
+                sender: reply_tx,
+            },
+        );
+        let _ = reply_rx.try_recv().expect("wait_agent reply");
+        let events = drain_messages(&mut client_rx);
+        let started = events
+            .iter()
+            .find(|e| e["method"] == "item/started" && e["params"]["item"]["tool"] == "wait")
+            .expect("wait collab item/started");
+        assert_eq!(started["params"]["item"]["status"], "inProgress");
+        let completed = events
+            .iter()
+            .find(|e| e["method"] == "item/completed" && e["params"]["item"]["tool"] == "wait")
+            .expect("wait collab item/completed");
+        assert_eq!(completed["params"]["item"]["status"], "completed");
+        assert_eq!(
+            completed["params"]["item"]["agentsStates"][child_id]["status"],
+            "completed"
+        );
+        assert_eq!(
+            completed["params"]["item"]["agentsStates"][child_id]["message"],
+            "LGTM"
+        );
+
+        let mut turn_reload = json!({"id": "turn-wait", "items": []});
+        router.decorate_agent_turn(&mut turn_reload);
+        assert!(
+            turn_reload["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "collabAgentToolCall" && item["tool"] == "wait")
+        );
+
+        // `notLoaded` turns must keep `items` empty.
+        let mut not_loaded = json!({"id": "turn-wait", "itemsView": "notLoaded", "items": []});
+        router.decorate_agent_turn(&mut not_loaded);
+        assert!(not_loaded["items"].as_array().unwrap().is_empty());
+
+        // Cross-tree target lookup must not emit collab items or leak state.
+        router
+            .agents
+            .active
+            .insert("other-parent".into(), "turn-other".into());
+        let (bad_tx, mut bad_rx) = mpsc::channel(4);
+        router.agent_call(
+            Side::Codex,
+            "other-parent".into(),
+            "wait_agent".into(),
+            json!({"agent_id": child_id, "timeout_ms": 0}),
+            Reply::Mcp {
+                id: json!(100),
+                sender: bad_tx,
+            },
+        );
+        let _ = bad_rx.try_recv().expect("unauthorized wait_agent reply");
+        assert!(drain_messages(&mut client_rx).is_empty());
+
+        // Synthetic subagent IDs round-trip through prepare_agent_items_read + decorate_agent_pages.
+        let multi_wake = "Delegated agent updates:\n- \"Worker One\" (child-1): finished (completed)\n- \"Worker Two\" (child-2): blocked on approval request (exec, id req-9)\nRead updated statuses and reports with comradex_agents list_agents or wait_agent.";
+        let mut req = json!({
+            "id": 13,
+            "method": "thread/items/read",
+            "params": {"threadId": "parent-1", "turnId": "t-w", "itemIds": ["wake-multi:subagent:1"]}
+        });
+        let orig_params = req["params"].clone();
+        router.prepare_agent_items_read(&mut req);
+        assert_eq!(req["params"]["itemIds"], json!(["wake-multi"]));
+        let mut read_resp = json!({
+            "id": 13,
+            "result": {
+                "data": [{
+                    "turnId": "t-w",
+                    "item": {
+                        "id": "wake-multi",
+                        "type": "userMessage",
+                        "content": [{"type": "text", "text": multi_wake, "text_elements": []}]
+                    }
+                }]
+            }
+        });
+        router.decorate_agent_pages("thread/items/read", &orig_params, &mut read_resp);
+        let read_data = read_resp["result"]["data"].as_array().unwrap();
+        assert_eq!(read_data.len(), 1);
+        assert_eq!(read_data[0]["item"]["id"], "wake-multi:subagent:1");
+        assert_eq!(read_data[0]["item"]["agentThreadId"], "child-2");
+
+        // Multi-wake timeline expansion renumbers positions monotonically without duplicates.
+        let mut multi_tl = json!({
+            "id": 14,
+            "result": {
+                "data": [
+                    {"type": "item", "position": 5, "turnId": "t-w", "item": {
+                        "id": "wake-multi", "type": "userMessage",
+                        "content": [{"type": "text", "text": multi_wake, "text_elements": []}]
+                    }},
+                    {"type": "turnCompleted", "position": 6, "turnId": "t-w", "status": "completed"}
+                ]
+            }
+        });
+        router.decorate_agent_pages("thread/timeline/list", &json!({}), &mut multi_tl);
+        let tl_positions: Vec<u64> = multi_tl["result"]["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["position"].as_u64().unwrap())
+            .collect();
+        assert_eq!(tl_positions, vec![5 * 1024, 5 * 1024 + 1, 6 * 1024]);
+        // Adjacent page starting at raw position 7 stays strictly greater with no collision.
+        let mut next_tl = json!({
+            "id": 140,
+            "result": {
+                "data": [{"type": "turnStarted", "position": 7, "turn_id": "t-next"}]
+            }
+        });
+        router.decorate_agent_pages("thread/timeline/list", &json!({}), &mut next_tl);
+        assert!(
+            next_tl["result"]["data"][0]["position"].as_u64().unwrap()
+                > *tl_positions.last().unwrap()
+        );
+
+        // Non-wake ordinary item whose ID is requested via a fake `:subagent:0`
+        // suffix must NOT leak the unrelated base item back.
+        let mut spoof_req = json!({
+            "id": 141,
+            "method": "thread/items/read",
+            "params": {"threadId": "parent-1", "turnId": "t-w", "itemIds": ["ordinary-1:subagent:0"]}
+        });
+        let spoof_orig = spoof_req["params"].clone();
+        router.prepare_agent_items_read(&mut spoof_req);
+        let mut spoof_resp = json!({
+            "id": 141,
+            "result": {
+                "data": [{
+                    "turnId": "t-w",
+                    "item": {"id": "ordinary-1", "type": "agentMessage", "text": "hello"}
+                }]
+            }
+        });
+        router.decorate_agent_pages("thread/items/read", &spoof_orig, &mut spoof_resp);
+        assert!(spoof_resp["result"]["data"].as_array().unwrap().is_empty());
+
+        // itemsRevision reflects delegation state mutations, and transient statuses map cleanly.
+        assert_eq!(collab_agent_status("starting"), "pendingInit");
+        assert_eq!(collab_agent_status("interrupting"), "running");
+        let mut rev_a = json!({"id": 15, "result": {"data": [], "itemsRevision": "1:abcd"}});
+        router.decorate_agent_pages(
+            "thread/turns/list",
+            &json!({"threadId": "parent-1"}),
+            &mut rev_a,
+        );
+        let rev_before = rev_a["result"]["itemsRevision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        router.mark_agent(child_id, "errored", Some("boom".into()));
+        let mut rev_b = json!({"id": 16, "result": {"data": [], "itemsRevision": "1:abcd"}});
+        router.decorate_agent_pages(
+            "thread/turns/list",
+            &json!({"threadId": "parent-1"}),
+            &mut rev_b,
+        );
+        assert_ne!(
+            rev_before,
+            rev_b["result"]["itemsRevision"].as_str().unwrap()
+        );
+
+        // Router forwards facade thread/sample/textDelta when a matching sample is in flight.
+        router.forwarded.insert(
+            (Side::Claude, id_key(&json!("sample-42"))),
+            Forwarded {
+                method: "thread/sample".into(),
+                params: json!({"threadId": "parent-1"}),
+                delegation_scope: None,
+                cua_config: None,
+            },
+        );
+        router.backend_message(
+            Side::Claude,
+            json!({"method": "thread/sample/textDelta", "params": {"requestId": "sample-42", "delta": "hi"}}),
+        );
+        let sample_events = drain_messages(&mut client_rx);
+        assert_eq!(sample_events.len(), 1);
+        assert_eq!(sample_events[0]["method"], "thread/sample/textDelta");
+        assert_eq!(sample_events[0]["params"]["delta"], "hi");
     }
 }

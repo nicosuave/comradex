@@ -94,7 +94,8 @@ fn candidates(turn: &Value) -> impl Iterator<Item = &Value> {
         .into_iter()
         .flatten()
         .filter(move |item| {
-            item["type"] == "userMessage"
+            (item["type"] == "userMessage"
+                && crate::orchestrator::wake_user_message_activities(item).is_none())
                 || (final_answer.is_some() && item["id"].as_str() == final_answer)
         })
 }

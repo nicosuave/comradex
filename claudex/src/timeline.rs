@@ -12,9 +12,20 @@ pub fn list(thread_id: &str, turns: &[Value], params: &Value) -> RpcResult<Value
             "turn_id":turn["id"],"turnId":turn["id"],
             "started_at":turn["startedAt"],"startedAt":turn["startedAt"]}));
         for item in turn["items"].as_array().into_iter().flatten() {
-            entries.push(
-                json!({"type":"item","position":entries.len(),"turnId":turn["id"],"item":item}),
-            );
+            if let Some(activities) = crate::orchestrator::wake_user_message_activities(item) {
+                for activity in activities {
+                    entries.push(json!({
+                        "type": "item",
+                        "position": entries.len(),
+                        "turnId": turn["id"],
+                        "item": activity
+                    }));
+                }
+            } else {
+                entries.push(
+                    json!({"type":"item","position":entries.len(),"turnId":turn["id"],"item":item}),
+                );
+            }
         }
         if turn["status"] != "inProgress" {
             entries.push(json!({"type":"turnCompleted","position":entries.len(),
