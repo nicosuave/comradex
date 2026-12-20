@@ -423,6 +423,7 @@ pub fn child_params_with_options(
                 );
             }
             params["sandboxPolicy"] = sandbox;
+            params["threadSource"] = json!("subagent");
             if let Some(effort) = options.effort {
                 params["effort"] = json!(effort);
             }

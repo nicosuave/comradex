@@ -114,6 +114,15 @@ fn main() {
     let mut hanging = false;
     let mut background = false;
     let mut prompts = 0;
+    let mut current_model = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--model="))
+        .unwrap_or("fake-claude")
+        .to_owned();
+    let mut current_effort: Option<String> = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--effort="))
+        .map(str::to_owned);
     let mut predictions = 0;
     let mut pending_prediction: Option<String> = None;
     // With --fake-mcp-pending, a server reports connecting for the first status polls.
@@ -248,6 +257,43 @@ fn main() {
                             );
                         }
                     }
+                    Some("set_model") => {
+                        let requested = value["request"]["model"].as_str().unwrap_or("");
+                        if requested == "reject-live-model"
+                            || args.iter().any(|arg| arg == "--fake-reject-live-controls")
+                        {
+                            emit(
+                                json!({"type":"control_response","response":{"subtype":"error","request_id":request_id,"error":"live set_model rejected"}}),
+                            );
+                        } else {
+                            current_model = requested.to_owned();
+                            emit(
+                                json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":{}}}),
+                            );
+                        }
+                    }
+                    Some("apply_flag_settings") => {
+                        if args.iter().any(|arg| arg == "--fake-reject-live-controls") {
+                            emit(
+                                json!({"type":"control_response","response":{"subtype":"error","request_id":request_id,"error":"live apply_flag_settings rejected"}}),
+                            );
+                        } else {
+                            let effort = &value["request"]["settings"]["effortLevel"];
+                            current_effort = effort.as_str().map(str::to_owned);
+                            emit(
+                                json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":{}}}),
+                            );
+                        }
+                    }
+                    Some("get_context_usage") => {
+                        let raw_max_tokens = match current_model.as_str() {
+                            "opus" | "fable" | "sonnet" => 1_000_000,
+                            _ => 200_000,
+                        };
+                        emit(
+                            json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":{"rawMaxTokens":raw_max_tokens,"maxTokens":raw_max_tokens,"model":current_model}}}),
+                        );
+                    }
                     Some("interrupt") => {
                         emit(
                             json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":{}}}),
@@ -364,6 +410,16 @@ fn main() {
                         emit(json!({"type":"stream_event","session_id":session,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Working"}}}));
                     }
                     "process-info" => finish(session, &format!("process {} prompt {prompts}", std::process::id()), false),
+                    "live-state" => finish(session, &json!({"pid":std::process::id(),"prompts":prompts,"model":current_model,"effort":current_effort}).to_string(), false),
+                    "rate-limit-rejected" => {
+                        emit(json!({"type":"rate_limit_event","session_id":session,"parent_tool_use_id":null,"rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1893456000}}));
+                        emit(json!({"type":"assistant","session_id":session,"uuid":uuid::Uuid::new_v4().to_string(),"parent_tool_use_id":null,"error":"rate_limit","api_error_status":429,"message":{"id":"msg_rl","type":"message","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"You've hit your limit"}],"usage":{"input_tokens":0,"output_tokens":0}}}));
+                        emit(json!({"type":"result","subtype":"success","is_error":true,"api_error_status":429,"result":"","errors":[],"session_id":session,"duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0.0,"usage":{"input_tokens":0,"output_tokens":0},"modelUsage":{},"permission_denials":[]}));
+                    }
+                    "server-overloaded-529" => {
+                        emit(json!({"type":"assistant","session_id":session,"uuid":uuid::Uuid::new_v4().to_string(),"parent_tool_use_id":null,"error":"overloaded","api_error_status":529,"message":{"id":"msg_529","type":"message","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"Overloaded"}],"usage":{"input_tokens":0,"output_tokens":0}}}));
+                        emit(json!({"type":"result","subtype":"success","is_error":true,"api_error_status":529,"result":"Overloaded","errors":[],"session_id":session,"duration_ms":1,"duration_api_ms":1,"num_turns":1,"total_cost_usd":0.0,"usage":{"input_tokens":0,"output_tokens":0},"modelUsage":{},"permission_denials":[]}));
+                    }
                     "mcp-info" => finish(session, &format!("prompted while MCP connecting: {prompted_while_connecting}"), false),
                     "fast-info" => {
                         // Claude reads fast mode for SDK sessions only from flag settings.

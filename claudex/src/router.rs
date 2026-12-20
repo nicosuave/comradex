@@ -385,7 +385,7 @@ struct Facade {
     sender: Option<mpsc::Sender<Value>>,
     initialized: bool,
     models: Option<Vec<Value>>,
-    models_requested: bool,
+    models_in_flight: bool,
 }
 
 pub struct Router {
@@ -1566,10 +1566,20 @@ impl Router {
     }
 
     fn request_facade_models(&mut self, side: Side) {
-        if !self.facade_available(side) || self.facades[&side].models_requested {
+        if !self.facade_available(side)
+            || self.facades[&side].models.is_some()
+            || self.facades[&side].models_in_flight
+        {
             return;
         }
-        self.facades.get_mut(&side).unwrap().models_requested = true;
+        self.refresh_facade_models(side);
+    }
+
+    fn refresh_facade_models(&mut self, side: Side) {
+        if !self.facade_available(side) || self.facades[&side].models_in_flight {
+            return;
+        }
+        self.facades.get_mut(&side).unwrap().models_in_flight = true;
         self.internal_request(
             side,
             "model/list",
@@ -1774,7 +1784,7 @@ impl Router {
             {
                 self.request_local_provider_models();
                 for side in self.available_facades() {
-                    self.request_facade_models(side);
+                    self.refresh_facade_models(side);
                 }
                 self.start_merge(id, MergeKind::Models, params);
             }
@@ -2319,11 +2329,10 @@ impl Router {
     }
 
     fn finish_merges(&mut self) {
-        let models_ready = self
-            .available_facades()
-            .into_iter()
-            .all(|side| self.facades[&side].models.is_some())
-            && !self.local_provider_refreshing;
+        let models_ready = self.available_facades().into_iter().all(|side| {
+            let facade = &self.facades[&side];
+            facade.models.is_some() && !facade.models_in_flight
+        }) && !self.local_provider_refreshing;
         let ready: Vec<u64> = self
             .merges
             .iter()
@@ -2929,47 +2938,62 @@ impl Router {
                 self.unblock_thread(&blocked, Block::Probe);
             }
             Continuation::FacadeModels => {
-                let models: Vec<Value> = match result {
-                    Ok(result) => result["data"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|entry| self.selectable_model(side, entry))
-                        .map(|model| {
-                            let mut model = model.clone();
-                            model["isDefault"] = json!(false);
-                            if let Some(agent) = self
-                                .acp_backend(side)
-                                .filter(|agent| agent.uses_qualified_models())
-                            {
-                                let id = format!(
-                                    "acp:{}/{}",
-                                    agent.agent.provider_id,
-                                    model["id"].as_str().unwrap_or_default()
-                                );
-                                if let Some(name) = model["displayName"].as_str() {
-                                    model["displayName"] =
-                                        json!(format!("{name} · {}", agent.agent.provider_name));
+                let updated: Option<Vec<Value>> = match result {
+                    Ok(result) => Some(
+                        result["data"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|entry| self.selectable_model(side, entry))
+                            .map(|model| {
+                                let mut model = model.clone();
+                                model["isDefault"] = json!(false);
+                                if let Some(agent) = self
+                                    .acp_backend(side)
+                                    .filter(|agent| agent.uses_qualified_models())
+                                {
+                                    let id = format!(
+                                        "acp:{}/{}",
+                                        agent.agent.provider_id,
+                                        model["id"].as_str().unwrap_or_default()
+                                    );
+                                    if let Some(name) = model["displayName"].as_str() {
+                                        model["displayName"] = json!(format!(
+                                            "{name} · {}",
+                                            agent.agent.provider_name
+                                        ));
+                                    }
+                                    model["id"] = json!(id);
+                                    model["model"] = json!(id);
                                 }
-                                model["id"] = json!(id);
-                                model["model"] = json!(id);
-                            }
-                            model
-                        })
-                        .collect(),
+                                model
+                            })
+                            .collect(),
+                    ),
                     Err(error) => {
                         note!("{} model catalog failed: {error}", side.name());
-                        vec![]
+                        None
                     }
                 };
-                if side == Side::Claude {
-                    for model in &models {
-                        if let Some(id) = model["id"].as_str() {
-                            self.known_claude_models.insert(id.to_owned());
+                if let Some(models) = updated {
+                    if side == Side::Claude {
+                        self.known_claude_models.clear();
+                        for model in &models {
+                            if let Some(id) = model["id"].as_str() {
+                                self.known_claude_models.insert(id.to_owned());
+                            }
                         }
                     }
+                    let facade = self.facades.get_mut(&side).unwrap();
+                    facade.models = Some(models);
+                    facade.models_in_flight = false;
+                } else {
+                    let facade = self.facades.get_mut(&side).unwrap();
+                    if facade.models.is_none() {
+                        facade.models = Some(vec![]);
+                    }
+                    facade.models_in_flight = false;
                 }
-                self.facades.get_mut(&side).unwrap().models = Some(models);
                 self.finish_merges();
                 if side == Side::Claude {
                     self.unblock(Block::Models);

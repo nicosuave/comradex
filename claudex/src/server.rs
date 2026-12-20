@@ -114,6 +114,10 @@ pub enum Event {
     WriteFailed(crate::store::WriteFailure),
     /// The model catalog probe finished with Claude's initialization response.
     ModelCatalog(Result<Value, String>),
+    Warning {
+        thread_id: String,
+        message: String,
+    },
     Shutdown,
 }
 
@@ -155,6 +159,7 @@ struct ActiveTurn {
     /// Set when the process may serve later turns with the same launch settings.
     launch_key: Option<Value>,
     usage: crate::usage::Tracker,
+    diagnostics: crate::usage::TurnDiagnostics,
     plugins: Option<crate::plugin_runtime::Runtime>,
     plugin_calls: HashMap<String, Value>,
     id: String,
@@ -274,6 +279,10 @@ pub struct Server {
     defaults: ModelDefaults,
     workspace_defaults: crate::sandbox::WorkspaceDefaults,
     model_catalog: Option<Vec<Value>>,
+    /// Whether a background or blocking model catalog probe is currently running.
+    catalog_probing: bool,
+    /// True until a live probe completes for this process lifetime.
+    catalog_stale: bool,
     /// ACP agent info and capabilities from its most recent initialization.
     acp_agent: Option<Value>,
     store: Store,
@@ -326,6 +335,16 @@ impl Server {
         );
         let defaults = store.load_defaults(config.default_model.clone())?;
         let workspace_defaults = crate::sandbox::WorkspaceDefaults::load(store.root())?;
+        // Only reuse a cached catalog saved for the same backend executable, and
+        // never treat persisted ACP capabilities as authoritative before a live probe.
+        let model_catalog = store
+            .load_model_catalog()
+            .filter(|cached| {
+                cached.executable.as_deref() == Some(config.backend.executable.as_path())
+                    && (config.backend.protocol == BackendProtocol::Acp
+                        || !cached.models.is_empty())
+            })
+            .map(|cached| cached.models);
         // Compile the supported wire contracts once, before accepting connections.
         Schemas::get();
         Ok(Self {
@@ -333,7 +352,9 @@ impl Server {
             config,
             defaults,
             workspace_defaults,
-            model_catalog: None,
+            model_catalog,
+            catalog_probing: false,
+            catalog_stale: true,
             acp_agent: None,
             store,
             records,
@@ -519,6 +540,15 @@ impl Server {
                     self.write_failed(&failure.thread_id, &failure.error)
                 }
                 Event::ModelCatalog(result) => self.catalog_ready(result),
+                Event::Warning { thread_id, message } => {
+                    self.emit(
+                        &thread_id,
+                        notification(
+                            "warning",
+                            json!({"threadId": thread_id, "message": message}),
+                        ),
+                    );
+                }
                 Event::Shutdown => break,
             }
         }
@@ -682,22 +712,45 @@ impl Server {
     }
     fn park(&mut self, id: String, key: Value, session: crate::warm::WarmSession) {
         self.idle_sessions.retain(|_, parked| parked.is_open());
-        let ephemeral = self.records[&id].ephemeral();
+        let record = &self.records[&id];
+        let ephemeral = record.ephemeral();
+        let is_subagent = record.is_subagent();
+        // Finished Claude delegated/subagent children with no running background
+        // tasks release their process immediately so they do not hold RAM or
+        // evict warm user threads. Follow-ups resume via `--resume`.
+        // ACP subagents stay parked because an ACP agent may lack resume/load
+        // or emit reactive wakeups that are not tracked in `session.background`,
+        // but they are isolated from the top-level user idle budget below.
+        if !self.acp() && is_subagent && !ephemeral && session.background.is_empty() {
+            self.close_in_background(&id, session.close());
+            return;
+        }
         // Processes running background work are not idle caches; evicting one
         // would kill that work.
         // Ephemeral chats need this process for their history, so they are not
         // expendable cache entries. Closing the chat releases it.
-        let idle = |parked: &crate::warm::Parked| {
-            parked.running_background() == 0 && parked.key["ephemeral"] != true
+        // Subagents never evict top-level user threads (and vice versa).
+        let acp_resumable = !self.acp()
+            || !self.acp_lacks("resume")
+            || self
+                .acp_agent
+                .as_ref()
+                .is_some_and(|agent| agent["agentCapabilities"]["loadSession"] == true);
+        let evictable = |parked: &crate::warm::Parked| {
+            parked.running_background() == 0
+                && parked.key["ephemeral"] != true
+                && parked.subagent == is_subagent
+                && (!parked.subagent || acp_resumable)
         };
         while !ephemeral
-            && self.idle_sessions.values().filter(|p| idle(p)).count()
+            && (!is_subagent || acp_resumable)
+            && self.idle_sessions.values().filter(|p| evictable(p)).count()
                 >= self.config.max_idle_sessions
         {
             let Some(oldest) = self
                 .idle_sessions
                 .iter()
-                .filter(|(_, parked)| idle(parked))
+                .filter(|(_, parked)| evictable(parked))
                 .min_by_key(|(_, parked)| parked.parked_at)
                 .map(|(id, _)| id.clone())
             else {
@@ -714,6 +767,7 @@ impl Server {
         let parked = crate::warm::Parked::new(
             key,
             session_id,
+            is_subagent,
             session,
             (!ephemeral).then_some(self.config.idle_session_timeout),
             wake,
@@ -742,7 +796,8 @@ impl Server {
     }
 
     /// Read the model catalog from a short-lived Claude process.
-    fn probe_models(&self) {
+    fn probe_models(&mut self) {
+        self.catalog_probing = true;
         let options = SessionOptions {
             state_dir: self.store.root().to_path_buf(),
             sandbox: Default::default(),
@@ -776,7 +831,10 @@ impl Server {
         tokio::spawn(async move {
             let initialization = async {
                 let (mut backend, _events) = Backend::spawn(&config, &options).await?;
-                let initialization = backend.initialization().clone();
+                let mut initialization = backend.initialization().clone();
+                if config.protocol == BackendProtocol::Claude {
+                    discover_context_windows(&backend, &mut initialization).await;
+                }
                 backend.terminate().await?;
                 anyhow::Ok(initialization)
             }
@@ -787,6 +845,7 @@ impl Server {
     }
 
     fn catalog_ready(&mut self, initialization: Result<Value, String>) {
+        self.catalog_probing = false;
         let catalog = initialization
             .map_err(RpcError::internal)
             .and_then(|initialization| {
@@ -800,8 +859,18 @@ impl Server {
                     .filter(|models| self.acp() || !models.is_empty())
                     .ok_or_else(|| RpcError::internal("Claude returned no model catalog"))
             });
-        if let Ok(models) = &catalog {
+        if let Ok(mut models) = catalog.clone() {
+            if let Some(previous) = &self.model_catalog {
+                preserve_context_windows(&mut models, previous);
+            }
             self.model_catalog = Some(models.clone());
+            self.catalog_stale = false;
+            let _ = self
+                .store
+                .save_model_catalog(&crate::store::CachedModelCatalog {
+                    executable: Some(self.config.backend.executable.clone()),
+                    models,
+                });
         }
         // A failed probe answers its waiters; the next request probes again.
         for (client, rpc_id, params) in std::mem::take(&mut self.catalog_waiters) {
@@ -816,6 +885,62 @@ impl Server {
                     Err(error) => error.response(rpc_id),
                 },
             );
+        }
+    }
+
+    fn known_context_window(&self, model: &str) -> Option<u64> {
+        let catalog = self.model_catalog.as_ref()?;
+        catalog
+            .iter()
+            .find(|entry| {
+                entry["value"].as_str() == Some(model)
+                    || entry["resolvedModel"].as_str() == Some(model)
+            })
+            .and_then(|entry| entry["contextWindow"].as_u64())
+    }
+
+    fn reconcile_context_window(&self, record: &mut Record, model_changed: bool) {
+        if model_changed {
+            record.token_usage["modelContextWindow"] = self
+                .known_context_window(&record.settings.model)
+                .map(|window| json!(window))
+                .unwrap_or(Value::Null);
+        } else if record.token_usage["modelContextWindow"].is_null()
+            && let Some(window) = self.known_context_window(&record.settings.model)
+        {
+            record.token_usage["modelContextWindow"] = json!(window);
+        }
+    }
+
+    fn remember_context_windows(&mut self, result: &Value) {
+        let Some(usage_models) = result["modelUsage"].as_object() else {
+            return;
+        };
+        let Some(catalog) = self.model_catalog.as_mut() else {
+            return;
+        };
+        let mut changed = false;
+        for (name, usage) in usage_models {
+            let Some(window) = usage["contextWindow"].as_u64().filter(|&w| w > 0) else {
+                continue;
+            };
+            for entry in catalog.iter_mut() {
+                if (entry["value"].as_str() == Some(name.as_str())
+                    || entry["resolvedModel"].as_str() == Some(name.as_str()))
+                    && entry["contextWindow"].as_u64() != Some(window)
+                {
+                    entry["contextWindow"] = json!(window);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let _ = self
+                .store
+                .save_model_catalog(&crate::store::CachedModelCatalog {
+                    executable: Some(self.config.backend.executable.clone()),
+                    models: catalog.clone(),
+                });
         }
     }
 
@@ -948,7 +1073,13 @@ impl Server {
                 .settings
                 .dynamic_tools
                 .iter()
-                .map(|t| t.mcp_spec())
+                .map(|t| {
+                    if self.acp() {
+                        t.mcp_spec()
+                    } else {
+                        t.claude_mcp_spec(true)
+                    }
+                })
                 .collect(),
         })
     }
@@ -995,7 +1126,10 @@ impl Server {
             .session_options(parent, None, parent.settings.service_tier.is_some())
             .ok()?;
         let key = crate::warm::launch_key(&options)?;
-        if crate::warm::mismatch(parked, &options, Some(&key)).is_some() {
+        if crate::warm::mismatch(parked, &options, Some(&key)).is_some()
+            || parked.model != options.model
+            || parked.effort != options.effort
+        {
             return None;
         }
         parked.prediction.clone()
@@ -1075,6 +1209,7 @@ impl Server {
             ActiveTurn {
                 launch_key: turn.launch_key,
                 usage: crate::usage::Tracker::default(),
+                diagnostics: crate::usage::TurnDiagnostics::default(),
                 plugins: None,
                 plugin_calls: HashMap::new(),
                 id: turn.turn_id.clone(),
@@ -1299,9 +1434,21 @@ impl Server {
         };
         if id.is_none() {
             if method == "initialized" {
-                let connection = self.connections.get_mut(&client).unwrap();
-                if connection.initialized {
-                    connection.ready = true;
+                let became_ready = {
+                    let connection = self.connections.get_mut(&client).unwrap();
+                    if connection.initialized {
+                        connection.ready = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if became_ready
+                    && self.model_catalog.is_some()
+                    && self.catalog_stale
+                    && !self.catalog_probing
+                {
+                    self.probe_models();
                 }
             }
             return;
@@ -1766,6 +1913,7 @@ impl Server {
                 if let Some((_, metadata)) = adopted_id {
                     record.patch_metadata(metadata)?;
                 }
+                self.reconcile_context_window(&mut record, false);
                 record.validate_read_only_helper()?;
                 self.store.save(&record).map_err(RpcError::internal)?;
                 let thread_id = record.id().to_owned();
@@ -1853,8 +2001,12 @@ impl Server {
                         );
                     }
                 } else {
+                    let previous_model = record.settings.model.clone();
                     record.apply_settings(p)?;
                     self.check_backend_settings(&record.settings)?;
+                    if record.settings.model != previous_model {
+                        self.reconcile_context_window(&mut record, true);
+                    }
                     if !changed_settings(&self.records[id].settings, &record.settings)?.is_empty() {
                         self.cancel_predictions(id);
                         self.close_incompatible_idle_session(id, &record);
@@ -2343,8 +2495,12 @@ impl Server {
                 let id = required_str(p, "threadId")?;
                 self.idle(id)?;
                 let mut record = self.record(id)?.clone();
+                let previous_model = record.settings.model.clone();
                 record.apply_settings(p)?;
                 self.check_backend_settings(&record.settings)?;
+                if record.settings.model != previous_model {
+                    self.reconcile_context_window(&mut record, true);
+                }
                 record.touch();
                 let settings = record.thread_settings();
                 self.store.save(&record).map_err(RpcError::internal)?;
@@ -2818,12 +2974,15 @@ impl Server {
                     });
                 }
                 if self.model_catalog.is_some() {
+                    if self.catalog_stale && !self.catalog_probing {
+                        self.probe_models();
+                    }
                     return self.model_page(p).map(Some);
                 }
                 // Probing starts a Claude process; other threads must not wait for it.
                 self.catalog_waiters
                     .push((client, rpc_id.clone(), p.clone()));
-                if self.catalog_waiters.len() == 1 {
+                if !self.catalog_probing {
                     self.probe_models();
                 }
                 Ok(None)
@@ -3888,8 +4047,11 @@ impl Server {
             // Keep the parent's native prefix and effort. The desktop's optional
             // effort override cannot be applied without invalidating that cache.
         } else {
+            let previous_model = record.settings.model.clone();
             record.apply_settings(p)?;
             self.check_backend_settings(&record.settings)?;
+            let model_changed = record.settings.model != previous_model;
+            self.reconcile_context_window(&mut record, model_changed);
         }
         // A per-turn tier, including "default", leaves the thread's tier unchanged.
         let fast_mode = match p.get("serviceTierForTurn").filter(|v| !v.is_null()) {
@@ -4102,11 +4264,14 @@ impl Server {
                 self.finish(
                     id,
                     if interrupted { "interrupted" } else { "failed" },
-                    Some(if success {
-                        "Claude exited without a result message".into()
-                    } else {
-                        message
-                    }),
+                    Some(
+                        if success {
+                            "Claude exited without a result message".into()
+                        } else {
+                            message
+                        }
+                        .into(),
+                    ),
                 )
                 .await;
             }
@@ -4190,6 +4355,11 @@ impl Server {
                 if message["type"] == "user" {
                     self.agent_results(id, None, &message);
                 }
+                self.active
+                    .get_mut(id)
+                    .unwrap()
+                    .diagnostics
+                    .observe(&message);
                 let translated = self
                     .active
                     .get_mut(id)
@@ -4199,13 +4369,23 @@ impl Server {
                 match translated {
                     Ok(events) => self.translated(id, events),
                     Err(error) => {
-                        self.finish(id, "failed", Some(error.message)).await;
+                        self.finish(id, "failed", Some(error.message.into())).await;
                         return;
                     }
                 }
                 self.link_spawns(id, None);
                 if let Some(last) = self.active.get_mut(id).unwrap().usage.receive(&message) {
-                    let window = self.active[id].usage.context_window(&Value::Null);
+                    let window = self.active[id]
+                        .usage
+                        .context_window(&Value::Null)
+                        .or_else(|| {
+                            let model = self.active[id]
+                                .usage
+                                .model
+                                .as_deref()
+                                .unwrap_or(&self.records[id].settings.model);
+                            self.known_context_window(model)
+                        });
                     let record = self.records.get_mut(id).unwrap();
                     record.tracks_request_usage = true;
                     record.token_usage["last"] = last;
@@ -4215,6 +4395,7 @@ impl Server {
                     self.emit(id, notification("thread/tokenUsage/updated", json!({"threadId":id,"turnId":turn_id,"tokenUsage":self.records[id].token_usage})));
                 }
                 if message["type"] == "result" {
+                    self.remember_context_windows(&message);
                     self.record_usage(id, turn_id, &message);
                     // Claude falls back to standard speed instead of failing,
                     // for example when the account has no extra usage.
@@ -4230,27 +4411,8 @@ impl Server {
                             "message":format!("Claude fast mode was requested but this turn ran at standard speed ({reason}).")})));
                     }
                     let interrupted = self.active[id].interrupting;
-                    let failed = message["is_error"] == true
-                        || message["subtype"].as_str().is_some_and(|s| s != "success");
-                    let error = if failed {
-                        Some(
-                            message["errors"]
-                                .as_array()
-                                .map(|e| {
-                                    e.iter()
-                                        .filter_map(Value::as_str)
-                                        .collect::<Vec<_>>()
-                                        .join("; ")
-                                })
-                                .filter(|s| !s.is_empty())
-                                .or_else(|| message["result"].as_str().map(str::to_owned))
-                                .unwrap_or_else(|| {
-                                    format!("Claude turn failed: {}", message["subtype"])
-                                }),
-                        )
-                    } else {
-                        None
-                    };
+                    let error = self.active[id].diagnostics.evaluate_result(&message);
+                    let failed = error.is_some();
                     self.finish(
                         id,
                         if interrupted {
@@ -4282,7 +4444,14 @@ impl Server {
             return;
         }
         let total = crate::usage::from_native(u);
-        let window = self.active[id].usage.context_window(result);
+        let window = self.active[id].usage.context_window(result).or_else(|| {
+            let model = self.active[id]
+                .usage
+                .model
+                .as_deref()
+                .unwrap_or(&self.records[id].settings.model);
+            self.known_context_window(model)
+        });
         let record = self.records.get_mut(id).unwrap();
         for (key, value) in total.as_object().unwrap() {
             record.token_usage["total"][key] = json!(
@@ -4305,7 +4474,7 @@ impl Server {
         );
     }
 
-    async fn finish(&mut self, id: &str, status: &str, error: Option<String>) {
+    async fn finish(&mut self, id: &str, status: &str, error: Option<crate::usage::TurnFailure>) {
         // A background agent keeps its root turn open, so a child still running
         // here was cut short with its root.
         let open: Vec<String> = self.active.get(id).map_or(vec![], |active| {
@@ -4406,9 +4575,24 @@ impl Server {
         turn["status"] = json!(status);
         turn["completedAt"] = json!(protocol::now());
         turn["durationMs"] = json!(now_ms().saturating_sub(active.started_ms));
-        turn["error"] = error.map(|message| json!({"message": message, "codexErrorInfo": null, "additionalDetails": null, "misalignment": null})).unwrap_or(Value::Null);
+        turn["error"] = error
+            .as_ref()
+            .map(crate::usage::TurnFailure::to_wire)
+            .unwrap_or(Value::Null);
         let attention = visible && record.publish_attention(&active.id);
         record.thread["status"] = json!({"type": "idle"});
+        // If a failed turn reparked a healthy ephemeral process (e.g. after a
+        // rejected live model/effort switch), restore the record's active model
+        // and effort to what the preserved process is actually running.
+        if status == "failed"
+            && record.ephemeral()
+            && let Some(parked) = self.idle_sessions.get(id)
+        {
+            record.settings.model = parked.model.clone();
+            record.settings.effort = parked.effort.clone();
+            record.thread["model"] = json!(record.settings.model);
+            record.thread["reasoningEffort"] = json!(record.settings.effort);
+        }
         record.touch();
         if let Err(error) = self.store.save(record) {
             let turn = record.turns.last_mut().unwrap();
@@ -6436,24 +6620,107 @@ async fn run_backend(turn: BackendTurn) {
             if let Some(previous) = &mut previous_process {
                 let _ = previous.await;
             }
-            if let Some(warm) = warm {
-                if let Some(runtime) = &warm.plugins {
-                    events
-                        .send(Event::PluginsReady {
-                            thread_id: thread_id.clone(),
-                            turn_id: turn_id.clone(),
-                            runtime: runtime.clone(),
-                        })
-                        .await
-                        .map_err(|_| anyhow::anyhow!("Facade event loop closed"))?;
+            if let Some(mut warm) = warm {
+                let initial_model = warm.model.clone();
+                let mut active_model = warm.model.clone();
+                let mut active_effort = warm.effort.clone();
+                let mut live_update_error = None;
+                let mut model_switched = false;
+                if !input.is_empty() {
+                    if active_model != options.model {
+                        let result = tokio::select! {
+                            _ = startup_cancel.cancelled() => anyhow::bail!("Claude startup cancelled"),
+                            result = warm.backend.set_model(&options.model) => result,
+                        };
+                        match result {
+                            Ok(()) => {
+                                active_model = options.model.clone();
+                                model_switched = true;
+                            }
+                            Err(error) => live_update_error = Some(error),
+                        }
+                    }
+                    // On ACP, changing models can reset the agent's thought_level,
+                    // so always reconcile effort after a model switch as well.
+                    let needs_effort = active_effort != options.effort
+                        || (model_switched && config.protocol == BackendProtocol::Acp);
+                    if live_update_error.is_none() && needs_effort {
+                        let result = tokio::select! {
+                            _ = startup_cancel.cancelled() => anyhow::bail!("Claude startup cancelled"),
+                            result = warm.backend.set_effort(options.effort.as_deref()) => result,
+                        };
+                        match result {
+                            Ok(()) => active_effort = options.effort.clone(),
+                            Err(error) => live_update_error = Some(error),
+                        }
+                    }
                 }
-                return Ok((
-                    warm.backend,
-                    warm.output,
-                    warm.plugins,
-                    warm.background,
-                    warm.replay,
-                ));
+                if let Some(error) = live_update_error {
+                    if options.ephemeral {
+                        if warm.backend.is_running() {
+                            // Restore any partially applied model change so the
+                            // temporary chat keeps its prior state and history.
+                            if active_model != initial_model
+                                && warm.backend.set_model(&initial_model).await.is_ok()
+                            {
+                                active_model = initial_model;
+                            }
+                            warm.model = active_model;
+                            warm.effort = active_effort;
+                            if events
+                                .send(Event::Parked {
+                                    thread_id: thread_id.clone(),
+                                    turn_id: turn_id.clone(),
+                                    session: warm,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                anyhow::bail!("Facade event loop closed");
+                            }
+                        } else {
+                            warm.close().await;
+                        }
+                        anyhow::bail!(
+                            "Cannot switch model or effort on a temporary chat without losing its history: {error:#}"
+                        );
+                    }
+                    let running_background = warm.background.len();
+                    if running_background > 0 {
+                        let _ = events
+                            .send(Event::Warning {
+                                thread_id: thread_id.clone(),
+                                message: format!(
+                                    "Restarting the session after a failed live model/effort switch stopped {running_background} background task(s) that were still running; their results will not be delivered."
+                                ),
+                            })
+                            .await;
+                    }
+                    eprintln!(
+                        "Live model/effort update failed for thread {thread_id}: {error:#}; restarting backend"
+                    );
+                    warm.close().await;
+                } else {
+                    if let Some(runtime) = &warm.plugins {
+                        events
+                            .send(Event::PluginsReady {
+                                thread_id: thread_id.clone(),
+                                turn_id: turn_id.clone(),
+                                runtime: runtime.clone(),
+                            })
+                            .await
+                            .map_err(|_| anyhow::anyhow!("Facade event loop closed"))?;
+                    }
+                    return Ok((
+                        warm.backend,
+                        warm.output,
+                        warm.plugins,
+                        warm.background,
+                        warm.replay,
+                        active_model,
+                        active_effort,
+                    ));
+                }
             }
             let mut plugin_runtime = None;
             if let Some((plugin_config, disabled, desktop)) = plugins {
@@ -6495,9 +6762,12 @@ async fn run_backend(turn: BackendTurn) {
                         runtime.acp_instructions()
                     ));
                 } else {
-                    options
-                        .dynamic_tools
-                        .extend(runtime.tools.values().map(|(tool, _, _)| tool.mcp_spec()));
+                    options.dynamic_tools.extend(
+                        runtime
+                            .tools
+                            .values()
+                            .map(|(tool, _, _)| tool.claude_mcp_spec(false)),
+                    );
                     options.append_system_prompt = Some(format!(
                         "{}\n{}",
                         options.append_system_prompt.as_deref().unwrap_or(""),
@@ -6523,7 +6793,15 @@ async fn run_backend(turn: BackendTurn) {
                     anyhow::bail!("Claude startup cancelled");
                 }
             }
-            Ok((backend, output, plugin_runtime, HashSet::new(), vec![]))
+            Ok((
+                backend,
+                output,
+                plugin_runtime,
+                HashSet::new(),
+                vec![],
+                options.model.clone(),
+                options.effort.clone(),
+            ))
         };
         tokio::pin!(future);
         loop {
@@ -6549,18 +6827,19 @@ async fn run_backend(turn: BackendTurn) {
             }
         }
     };
-    let (mut backend, mut output, plugin_runtime, background, replay) = match spawned {
-        Ok(spawned) => spawned,
-        Err(error) => {
-            input_admission.lock().unwrap().closed = true;
-            send(BackendEvent::Exited {
-                success: false,
-                message: format!("Cannot start Claude: {error:#}"),
-            })
-            .await;
-            return;
-        }
-    };
+    let (mut backend, mut output, plugin_runtime, background, replay, active_model, active_effort) =
+        match spawned {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                input_admission.lock().unwrap().closed = true;
+                send(BackendEvent::Exited {
+                    success: false,
+                    message: format!("Cannot start Claude: {error:#}"),
+                })
+                .await;
+                return;
+            }
+        };
     // A woken process is already working; it continues from its replayed frames.
     let prompt = (!input.is_empty()).then(|| json!({"type": "user", "uuid":protocol::id(), "session_id": options.session_id, "message": {"role": "user", "content": input}, "parent_tool_use_id": null}));
     let mut replay = std::collections::VecDeque::from(replay);
@@ -6644,6 +6923,9 @@ async fn run_backend(turn: BackendTurn) {
                             run.observe(&message);
                             if message["type"] == "result" {
                                 if message["is_error"] == true
+                                    || message["api_error_status"]
+                                        .as_u64()
+                                        .is_some_and(|status| status >= 400)
                                     || message["acp_stop_reason"] == "cancelled"
                                     || interrupt_deadline.is_some()
                                 {
@@ -6671,6 +6953,8 @@ async fn run_backend(turn: BackendTurn) {
             plugins: plugin_runtime,
             background: std::mem::take(&mut run.background),
             replay: vec![],
+            model: active_model,
+            effort: active_effort,
         };
         // Reserve first so a cancelled delivery still closes the session gracefully.
         let permit = tokio::select! { _ = cancel.cancelled() => None, permit = events.reserve() => permit.ok() };
@@ -6796,5 +7080,61 @@ impl RunState {
             && self.pending_input.is_empty()
             && self.tasks.is_empty()
             && matches!(self.state.as_deref(), None | Some("idle"))
+    }
+}
+
+/// Probe per-model context windows on a freshly spawned Claude process without
+/// running any model turns. Bounded so an older or slow CLI never stalls login.
+async fn discover_context_windows(backend: &Backend, initialization: &mut Value) {
+    let Some(models) = initialization["models"].as_array_mut() else {
+        return;
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(15), async {
+        // Quick feature check: older CLIs reject `get_context_usage` immediately.
+        if backend.context_window().await.is_err() {
+            return;
+        }
+        for model in models.iter_mut() {
+            let Some(value) = model["value"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            if backend.set_model(&value).await.is_err() {
+                if !backend.is_running() {
+                    break;
+                }
+                continue;
+            }
+            match backend.context_window().await {
+                Ok(Some(window)) => {
+                    model["contextWindow"] = json!(window);
+                }
+                Ok(None) => {}
+                Err(_) if !backend.is_running() => break,
+                Err(_) => continue,
+            }
+        }
+    })
+    .await;
+}
+
+/// Preserve previously known context windows on refreshed catalog entries whose
+/// probe did not report a fresh measurement. When `resolvedModel` is present,
+/// require it to match so an upgraded alias never inherits an obsolete window.
+fn preserve_context_windows(models: &mut [Value], previous: &[Value]) {
+    for model in models.iter_mut() {
+        if model["contextWindow"].as_u64().is_some() {
+            continue;
+        }
+        let value = model["value"].as_str();
+        let resolved = model["resolvedModel"].as_str();
+        let matched = previous.iter().find(|old| match resolved {
+            Some(resolved) => old["resolvedModel"].as_str() == Some(resolved),
+            None => {
+                old["resolvedModel"].is_null() && value.is_some() && old["value"].as_str() == value
+            }
+        });
+        if let Some(window) = matched.and_then(|old| old["contextWindow"].as_u64()) {
+            model["contextWindow"] = json!(window);
+        }
     }
 }

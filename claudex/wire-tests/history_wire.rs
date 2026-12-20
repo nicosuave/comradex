@@ -687,13 +687,31 @@ async fn desktop_side_chat_forks_injects_boundary_and_keeps_temporary_history() 
     let process = peer.say(side, "process-info").await;
     assert!(answer(&process).ends_with("prompt 3"), "{process}");
     let changed = peer.request("turn/start", json!({
-        "threadId":side,"input":[{"type":"text","text":"discard history"}],"model":"different-model"
+        "threadId":side,"input":[{"type":"text","text":"discard history"}],"approvalPolicy":"never"
     })).await;
     assert!(
         changed["error"]["message"]
             .as_str()
             .unwrap()
             .contains("Cannot restart a temporary chat")
+    );
+    // A rejected live model switch fails the turn without destroying the temporary chat's process.
+    let rejected_turn = peer.ok("turn/start", json!({
+        "threadId":side,"input":[{"type":"text","text":"process-info"}],"model":"reject-live-model"
+    })).await["turn"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rejected = peer
+        .until(|v| v["method"] == "turn/completed" && v["params"]["turn"]["id"] == rejected_turn)
+        .await;
+    assert_eq!(rejected["params"]["turn"]["status"], "failed", "{rejected}");
+    assert!(
+        rejected["params"]["turn"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Cannot switch model or effort on a temporary chat"),
+        "{rejected}"
     );
     let continued = peer.say(side, "process-info").await;
     assert_eq!(

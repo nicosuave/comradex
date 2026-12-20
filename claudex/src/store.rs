@@ -511,6 +511,11 @@ impl Record {
         }
         response
     }
+    /// Whether this thread is a delegated or native subagent child.
+    pub fn is_subagent(&self) -> bool {
+        self.thread["threadSource"] == "subagent" || crate::subagents::is_child(self)
+    }
+
     /// As in Codex, only durable user threads have read state; subagent and
     /// other-source threads have no notification policy to apply.
     pub fn read_state(&self) -> Option<Value> {
@@ -628,6 +633,13 @@ pub struct ModelDefaults {
     pub version: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CachedModelCatalog {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<PathBuf>,
+    pub models: Vec<Value>,
+}
+
 impl Store {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         fs::create_dir_all(root.as_ref())?;
@@ -667,6 +679,16 @@ impl Store {
     }
     pub fn defaults_path(&self) -> PathBuf {
         self.root.join("model-defaults.json")
+    }
+    pub fn model_catalog_path(&self) -> PathBuf {
+        self.root.join("model-catalog.json")
+    }
+    pub fn load_model_catalog(&self) -> Option<CachedModelCatalog> {
+        let bytes = fs::read(self.model_catalog_path()).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+    pub fn save_model_catalog(&self, catalog: &CachedModelCatalog) -> Result<()> {
+        self.write_json(&self.model_catalog_path(), catalog)
     }
     pub fn load_defaults(&self, model: String) -> Result<ModelDefaults> {
         match File::open(self.defaults_path()) {

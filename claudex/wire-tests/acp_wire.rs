@@ -1260,9 +1260,21 @@ async fn idle_agent_processes_serve_later_turns_until_settings_change() {
         Client::reply(&completed).starts_with("turns=2 "),
         "{completed}"
     );
-    // A different model needs a new launch, which this agent cannot resume into.
+    // Model changes apply live on the warm process, even without resume/load.
     let turn = client
-        .start_with(&thread, "hello", json!({"model":"fake-b"}))
+        .start_with(&thread, "history", json!({"model":"fake-b"}))
+        .await;
+    let completed = client.completed(&turn).await;
+    assert_eq!(completed["status"], "completed", "{completed}");
+    assert!(
+        Client::reply(&completed).contains("turns=3 ")
+            && Client::reply(&completed).contains("model=fake-b"),
+        "{completed}"
+    );
+    // Changing a launch-only setting (like approval policy) needs a new launch,
+    // which this agent cannot resume into.
+    let turn = client
+        .start_with(&thread, "hello", json!({"approvalPolicy":"never"}))
         .await;
     let completed = client.completed(&turn).await;
     assert_eq!(completed["status"], "failed");
@@ -1455,6 +1467,121 @@ async fn acp_full_access_allows_registered_codex_plugin_tools() {
     assert_eq!(
         Client::reply(&completed),
         "desktop result: Executed fixture"
+    );
+    client.close().await;
+}
+
+#[tokio::test]
+async fn warm_acp_process_updates_model_and_effort_live_without_restart() {
+    let state = tempfile::tempdir().unwrap();
+    let mut client = Client::spawn(state.path(), &[]).await;
+    let thread = client
+        .thread(json!({"sandbox":"danger-full-access","model":"fake-a","effort":"low"}))
+        .await;
+
+    let first = client.start(&thread, "process-state").await;
+    let first_completed = client.completed(&first).await;
+    assert_eq!(first_completed["status"], "completed", "{first_completed}");
+    let first_reply = Client::reply(&first_completed);
+    let pid = first_reply.split_whitespace().next().expect("pid prefix");
+    assert!(
+        first_reply.contains("turns=1 model=fake-a effort=low"),
+        "{first_reply}"
+    );
+
+    let second = client
+        .ok(
+            "turn/start",
+            json!({
+                "threadId": thread,
+                "input": [{"type":"text","text":"process-state"}],
+                "model": "fake-b",
+                "effort": "high"
+            }),
+        )
+        .await["turn"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let second_completed = client.completed(&second).await;
+    assert_eq!(
+        second_completed["status"], "completed",
+        "{second_completed}"
+    );
+    let second_reply = Client::reply(&second_completed);
+    assert_eq!(
+        second_reply.split_whitespace().next(),
+        Some(pid),
+        "expected same ACP process ({pid}), got {second_reply}"
+    );
+    assert!(
+        second_reply.contains("turns=2 model=fake-b effort=high"),
+        "{second_reply}"
+    );
+
+    let third = client
+        .ok(
+            "turn/start",
+            json!({
+                "threadId": thread,
+                "input": [{"type":"text","text":"process-state"}],
+                "model": "fake-b",
+                "effort": "none"
+            }),
+        )
+        .await["turn"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let third_completed = client.completed(&third).await;
+    assert_eq!(third_completed["status"], "completed", "{third_completed}");
+    let third_reply = Client::reply(&third_completed);
+    assert_eq!(
+        third_reply.split_whitespace().next(),
+        Some(pid),
+        "expected same ACP process ({pid}) after effort reset, got {third_reply}"
+    );
+    assert!(
+        third_reply.contains("turns=3 model=fake-b effort=medium"),
+        "{third_reply}"
+    );
+    client.close().await;
+}
+
+#[tokio::test]
+async fn non_resumable_acp_subagent_keeps_process_without_evicting_warm_parent() {
+    let state = tempfile::tempdir().unwrap();
+    let mut client = Client::spawn(state.path(), &["--no-resume", "--no-load"]).await;
+    let parent = client.thread(full_access()).await;
+    let p1 = client.start(&parent, "process-state").await;
+    let p1_done = client.completed(&p1).await;
+    assert_eq!(p1_done["status"], "completed", "{p1_done}");
+    let parent_pid = Client::reply(&p1_done)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let mut subagent_params = full_access();
+    subagent_params["threadSource"] = json!("subagent");
+    let child = client.thread(subagent_params).await;
+    let c1 = client.start(&child, "process-state").await;
+    assert_eq!(client.completed(&c1).await["status"], "completed");
+
+    // Follow-up on the non-resumable ACP subagent still works because it was not evicted.
+    let c2 = client.start(&child, "process-state").await;
+    let c2_done = client.completed(&c2).await;
+    assert_eq!(c2_done["status"], "completed", "{c2_done}");
+    assert!(Client::reply(&c2_done).contains("turns=2 "), "{c2_done}");
+
+    // And the warm parent stayed on its original process too.
+    let p2 = client.start(&parent, "process-state").await;
+    let p2_done = client.completed(&p2).await;
+    assert_eq!(p2_done["status"], "completed", "{p2_done}");
+    assert_eq!(
+        Client::reply(&p2_done).split_whitespace().next(),
+        Some(parent_pid.as_str()),
+        "{p2_done}"
     );
     client.close().await;
 }

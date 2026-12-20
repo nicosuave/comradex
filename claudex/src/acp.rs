@@ -214,8 +214,20 @@ impl Agent {
     }
 }
 
+enum CommandInput {
+    Frame(Value),
+    SetModel {
+        model: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    SetEffort {
+        effort: Option<String>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+}
+
 pub struct AcpBackend {
-    input: mpsc::Sender<Value>,
+    input: mpsc::Sender<CommandInput>,
     connection: Arc<Connection>,
     cancel: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
@@ -457,7 +469,11 @@ impl AcpBackend {
         let driver = Driver {
             connection,
             session_id: backend.session_id.clone(),
+            state: session.state,
+            default_model: session.default_model,
+            default_effort: session.default_effort,
             events: events_tx,
+            cancel: cancel.clone(),
             prompt_capabilities: backend.agent.capabilities["promptCapabilities"].clone(),
             instructions: session.instructions,
             queue: VecDeque::new(),
@@ -481,7 +497,7 @@ impl AcpBackend {
         };
         backend
             .tasks
-            .push(tokio::spawn(driver.run(input, incoming, bridge_rx, cancel)));
+            .push(tokio::spawn(driver.run(input, incoming, bridge_rx)));
         Ok((backend, events))
     }
 
@@ -560,11 +576,31 @@ impl AcpBackend {
             _ => options.session_id.clone(),
         };
         let mut state = SessionState::from_response(&session);
+        // Only a brand-new session exposes the agent's true defaults; resumed,
+        // loaded, or forked sessions report their previously selected values.
+        let (default_model, default_effort) = if method == "session/new" {
+            (
+                state
+                    .option("model")
+                    .and_then(|option| option["currentValue"].as_str())
+                    .or_else(|| state.models["currentModelId"].as_str())
+                    .map(str::to_owned),
+                state
+                    .option("thought_level")
+                    .and_then(|option| option["currentValue"].as_str())
+                    .map(str::to_owned),
+            )
+        } else {
+            (None, None)
+        };
         if options.model != DEFAULT_MODEL {
-            state = self.select_model(&state, &options.model).await?;
+            state = select_model(&self.connection, &self.session_id, &state, &options.model)
+                .await?
+                .0;
         }
         if let Some(effort) = &options.effort {
-            state = self.select_effort(&state, effort).await?;
+            state =
+                select_effort(&self.connection, &self.session_id, &state, effort, false).await?;
         }
         self.initialization = json!({
             "models": state.catalog(),
@@ -575,6 +611,9 @@ impl AcpBackend {
             instructions: (method == "session/new")
                 .then(|| instructions(options))
                 .flatten(),
+            state,
+            default_model,
+            default_effort,
         })
     }
 
@@ -602,89 +641,6 @@ impl AcpBackend {
         anyhow!("ACP {method} failed: {error}")
     }
 
-    async fn select_model(&self, state: &SessionState, model: &str) -> Result<SessionState> {
-        if let Some(option) = state.option("model") {
-            if option["currentValue"] == model {
-                return Ok(state.clone());
-            }
-            if !select_values(option).any(|value| value["value"] == model) {
-                bail!("Model {model} is not offered by this ACP agent; choose one from model/list");
-            }
-            return self.set_option(state, option, model).await;
-        }
-        if state.models.is_object() {
-            if state.models["currentModelId"] == model {
-                return Ok(state.clone());
-            }
-            if !state.models["availableModels"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|entry| entry["modelId"] == model)
-            {
-                bail!("Model {model} is not offered by this ACP agent; choose one from model/list");
-            }
-            // Agents predating session config options expose this unstable method.
-            self.connection
-                .request(
-                    "session/set_model",
-                    json!({"sessionId":self.session_id,"modelId":model}),
-                )
-                .await
-                .map_err(|error| anyhow!("ACP session/set_model failed: {error}"))?;
-            let mut next = state.clone();
-            next.models["currentModelId"] = json!(model);
-            return Ok(next);
-        }
-        bail!("This ACP agent does not offer model selection; use model {DEFAULT_MODEL}")
-    }
-
-    /// Efforts map onto an agent's thought-level option by value. An agent
-    /// without a matching value keeps its own reasoning default.
-    async fn select_effort(&self, state: &SessionState, effort: &str) -> Result<SessionState> {
-        let Some(option) = state.option("thought_level") else {
-            return Ok(state.clone());
-        };
-        let Some(value) = select_values(option)
-            .filter_map(|value| value["value"].as_str())
-            .find(|value| value.eq_ignore_ascii_case(effort))
-            .map(str::to_owned)
-        else {
-            return Ok(state.clone());
-        };
-        if option["currentValue"] == value.as_str() {
-            return Ok(state.clone());
-        }
-        self.set_option(state, option, &value).await
-    }
-
-    async fn set_option(
-        &self,
-        state: &SessionState,
-        option: &Value,
-        value: &str,
-    ) -> Result<SessionState> {
-        let response = self
-            .connection
-            .request(
-                "session/set_config_option",
-                json!({"sessionId":self.session_id,"configId":option["id"],"value":value}),
-            )
-            .await
-            .map_err(|error| anyhow!("ACP session/set_config_option failed: {error}"))?;
-        let mut next = state.clone();
-        if let Some(options) = response["configOptions"].as_array() {
-            next.config_options = options.clone();
-        } else if let Some(entry) = next
-            .config_options
-            .iter_mut()
-            .find(|entry| entry["id"] == option["id"])
-        {
-            entry["currentValue"] = json!(value);
-        }
-        Ok(next)
-    }
-
     pub fn is_running(&self) -> bool {
         !self.cancel.is_cancelled()
             && self.alive.load(Ordering::Acquire)
@@ -700,9 +656,45 @@ impl AcpBackend {
             bail!("ACP backend is closed");
         }
         self.input
-            .send(message)
+            .send(CommandInput::Frame(message))
             .await
             .map_err(|_| anyhow!("ACP backend is closed"))
+    }
+
+    pub async fn set_model(&self, model: &str) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            bail!("ACP backend is closed");
+        }
+        let (reply, rx) = oneshot::channel();
+        self.input
+            .send(CommandInput::SetModel {
+                model: model.to_owned(),
+                reply,
+            })
+            .await
+            .map_err(|_| anyhow!("ACP backend is closed"))?;
+        tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .context("ACP model switch timed out")?
+            .context("ACP backend closed during model switch")?
+    }
+
+    pub async fn set_effort(&self, effort: Option<&str>) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            bail!("ACP backend is closed");
+        }
+        let (reply, rx) = oneshot::channel();
+        self.input
+            .send(CommandInput::SetEffort {
+                effort: effort.map(str::to_owned),
+                reply,
+            })
+            .await
+            .map_err(|_| anyhow!("ACP backend is closed"))?;
+        tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .context("ACP effort switch timed out")?
+            .context("ACP backend closed during effort switch")?
     }
 
     async fn delete_ephemeral(&self) {
@@ -747,8 +739,14 @@ impl AcpBackend {
         if self.alive.load(Ordering::Acquire) {
             kill_group(self.process_id);
         }
-        for task in self.tasks.drain(..) {
-            let _ = task.await;
+        for mut task in self.tasks.drain(..) {
+            if tokio::time::timeout(Duration::from_secs(5), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
         }
         if let Ok(mut stdin) = self.connection.stdin.try_lock() {
             stdin.take();
@@ -756,6 +754,108 @@ impl AcpBackend {
         drop(self.bridge.take());
         Ok(())
     }
+}
+
+async fn select_model(
+    connection: &Connection,
+    session_id: &str,
+    state: &SessionState,
+    model: &str,
+) -> Result<(SessionState, bool)> {
+    if let Some(option) = state.option("model") {
+        if option["currentValue"] == model {
+            return Ok((state.clone(), false));
+        }
+        if !select_values(option).any(|value| value["value"] == model) {
+            bail!("Model {model} is not offered by this ACP agent; choose one from model/list");
+        }
+        return set_option(connection, session_id, state, option, model)
+            .await
+            .map(|next| (next, true));
+    }
+    if state.models.is_object() {
+        if state.models["currentModelId"] == model {
+            return Ok((state.clone(), false));
+        }
+        if !state.models["availableModels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|entry| entry["modelId"] == model)
+        {
+            bail!("Model {model} is not offered by this ACP agent; choose one from model/list");
+        }
+        // Agents predating session config options expose this unstable method.
+        connection
+            .request(
+                "session/set_model",
+                json!({"sessionId":session_id,"modelId":model}),
+            )
+            .await
+            .map_err(|error| anyhow!("ACP session/set_model failed: {error}"))?;
+        let mut next = state.clone();
+        next.models["currentModelId"] = json!(model);
+        return Ok((next, true));
+    }
+    bail!("This ACP agent does not offer model selection; use model {DEFAULT_MODEL}")
+}
+
+/// Efforts map onto an agent's thought-level option by value. During initial
+/// session setup (`strict == false`), an agent without a matching value keeps
+/// its own reasoning default. On a live update (`strict == true`), an
+/// unsupported effort fails so the session does not silently retain a stale
+/// explicit effort from an earlier turn.
+async fn select_effort(
+    connection: &Connection,
+    session_id: &str,
+    state: &SessionState,
+    effort: &str,
+    strict: bool,
+) -> Result<SessionState> {
+    let Some(option) = state.option("thought_level") else {
+        return Ok(state.clone());
+    };
+    let Some(value) = select_values(option)
+        .filter_map(|value| value["value"].as_str())
+        .find(|value| value.eq_ignore_ascii_case(effort))
+        .map(str::to_owned)
+    else {
+        if strict {
+            bail!("Effort {effort} is not offered by this ACP agent for the active model");
+        }
+        return Ok(state.clone());
+    };
+    if option["currentValue"] == value.as_str() {
+        return Ok(state.clone());
+    }
+    set_option(connection, session_id, state, option, &value).await
+}
+
+async fn set_option(
+    connection: &Connection,
+    session_id: &str,
+    state: &SessionState,
+    option: &Value,
+    value: &str,
+) -> Result<SessionState> {
+    let response = connection
+        .request(
+            "session/set_config_option",
+            json!({"sessionId":session_id,"configId":option["id"],"value":value}),
+        )
+        .await
+        .map_err(|error| anyhow!("ACP session/set_config_option failed: {error}"))?;
+    let mut next = state.clone();
+    if let Some(options) = response["configOptions"].as_array() {
+        next.config_options = options.clone();
+    } else if let Some(entry) = next
+        .config_options
+        .iter_mut()
+        .find(|entry| entry["id"] == option["id"])
+    {
+        entry["currentValue"] = json!(value);
+    }
+    Ok(next)
 }
 
 impl Drop for AcpBackend {
@@ -769,6 +869,9 @@ impl Drop for AcpBackend {
 
 struct SessionSetup {
     instructions: Option<String>,
+    state: SessionState,
+    default_model: Option<String>,
+    default_effort: Option<String>,
 }
 
 /// Session configuration as last reported by the agent.
@@ -875,7 +978,11 @@ struct BridgeCall {
 struct Driver {
     connection: Arc<Connection>,
     session_id: String,
+    state: SessionState,
+    default_model: Option<String>,
+    default_effort: Option<String>,
     events: mpsc::Sender<BackendEvent>,
+    cancel: CancellationToken,
     prompt_capabilities: Value,
     instructions: Option<String>,
     /// Steering input received while a prompt or reactive wakeup runs, sent next.
@@ -934,17 +1041,16 @@ impl Driver {
 
     async fn run(
         mut self,
-        mut input: mpsc::Receiver<Value>,
+        mut input: mpsc::Receiver<CommandInput>,
         mut incoming: mpsc::UnboundedReceiver<Incoming>,
         mut bridge: mpsc::Receiver<BridgeCall>,
-        cancel: CancellationToken,
     ) {
         loop {
             // Biased: drain wire-ordered agent frames (updates and prompt
             // completions) before client frames or timers.
             let outcome: Result<bool> = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return,
+                _ = self.cancel.cancelled() => return,
                 message = incoming.recv() => match message {
                     Some(Incoming::Message(message)) => self.agent_message(message).await.map(|_| true),
                     Some(Incoming::PromptFinished(done)) => {
@@ -952,13 +1058,23 @@ impl Driver {
                         self.prompt_finished(done).await
                     }
                     Some(Incoming::Closed { success, message }) => {
-                        let _ = self.events.send(BackendEvent::Exited { success, message }).await;
+                        self.emit_exited(success, message).await;
                         return;
                     }
                     None => return,
                 },
-                frame = input.recv() => match frame {
-                    Some(frame) => self.frame(frame).await.map(|_| true),
+                command = input.recv() => match command {
+                    Some(CommandInput::Frame(frame)) => self.frame(frame).await.map(|_| true),
+                    Some(CommandInput::SetModel { model, reply }) => {
+                        let result = self.handle_set_model(&model).await;
+                        let _ = reply.send(result);
+                        Ok(true)
+                    }
+                    Some(CommandInput::SetEffort { effort, reply }) => {
+                        let result = self.handle_set_effort(effort.as_deref()).await;
+                        let _ = reply.send(result);
+                        Ok(true)
+                    }
                     None => return,
                 },
                 // Without a bridge the channel is closed; the pattern disables the branch.
@@ -974,13 +1090,7 @@ impl Driver {
                 Ok(true) => {}
                 Ok(false) => return,
                 Err(error) => {
-                    let _ = self
-                        .events
-                        .send(BackendEvent::Exited {
-                            success: false,
-                            message: format!("{error:#}"),
-                        })
-                        .await;
+                    self.emit_exited(false, format!("{error:#}")).await;
                     return;
                 }
             }
@@ -988,10 +1098,73 @@ impl Driver {
     }
 
     async fn emit(&self, message: Value) -> Result<()> {
-        self.events
-            .send(BackendEvent::Message(message))
-            .await
-            .map_err(|_| anyhow!("ACP event consumer closed"))
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => bail!("ACP backend cancelled"),
+            result = self.events.send(BackendEvent::Message(message)) => {
+                result.map_err(|_| anyhow!("ACP event consumer closed"))
+            }
+        }
+    }
+
+    async fn emit_exited(&self, success: bool, message: String) {
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {}
+            _ = self.events.send(BackendEvent::Exited { success, message }) => {}
+        }
+    }
+
+    async fn handle_set_model(&mut self, model: &str) -> Result<()> {
+        let target = if model == DEFAULT_MODEL {
+            self.default_model
+                .as_deref()
+                .context("ACP agent did not advertise a default model to restore")?
+        } else {
+            model
+        };
+        let (next, changed) =
+            select_model(&self.connection, &self.session_id, &self.state, target).await?;
+        self.state = next;
+        if changed {
+            // A newly selected model can have a different context window.
+            self.context_window = None;
+        }
+        Ok(())
+    }
+
+    async fn handle_set_effort(&mut self, effort: Option<&str>) -> Result<()> {
+        let next = match effort {
+            Some(effort) => {
+                select_effort(
+                    &self.connection,
+                    &self.session_id,
+                    &self.state,
+                    effort,
+                    true,
+                )
+                .await?
+            }
+            None => {
+                if self.state.option("thought_level").is_none() {
+                    return Ok(());
+                }
+                let default = self
+                    .default_effort
+                    .as_deref()
+                    .context("ACP agent did not advertise a default effort to restore")?;
+                select_effort(
+                    &self.connection,
+                    &self.session_id,
+                    &self.state,
+                    default,
+                    true,
+                )
+                .await?
+            }
+        };
+        self.state = next;
+        Ok(())
     }
 
     /// A Claude-shaped frame from the server.
@@ -1219,6 +1392,11 @@ impl Driver {
             Some("user_message_chunk") | None => return Ok(()),
             Some("usage_update") => {
                 self.context_window = update["size"].as_u64().or(self.context_window);
+            }
+            Some("config_option_update") => {
+                if let Some(options) = update["configOptions"].as_array() {
+                    self.state.config_options = options.clone();
+                }
             }
             Some("tool_call" | "tool_call_update") => {
                 let id = update["toolCallId"].as_str().unwrap_or("").to_owned();

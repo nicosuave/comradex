@@ -3023,8 +3023,14 @@ async fn idle_claude_process_serves_later_turns_until_its_launch_changes() {
         probe_process(&mut client, &thread, json!({})).await,
         (first, 2)
     );
-    // A changed launch closes the idle process and resumes the session in a new one.
-    let (second, prompts) = probe_process(&mut client, &thread, json!({"model":"opus"})).await;
+    // Model changes also apply live on the warm process without a restart.
+    assert_eq!(
+        probe_process(&mut client, &thread, json!({"model":"opus"})).await,
+        (first, 3)
+    );
+    // A changed launch setting closes the idle process and resumes the session in a new one.
+    let (second, prompts) =
+        probe_process(&mut client, &thread, json!({"approvalPolicy":"never"})).await;
     assert_ne!(second, first);
     assert_eq!(prompts, 1);
     assert!(!running(first));
@@ -3065,7 +3071,7 @@ async fn closing_a_claude_process_does_not_hold_up_other_threads() {
     client
         .send(
             json!({"id":"relaunch","method":"turn/start","params":{"threadId":thread,
-            "model":"opus","input":[{"type":"text","text":"process-info","text_elements":[]}]}}),
+            "approvalPolicy":"never","input":[{"type":"text","text":"process-info","text_elements":[]}]}}),
         )
         .await;
     client.ok("thread/read", json!({"threadId":other})).await;
@@ -3733,5 +3739,356 @@ async fn section_moves_order_and_persist_claude_threads() {
         ids(&client.ok("thread/list", members).await),
         [first.as_str()]
     );
+    client.close().await;
+}
+
+#[tokio::test]
+async fn warm_process_updates_model_and_effort_live_and_falls_back_on_error() {
+    let state = tempfile::tempdir().unwrap();
+    let mut client = Client::spawn(state.path()).await;
+    client.initialize().await;
+    let thread = client
+        .ok(
+            "thread/start",
+            json!({"sandbox":"danger-full-access","model":"fake-claude","effort":"low"}),
+        )
+        .await["thread"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let t1 = client.start(&thread, "live-state").await;
+    let c1 = client.completed(&t1).await;
+    assert_eq!(c1["status"], "completed", "{c1}");
+    let s1: Value = serde_json::from_str(
+        c1["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|i| i["type"] == "agentMessage")
+            .unwrap()["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(s1["prompts"], 1);
+    assert_eq!(s1["model"], "fake-claude");
+    assert_eq!(s1["effort"], "low");
+
+    let t2 = client
+        .ok(
+            "turn/start",
+            json!({
+                "threadId": thread,
+                "input": [{"type":"text","text":"live-state","text_elements":[]}],
+                "model": "opus",
+                "effort": "high"
+            }),
+        )
+        .await["turn"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let c2 = client.completed(&t2).await;
+    assert_eq!(c2["status"], "completed", "{c2}");
+    let s2: Value = serde_json::from_str(
+        c2["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|i| i["type"] == "agentMessage")
+            .unwrap()["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        s2["pid"], s1["pid"],
+        "expected live update without restart: {s1} -> {s2}"
+    );
+    assert_eq!(s2["prompts"], 2);
+    assert_eq!(s2["model"], "opus");
+    assert_eq!(s2["effort"], "high");
+
+    let t3 = client
+        .ok(
+            "turn/start",
+            json!({
+                "threadId": thread,
+                "input": [{"type":"text","text":"live-state","text_elements":[]}],
+                "effort": "none"
+            }),
+        )
+        .await["turn"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let c3 = client.completed(&t3).await;
+    assert_eq!(c3["status"], "completed", "{c3}");
+    let s3: Value = serde_json::from_str(
+        c3["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|i| i["type"] == "agentMessage")
+            .unwrap()["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        s3["pid"], s1["pid"],
+        "clearing effort should stay on same process"
+    );
+    assert_eq!(s3["prompts"], 3);
+    assert!(s3["effort"].is_null());
+
+    // A rejected live set_model falls back cleanly to a restarted process.
+    let t4 = client
+        .ok(
+            "turn/start",
+            json!({
+                "threadId": thread,
+                "input": [{"type":"text","text":"live-state","text_elements":[]}],
+                "model": "reject-live-model"
+            }),
+        )
+        .await["turn"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let c4 = client.completed(&t4).await;
+    assert_eq!(c4["status"], "completed", "{c4}");
+    let s4: Value = serde_json::from_str(
+        c4["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|i| i["type"] == "agentMessage")
+            .unwrap()["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_ne!(
+        s4["pid"], s1["pid"],
+        "rejected live update must restart process"
+    );
+    assert_eq!(s4["prompts"], 1);
+    assert_eq!(s4["model"], "reject-live-model");
+    client.close().await;
+}
+
+#[tokio::test]
+async fn model_catalog_persists_with_context_windows_and_serves_cached_on_restart() {
+    let state = tempfile::tempdir().unwrap();
+    let mut client = Client::spawn(state.path()).await;
+    client.initialize().await;
+    let listed = client.ok("model/list", json!({})).await;
+    assert!(listed["data"].as_array().unwrap().len() >= 2);
+    let cached: Value =
+        serde_json::from_slice(&std::fs::read(state.path().join("model-catalog.json")).unwrap())
+            .unwrap();
+    let opus = cached["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["value"] == "opus")
+        .expect("opus in cached catalog");
+    assert_eq!(opus["contextWindow"], 1_000_000, "{cached}");
+    let fake = cached["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["value"] == "fake-claude")
+        .expect("fake-claude in cached catalog");
+    assert_eq!(fake["contextWindow"], 200_000, "{cached}");
+
+    // New thread immediately inherits the known context window from the catalog.
+    let thread = client
+        .ok(
+            "thread/start",
+            json!({"sandbox":"danger-full-access","model":"opus"}),
+        )
+        .await["thread"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let saved: Value = serde_json::from_slice(
+        &std::fs::read(state.path().join("threads").join(format!("{thread}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved["token_usage"]["modelContextWindow"], 1_000_000);
+
+    // Updating the model through thread/settings/update reconciles the window
+    // and clears it when switching to a model whose window is unknown.
+    client
+        .ok(
+            "thread/settings/update",
+            json!({"threadId":thread,"model":"fake-claude"}),
+        )
+        .await;
+    let saved: Value = serde_json::from_slice(
+        &std::fs::read(state.path().join("threads").join(format!("{thread}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved["token_usage"]["modelContextWindow"], 200_000);
+    client
+        .ok(
+            "thread/settings/update",
+            json!({"threadId":thread,"model":"custom-unknown"}),
+        )
+        .await;
+    let saved: Value = serde_json::from_slice(
+        &std::fs::read(state.path().join("threads").join(format!("{thread}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert!(saved["token_usage"]["modelContextWindow"].is_null());
+    client.close().await;
+
+    // Even if the background refresh probe crashes on restart, model/list still
+    // answers immediately from the persisted catalog.
+    let mut restarted =
+        Client::spawn_with_args(state.path(), &["--claude-arg=--fake-init-crash"]).await;
+    restarted.initialize().await;
+    let cached_list = restarted.ok("model/list", json!({})).await;
+    assert!(
+        cached_list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "opus"),
+        "{cached_list}"
+    );
+    restarted.close().await;
+}
+
+#[tokio::test]
+async fn rate_limit_and_overload_errors_surface_structured_codex_error_info() {
+    let state = tempfile::tempdir().unwrap();
+    let mut client = Client::spawn(state.path()).await;
+    client.initialize().await;
+    let thread = client.thread().await;
+
+    let t1 = client.start(&thread, "rate-limit-rejected").await;
+    let c1 = client.completed(&t1).await;
+    assert_eq!(c1["status"], "failed", "{c1}");
+    assert_eq!(c1["error"]["codexErrorInfo"], "usageLimitExceeded", "{c1}");
+    assert!(
+        c1["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Resets at "),
+        "{c1}"
+    );
+    assert!(
+        c1["error"]["additionalDetails"]
+            .as_str()
+            .is_some_and(|d| d.contains("five_hour")),
+        "{c1}"
+    );
+
+    let t2 = client.start(&thread, "server-overloaded-529").await;
+    let c2 = client.completed(&t2).await;
+    assert_eq!(c2["status"], "failed", "{c2}");
+    assert_eq!(c2["error"]["codexErrorInfo"], "serverOverloaded", "{c2}");
+    assert!(
+        c2["error"]["message"].as_str().unwrap().contains("529"),
+        "{c2}"
+    );
+    client.close().await;
+}
+
+#[tokio::test]
+async fn idle_subagent_threads_release_immediately_without_evicting_warm_parent() {
+    let state = tempfile::tempdir().unwrap();
+    let mut client = Client::spawn_with_args(state.path(), &["--max-idle-sessions", "1"]).await;
+    client.initialize().await;
+
+    let parent = client.thread().await;
+    let t1 = client.start(&parent, "process-info").await;
+    let c1 = client.completed(&t1).await;
+    assert_eq!(c1["status"], "completed", "{c1}");
+    let p1 = c1["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|i| i["type"] == "agentMessage")
+        .unwrap()["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Two delegated/subagent threads run and go idle; neither should evict the warm parent.
+    let mut children = Vec::new();
+    for _ in 0..2 {
+        let child = client
+            .ok(
+                "thread/start",
+                json!({"sandbox":"danger-full-access","threadSource":"subagent"}),
+            )
+            .await["thread"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let turn = client.start(&child, "process-info").await;
+        let done = client.completed(&turn).await;
+        assert_eq!(done["status"], "completed", "{done}");
+        children.push((
+            child,
+            done["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|i| i["type"] == "agentMessage")
+                .unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        ));
+    }
+
+    // Parent still runs on its original warm process (prompt 2, same PID).
+    let t2 = client.start(&parent, "process-info").await;
+    let c2 = client.completed(&t2).await;
+    assert_eq!(c2["status"], "completed", "{c2}");
+    let p2 = c2["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|i| i["type"] == "agentMessage")
+        .unwrap()["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        p2.split(" prompt ").next(),
+        p1.split(" prompt ").next(),
+        "subagent threads evicted the warm parent: {p1} -> {p2}"
+    );
+    assert!(p2.ends_with("prompt 2"), "{p2}");
+
+    // A follow-up on a finished subagent seamlessly resumes in a fresh process.
+    let (ref child_id, ref child_p1) = children[0];
+    let followup = client.start(child_id, "resume-info").await;
+    let followup_done = client.completed(&followup).await;
+    assert_eq!(followup_done["status"], "completed", "{followup_done}");
+    let resume_text = followup_done["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|i| i["type"] == "agentMessage")
+        .unwrap()["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(resume_text, "resumed", "child_p1={child_p1}");
     client.close().await;
 }
