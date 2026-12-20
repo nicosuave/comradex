@@ -6,6 +6,59 @@ native Codex, Claude Code, or an ACP harness such as Antigravity (`agy`).
 The relay pools ChatGPT subscriptions for Codex and Claude subscriptions for
 Claude Code.
 
+## Desktop Apps, Harnesses, and Inference Providers
+
+```mermaid
+flowchart LR
+    codex["Codex Desktop"] --> server["Comradex app-server"]
+    server --> native["Native Codex app-server"]
+    native -->|Local Responses API| mlx["Local MLX-Serve"]
+    server --> harness["Claude Code harness"] --> anthropic["Claude subscription"]
+    server -->|ACP| agy["Antigravity (agy)"]
+```
+
+### Claude Code in Codex Desktop
+
+Codex Desktop speaks the Codex app-server protocol to Comradex. Comradex routes
+GPT chats to the native Codex app-server and Claude chats to the installed
+Claude Code harness. Each harness owns its chat history and tool execution.
+Claude Code authenticates with its subscription login. Configure
+[Claude account pooling](docs/clients.md#pool-claude-subscriptions) to route
+its inference through the pool.
+
+On macOS, install Claude Code and sign in with `claude auth login`. Run
+`comradex enable-model-picker`, then quit and reopen Codex Desktop. To build
+Comradex from this checkout, run `cargo build --locked --bin comradex` and use
+`./target/debug/comradex`.
+
+The [Codex Desktop routing guide](claudex/README.md) covers migration and SSH.
+Other clients can run [`comradex app-server --stdio`](claudex/README.md#standalone-app-server)
+to use Claude Code or an ACP harness over the same protocol.
+
+### Antigravity in Codex Desktop
+
+Comradex routes Antigravity sessions to `agy acp`. With the model picker
+enabled, sign in through `agy` and configure a model advertised by the agent.
+
+```sh
+comradex set-agent agy --agent-arg=acp --name Antigravity --model gemini-4-neon --include-model 'gemini-*'
+comradex service restart
+```
+
+Reopen Codex Desktop, select the configured Antigravity model in a new chat,
+and choose **Full access** so the harness can run its tools. See
+[ACP model picker setup](claudex/DESKTOP.md#acp-models-in-the-local-picker) for
+exposing multiple models and [other ACP harnesses](claudex/README.md#other-agents-over-acp)
+such as OpenCode and Gemini CLI.
+
+### MLX-Serve in Codex Desktop
+
+With the model picker enabled and MLX-Serve running, run
+`comradex set-provider --mlx`. Reopen Codex Desktop and select an MLX-Serve
+model. The native Codex harness calls MLX-Serve directly at
+`POST /v1/responses`. See [local provider setup](claudex/DESKTOP.md#self-hosted-models-in-the-local-picker)
+for custom endpoints and other Responses-compatible providers.
+
 ## Pool accounts for Codex and Claude Code
 
 Codex and Claude Code connect to separate loopback listeners. Each listener
@@ -69,59 +122,6 @@ Run `comradex status` to check the service and your accounts. Run
 On Linux, get a binary from [GitHub Releases](https://github.com/nicosuave/comradex/releases)
 and [run the relay in a terminal](docs/installation.md#run-in-the-foreground).
 On macOS, you can use the same foreground setup in place of the login service.
-
-## Desktop Apps, Harnesses, and Inference Providers
-
-```mermaid
-flowchart LR
-    codex["Codex Desktop"] --> server["Comradex app-server"]
-    server --> native["Native Codex app-server"]
-    native -->|Local Responses API| mlx["Local MLX-Serve"]
-    server --> harness["Claude Code harness"] --> anthropic["Claude subscription"]
-    server -->|ACP| agy["Antigravity (agy)"]
-```
-
-### Claude Code in Codex Desktop
-
-Codex Desktop speaks the Codex app-server protocol to Comradex. Comradex routes
-GPT chats to the native Codex app-server and Claude chats to the installed
-Claude Code harness. Each harness owns its chat history and tool execution.
-Claude Code authenticates with its subscription login. Configure
-[Claude account pooling](docs/clients.md#pool-claude-subscriptions) to route
-its inference through the pool.
-
-On macOS, install Claude Code and sign in with `claude auth login`. Run
-`comradex enable-model-picker`, then quit and reopen Codex Desktop. To build
-Comradex from this checkout, run `cargo build --locked --bin comradex` and use
-`./target/debug/comradex`.
-
-The [Codex Desktop routing guide](claudex/README.md) covers migration and SSH.
-Other clients can run [`comradex app-server --stdio`](claudex/README.md#standalone-app-server)
-to use Claude Code or an ACP harness over the same protocol.
-
-### Antigravity in Codex Desktop
-
-Comradex routes Antigravity sessions to `agy acp`. With the model picker
-enabled, sign in through `agy` and configure a model advertised by the agent.
-
-```sh
-comradex set-agent agy --agent-arg=acp --name Antigravity --model gemini-4-neon --include-model 'gemini-*'
-comradex service restart
-```
-
-Reopen Codex Desktop, select the configured Antigravity model in a new chat,
-and choose **Full access** so the harness can run its tools. See
-[ACP model picker setup](claudex/DESKTOP.md#acp-models-in-the-local-picker) for
-exposing multiple models and [other ACP harnesses](claudex/README.md#other-agents-over-acp)
-such as OpenCode and Gemini CLI.
-
-### MLX-Serve in Codex Desktop
-
-With the model picker enabled and MLX-Serve running, run
-`comradex set-provider --mlx`. Reopen Codex Desktop and select an MLX-Serve
-model. The native Codex harness calls MLX-Serve directly at
-`POST /v1/responses`. See [local provider setup](claudex/DESKTOP.md#self-hosted-models-in-the-local-picker)
-for custom endpoints and other Responses-compatible providers.
 
 ## Quota reporting
 
