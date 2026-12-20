@@ -298,9 +298,13 @@ version = "0.20.13"
 dependencies = [
  "anyhow",
  "base64",
+ "bytes",
  "clap",
  "fs2",
  "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "jsonschema",
  "libc",
  "reqwest",
@@ -313,9 +317,11 @@ dependencies = [
  "similar",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]

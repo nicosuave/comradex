@@ -158,10 +158,16 @@ pub unsafe fn prepare_local_launch(
         return Ok(Some(router));
     }
     drop(router);
-    let overrides = crate::router_host::launch_overrides(&backend)?;
-    let error = std::process::Command::new(codex)
-        .args(overrides)
-        .args(args)
+    let launch = crate::router_host::launch_config(&backend)?;
+    let mut command = std::process::Command::new(codex);
+    command.args(launch.overrides).args(args);
+    if launch.disable_remote_control {
+        command.env(
+            crate::remote_control::CODEX_REMOTE_CONTROL_DISABLED_ENV,
+            "1",
+        );
+    }
+    let error = command
         .stdin(Stdio::from(OwnedFd::from(backend_input)))
         .stdout(Stdio::from(OwnedFd::from(backend)))
         .exec();
@@ -252,6 +258,8 @@ enum Input {
         call: String,
         result: Result<crate::worktree::WorktreeRecord, String>,
     },
+    RemoteControlResponse(Value),
+    RemoteControlStatus(Value),
 }
 
 enum Continuation {
@@ -305,6 +313,16 @@ enum Continuation {
     StartDefault {
         request: Value,
     },
+    AcpStartConfig {
+        side: Side,
+        request: Value,
+    },
+    AcpStartRequirements {
+        side: Side,
+        request: Value,
+        approval_policy: Option<String>,
+        approvals_reviewer: Option<String>,
+    },
     Merge {
         merge: u64,
         side: Side,
@@ -351,6 +369,9 @@ struct FreshThread {
     metadata: Value,
     permissions: Value,
     settings: Value,
+    effective_full_access: bool,
+    effective_approval_policy: Option<Value>,
+    effective_approvals_reviewer: Option<Value>,
 }
 
 fn remember_permissions(settings: &mut Value, update: &Value) {
@@ -378,6 +399,12 @@ fn explicit_full_access(params: &Value) -> bool {
     params["permissions"] == ":danger-full-access"
         || params["sandbox"] == "danger-full-access"
         || params["sandboxPolicy"]["type"] == "dangerFullAccess"
+}
+
+fn explicit_sandbox_specified(params: &Value) -> bool {
+    !params["permissions"].is_null()
+        || !params["sandbox"].is_null()
+        || !params["sandboxPolicy"].is_null()
 }
 
 #[derive(Default)]
@@ -438,6 +465,10 @@ pub struct Router {
     draining: bool,
     redrain: bool,
     pool_pressure: Option<tokio::sync::watch::Receiver<crate::orchestrator::PoolPressureSnapshot>>,
+    remote_control: Option<crate::remote_control::RemoteControlHandle>,
+    rc_rpc_tx: Option<mpsc::Sender<(Value, String, Value)>>,
+    client_initialized: bool,
+    is_remote_client: bool,
     agents: agents::State,
     cua: cua::State,
 }
@@ -451,6 +482,7 @@ enum Block {
     Image,
     Section,
     DefaultModel,
+    AcpPermissions,
     LocalProvider,
     CuaCatalog,
 }
@@ -486,13 +518,18 @@ pub async fn run(
             args,
             claude_socket,
             codex_connection,
+            codex_ws_socket: None,
             launcher,
+            launcher_disable_remote_control: false,
+            launcher_codex_socket: None,
             shutdown: CancellationToken::new(),
             launcher_pid: None,
             native_environment: None,
             hosted_agents: None,
             pool_pressure: None,
             shared_orchestration: None,
+            remote_control: None,
+            is_remote_client: false,
         },
         tokio::io::stdin(),
         tokio::io::stdout(),
@@ -505,7 +542,10 @@ pub(crate) struct Connection<'a> {
     pub args: &'a [String],
     pub claude_socket: Option<PathBuf>,
     pub codex_connection: Option<std::os::unix::net::UnixStream>,
+    pub codex_ws_socket: Option<PathBuf>,
     pub launcher: Option<tokio::net::UnixStream>,
+    pub launcher_disable_remote_control: bool,
+    pub launcher_codex_socket: Option<PathBuf>,
     pub shutdown: CancellationToken,
     pub launcher_pid: Option<u32>,
     pub native_environment: Option<NativeEnvironment<'a>>,
@@ -513,11 +553,55 @@ pub(crate) struct Connection<'a> {
     pub pool_pressure:
         Option<tokio::sync::watch::Receiver<crate::orchestrator::PoolPressureSnapshot>>,
     pub shared_orchestration: Option<crate::orchestrator::SharedOrchestration>,
+    pub remote_control: Option<crate::remote_control::RemoteControlHandle>,
+    pub is_remote_client: bool,
 }
 
 pub(crate) struct NativeEnvironment<'a> {
     pub cwd: &'a Path,
     pub path: Option<&'a str>,
+}
+
+async fn connect_codex_unix_ws(
+    ws_path: &Path,
+    wait_for_bind: bool,
+    shutdown: &CancellationToken,
+) -> Result<tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>> {
+    let stream = if wait_for_bind {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
+        loop {
+            match tokio::net::UnixStream::connect(ws_path).await {
+                Ok(stream) => break stream,
+                Err(error) => {
+                    if shutdown.is_cancelled() {
+                        anyhow::bail!("Cancelled while waiting for {}", ws_path.display());
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(error)
+                            .with_context(|| format!("Cannot connect to {}", ws_path.display()));
+                    }
+                    tokio::select! {
+                        _ = shutdown.cancelled() => {
+                            anyhow::bail!("Cancelled while waiting for {}", ws_path.display());
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+                    }
+                }
+            }
+        }
+    } else {
+        tokio::net::UnixStream::connect(ws_path)
+            .await
+            .with_context(|| format!("Cannot connect to {}", ws_path.display()))?
+    };
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME))
+        .max_frame_size(Some(MAX_FRAME));
+    let (socket, _) =
+        tokio_tungstenite::client_async_with_config("ws://localhost/", stream, Some(ws_config))
+            .await
+            .context("Codex Unix WebSocket handshake failed")?;
+    Ok(socket)
 }
 
 pub(crate) async fn run_connection<R, W>(
@@ -534,13 +618,18 @@ where
         args,
         claude_socket,
         codex_connection,
+        codex_ws_socket,
         launcher,
+        launcher_disable_remote_control,
+        launcher_codex_socket,
         shutdown,
         launcher_pid,
         native_environment,
         hosted_agents,
         pool_pressure,
         shared_orchestration,
+        remote_control,
+        is_remote_client,
     } = connection;
     let websocket = is_desktop_proxy(args);
     let proxy_args = [
@@ -551,6 +640,116 @@ where
     let args = if websocket { &proxy_args[..] } else { args };
     note!("started for {}", codex.display());
     let (events, mut receiver) = mpsc::channel::<Input>(512);
+
+    // Remote-control clients create threads directly inside this app-server.
+    // They never send thread/start through the router's stdio connection.
+    let (calls, mut agent_calls) = mpsc::channel(64);
+    let server_bridge = claude_socket.as_ref().and_then(|_| {
+        crate::delegation::Bridge::bind(crate::delegation::SERVER_SCOPE.into(), calls.clone())
+            .and_then(|bridge| Ok((bridge.launch_config()?, bridge)))
+            .inspect_err(|error| note!("Remote delegation is unavailable: {error:#}"))
+            .ok()
+    });
+    let launch_config = server_bridge.as_ref().map(|(config, _)| config.as_str());
+    // Complete the launcher handshake before spawning the desktop input reader
+    // so pipelined desktop frames are never consumed if the handshake fails.
+    let waiting_for_launcher_ws = launcher_codex_socket.is_some();
+    if let Some(launcher) = launcher {
+        crate::router_host::acknowledge(
+            launcher,
+            launch_config.unwrap_or(""),
+            launcher_disable_remote_control,
+            launcher_codex_socket.as_deref(),
+        )
+        .await?;
+    }
+    let (codex_sender, codex_output) = mpsc::channel::<Value>(512);
+    let mut _desktop_codex_guard = None;
+    let (mut child, _codex_reader, _codex_writer) = if let Some(connection) = codex_connection {
+        connection.set_nonblocking(true)?;
+        let connection = tokio::net::UnixStream::from_std(connection)?;
+        let (reader, writer) = connection.into_split();
+        let writer = spawn_line_writer(writer, codex_output);
+        let reader = spawn_lines(
+            reader,
+            events.clone(),
+            |message| Input::Backend(Side::Codex, message),
+            Input::BackendClosed(Side::Codex),
+        );
+        (None, reader, writer)
+    } else if let Some(ws_path) = codex_ws_socket {
+        let socket = connect_codex_unix_ws(&ws_path, waiting_for_launcher_ws, &shutdown).await?;
+        if waiting_for_launcher_ws && let Some(rc) = &remote_control {
+            _desktop_codex_guard = Some(rc.register_desktop_codex(ws_path.clone()));
+        }
+        let (mut sink, mut source) = socket.split();
+        let mut codex_output = codex_output;
+        let writer = AbortOnDropHandle::new(tokio::spawn(async move {
+            while let Some(message) = codex_output.recv().await {
+                if sink
+                    .send(Message::Text(message.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = sink.close().await;
+        }));
+        let ws_events = events.clone();
+        let reader = AbortOnDropHandle::new(tokio::spawn(async move {
+            while let Some(frame) = source.next().await {
+                match frame {
+                    Ok(Message::Text(text)) => {
+                        let Ok(message) = serde_json::from_str::<Value>(&text) else {
+                            continue;
+                        };
+                        if ws_events
+                            .send(Input::Backend(Side::Codex, message))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            let _ = ws_events.send(Input::BackendClosed(Side::Codex)).await;
+        }));
+        (None, reader, writer)
+    } else {
+        let mut command = Command::new(codex);
+        if let Some(config) = launch_config {
+            command.arg("-c").arg(config);
+        }
+        if let Some(environment) = native_environment {
+            command.current_dir(environment.cwd);
+            if let Some(path) = environment.path {
+                command.env("PATH", path);
+            }
+            command
+                .env_remove("COMRADEX_SERVICE_NONCE")
+                .env_remove("COMRADEX_APP_SERVER");
+        }
+        let mut child = command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("Cannot start {}", codex.display()))?;
+        let writer = spawn_line_writer(child.stdin.take().unwrap(), codex_output);
+        let reader = spawn_lines(
+            child.stdout.take().unwrap(),
+            events.clone(),
+            |message| Input::Backend(Side::Codex, message),
+            Input::BackendClosed(Side::Codex),
+        );
+        (Some(child), reader, writer)
+    };
 
     let (client, mut client_output) = mpsc::channel::<Value>(512);
     let (_client_reader, _client_writer) = if websocket {
@@ -609,64 +808,6 @@ where
             Some(reader),
             spawn_line_writer(desktop_output, client_output),
         )
-    };
-
-    // Remote-control clients create threads directly inside this app-server.
-    // They never send thread/start through the router's stdio connection.
-    let (calls, mut agent_calls) = mpsc::channel(64);
-    let server_bridge = claude_socket.as_ref().and_then(|_| {
-        crate::delegation::Bridge::bind(crate::delegation::SERVER_SCOPE.into(), calls.clone())
-            .and_then(|bridge| Ok((bridge.launch_config()?, bridge)))
-            .inspect_err(|error| note!("Remote delegation is unavailable: {error:#}"))
-            .ok()
-    });
-    let launch_config = server_bridge.as_ref().map(|(config, _)| config.as_str());
-    if let Some(launcher) = launcher {
-        crate::router_host::acknowledge(launcher, launch_config.unwrap_or("")).await?;
-    }
-    let (codex_sender, codex_output) = mpsc::channel::<Value>(512);
-    let (mut child, _codex_reader, _codex_writer) = if let Some(connection) = codex_connection {
-        connection.set_nonblocking(true)?;
-        let connection = tokio::net::UnixStream::from_std(connection)?;
-        let (reader, writer) = connection.into_split();
-        let writer = spawn_line_writer(writer, codex_output);
-        let reader = spawn_lines(
-            reader,
-            events.clone(),
-            |message| Input::Backend(Side::Codex, message),
-            Input::BackendClosed(Side::Codex),
-        );
-        (None, reader, writer)
-    } else {
-        let mut command = Command::new(codex);
-        if let Some(config) = launch_config {
-            command.arg("-c").arg(config);
-        }
-        if let Some(environment) = native_environment {
-            command.current_dir(environment.cwd);
-            if let Some(path) = environment.path {
-                command.env("PATH", path);
-            }
-            command
-                .env_remove("COMRADEX_SERVICE_NONCE")
-                .env_remove("COMRADEX_APP_SERVER");
-        }
-        let mut child = command
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("Cannot start {}", codex.display()))?;
-        let writer = spawn_line_writer(child.stdin.take().unwrap(), codex_output);
-        let reader = spawn_lines(
-            child.stdout.take().unwrap(),
-            events.clone(),
-            |message| Input::Backend(Side::Codex, message),
-            Input::BackendClosed(Side::Codex),
-        );
-        (Some(child), reader, writer)
     };
 
     let mut paths = HashMap::new();
@@ -732,6 +873,54 @@ where
     }
     router.agents.calls = Some(calls);
     router.pool_pressure = pool_pressure;
+    let _rc_status_task = remote_control.as_ref().map(|rc| {
+        let mut rx = rc.subscribe_status();
+        let rc_events = events.clone();
+        AbortOnDropHandle::new(tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(notification) => {
+                        if rc_events
+                            .send(Input::RemoteControlStatus(notification))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }))
+    });
+    // Single FIFO worker keeps enable/disable/pairing RPCs strictly ordered.
+    let (rc_rpc_tx, _rc_rpc_task) = match remote_control.clone() {
+        Some(rc) => {
+            let (tx, mut rx) = mpsc::channel::<(Value, String, Value)>(64);
+            let rpc_events = events.clone();
+            let task = AbortOnDropHandle::new(tokio::spawn(async move {
+                while let Some((id, method, params)) = rx.recv().await {
+                    let response = match rc.request(&method, params).await {
+                        Ok(result) => json!({"id": id, "result": result}),
+                        Err(error) => json!({"id": id, "error": error}),
+                    };
+                    if rpc_events
+                        .send(Input::RemoteControlResponse(response))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+            (Some(tx), Some(task))
+        }
+        None => (None, None),
+    };
+    router.remote_control = remote_control;
+    router.rc_rpc_tx = rc_rpc_tx;
+    router.is_remote_client = is_remote_client;
     if let Some(shared) = shared_orchestration {
         router.agents.shared = shared;
     }
@@ -752,6 +941,12 @@ where
         match input {
             Input::LocalProviderModels(result) => router.local_provider_models_received(result),
             Input::WorktreeCreated { call, result } => router.agent_worktree_created(call, result),
+            Input::RemoteControlResponse(message) => router.send_client(message),
+            Input::RemoteControlStatus(notification) => {
+                if router.client_initialized {
+                    router.send_client(notification);
+                }
+            }
             Input::Client(message) => router.client_message(message),
             Input::Backend(side, message) => router.backend_message(side, message),
             Input::ClientClosed | Input::BackendClosed(Side::Codex) => break,
@@ -1190,6 +1385,10 @@ impl Router {
             draining: false,
             redrain: false,
             pool_pressure: None,
+            remote_control: None,
+            rc_rpc_tx: None,
+            client_initialized: false,
+            is_remote_client: false,
             agents: agents::State::default(),
             cua: cua::State::default(),
         }
@@ -1271,10 +1470,27 @@ impl Router {
             && message["method"] == "thread/start"
             && !explicit_full_access(&message["params"])
         {
-            self.send_client(error(
-                message["id"].clone(),
-                "Local ACP chats require Full access",
-            ));
+            if explicit_sandbox_specified(&message["params"]) {
+                self.send_client(error(
+                    message["id"].clone(),
+                    "Local ACP chats require Full access",
+                ));
+                return;
+            }
+            // Clients like Codex iOS omit sandbox/permissions on thread/start when
+            // using the configured default; confirm Full access via config/read +
+            // configRequirements/read while holding subsequent requests in order.
+            let cwd = message["params"]["cwd"].clone();
+            self.blocked = Some(Block::AcpPermissions);
+            self.internal_request(
+                Side::Codex,
+                "config/read",
+                json!({"cwd": cwd, "includeLayers": false}),
+                Continuation::AcpStartConfig {
+                    side,
+                    request: message,
+                },
+            );
             return;
         }
         if let Some(agent) = self.acp_backend(side)
@@ -1745,12 +1961,41 @@ impl Router {
             }
             self.send_backend(Side::Codex, message);
             if method == "initialized" {
+                self.client_initialized = true;
                 self.recover_agents();
                 self.request_cua_catalog();
+                if let Some(status) = self
+                    .remote_control
+                    .as_ref()
+                    .and_then(crate::remote_control::RemoteControlHandle::latest_status)
+                {
+                    self.send_client(status);
+                }
             }
             return;
         };
         let params = message["params"].clone();
+        if crate::remote_control::RemoteControlHandle::is_remote_control_method(&method) {
+            if self.is_remote_client {
+                self.send_client(error(
+                    id,
+                    "Remote Control management is only available from Desktop",
+                ));
+                return;
+            }
+            if let Some(tx) = &self.rc_rpc_tx {
+                if tx.try_send((id.clone(), method, params)).is_err() {
+                    self.send_client(json!({
+                        "id": id,
+                        "error": {
+                            "code": -32603,
+                            "message": "Comradex Remote Control service is busy or unavailable"
+                        }
+                    }));
+                }
+                return;
+            }
+        }
         let routed_list_cursor = params["cursor"]
             .as_str()
             .is_some_and(|cursor| cursor.starts_with(CURSOR_PREFIX));
@@ -2123,6 +2368,35 @@ impl Router {
                 }
                 params.as_object_mut().unwrap().remove("permissions");
                 params["sandbox"] = json!("danger-full-access");
+            } else if !explicit_sandbox_specified(&params) && fresh.effective_full_access {
+                let effective_policy = params
+                    .get("approvalPolicy")
+                    .filter(|value| !value.is_null())
+                    .or(fresh.effective_approval_policy.as_ref());
+                if let Some(policy) = effective_policy
+                    && !matches!(policy.as_str(), Some("never" | "on-request"))
+                {
+                    self.send_client(error(
+                        turn["id"].clone(),
+                        "Local ACP chats require Full access",
+                    ));
+                    return;
+                }
+                params["sandbox"] = json!("danger-full-access");
+                if params.get("approvalPolicy").is_none_or(Value::is_null)
+                    && let Some(policy) = fresh.effective_approval_policy
+                {
+                    params["approvalPolicy"] = policy;
+                }
+                if params.get("approvalsReviewer").is_none_or(Value::is_null)
+                    && let Some(reviewer) = fresh.effective_approvals_reviewer
+                    && matches!(
+                        reviewer.as_str(),
+                        Some("user" | "auto_review" | "guardian_subagent")
+                    )
+                {
+                    params["approvalsReviewer"] = reviewer;
+                }
             }
             for key in ["approvalPolicy", "approvalsReviewer"] {
                 if let Some(value) = overrides.get(key).filter(|value| !value.is_null()) {
@@ -2579,6 +2853,12 @@ impl Router {
             return;
         }
         let method = message["method"].as_str().map(str::to_owned);
+        if side == Side::Codex
+            && (self.remote_control.is_some() || self.is_remote_client)
+            && method.as_deref() == Some("remoteControl/status/changed")
+        {
+            return;
+        }
         let id = message.get("id").cloned();
         match (method, id) {
             (None, Some(id)) => self.backend_response(side, id, message),
@@ -2881,6 +3161,16 @@ impl Router {
                 self.facade_loaded.insert(thread.to_owned());
             }
             if side == Side::Codex && forwarded.method == "thread/start" {
+                let effective_full_access = result["sandbox"]["type"] == "dangerFullAccess"
+                    && result["activePermissionProfile"].is_null();
+                let effective_approval_policy = result
+                    .get("approvalPolicy")
+                    .filter(|value| !value.is_null())
+                    .cloned();
+                let effective_approvals_reviewer = result
+                    .get("approvalsReviewer")
+                    .filter(|value| !value.is_null())
+                    .cloned();
                 self.fresh.insert(
                     thread.to_owned(),
                     FreshThread {
@@ -2888,6 +3178,9 @@ impl Router {
                         metadata: result["thread"].clone(),
                         permissions: json!({}),
                         settings: json!({}),
+                        effective_full_access,
+                        effective_approval_policy,
+                        effective_approvals_reviewer,
                     },
                 );
             } else if side == Side::Codex
@@ -3208,6 +3501,103 @@ impl Router {
                 }
                 self.unblock(Block::DefaultModel);
             }
+            Continuation::AcpStartConfig { side, request } => match result {
+                Ok(result) => {
+                    let config = &result["config"];
+                    let full_access = config["sandbox_mode"] == "danger-full-access"
+                        && config["default_permissions"].is_null();
+                    let approval_policy_ok = if !request["params"]["approvalPolicy"].is_null()
+                        || config["approval_policy"].is_null()
+                    {
+                        Ok(None)
+                    } else if let Some(policy) = config["approval_policy"].as_str()
+                        && matches!(policy, "never" | "on-request")
+                    {
+                        Ok(Some(policy.to_owned()))
+                    } else {
+                        Err(())
+                    };
+                    if let (true, Ok(approval_policy)) = (full_access, approval_policy_ok) {
+                        let approvals_reviewer =
+                            if !request["params"]["approvalsReviewer"].is_null() {
+                                None
+                            } else {
+                                config["approvals_reviewer"]
+                                    .as_str()
+                                    .filter(|r| {
+                                        matches!(*r, "user" | "auto_review" | "guardian_subagent")
+                                    })
+                                    .map(str::to_owned)
+                            };
+                        self.internal_request(
+                            Side::Codex,
+                            "configRequirements/read",
+                            json!({}),
+                            Continuation::AcpStartRequirements {
+                                side,
+                                request,
+                                approval_policy,
+                                approvals_reviewer,
+                            },
+                        );
+                    } else {
+                        self.send_client(error(
+                            request["id"].clone(),
+                            "Local ACP chats require Full access",
+                        ));
+                        self.unblock(Block::AcpPermissions);
+                    }
+                }
+                Err(_) => {
+                    self.send_client(error(
+                        request["id"].clone(),
+                        "Local ACP chats require Full access",
+                    ));
+                    self.unblock(Block::AcpPermissions);
+                }
+            },
+            Continuation::AcpStartRequirements {
+                side,
+                mut request,
+                approval_policy,
+                approvals_reviewer,
+            } => {
+                let allowed = match result {
+                    Ok(result) => {
+                        let reqs = &result["requirements"];
+                        if reqs.is_null() {
+                            true
+                        } else {
+                            match &reqs["allowedSandboxModes"] {
+                                Value::Null => true,
+                                Value::Array(modes) => {
+                                    modes.iter().any(|mode| mode == "danger-full-access")
+                                }
+                                _ => false,
+                            }
+                        }
+                    }
+                    Err(_) => false,
+                };
+                if allowed {
+                    if let Some(params) = request["params"].as_object_mut() {
+                        params.insert("sandbox".into(), json!("danger-full-access"));
+                        if let Some(policy) = approval_policy {
+                            params.insert("approvalPolicy".into(), json!(policy));
+                        }
+                        if let Some(reviewer) = approvals_reviewer {
+                            params.insert("approvalsReviewer".into(), json!(reviewer));
+                        }
+                    }
+                    self.forward(side, request);
+                } else {
+                    self.send_client(error(
+                        request["id"].clone(),
+                        "Local ACP chats require Full access",
+                    ));
+                }
+                self.unblock(Block::AcpPermissions);
+            }
             Continuation::Merge { merge, side } => self.merge_part(merge, side, result),
             Continuation::Search(key) => self.search_response(key, side, result),
             Continuation::Delegation { side, step } => self.agent_continue(side, step, result),
@@ -3509,5 +3899,320 @@ mod tests {
         let forwarded_claude = claude_requests.try_recv().unwrap();
         assert_eq!(forwarded_claude["method"], "turn/interrupt");
         assert_eq!(forwarded_claude["id"], 12);
+    }
+
+    fn acp_router_fixture() -> (
+        Router,
+        mpsc::Receiver<Value>,
+        mpsc::Receiver<Value>,
+        mpsc::Receiver<Value>,
+    ) {
+        let (client, replies) = mpsc::channel(16);
+        let (codex, mut codex_requests) = mpsc::channel(16);
+        let (acp, acp_requests) = mpsc::channel(16);
+        let mut router = Router::new(
+            client,
+            codex,
+            HashMap::from([(
+                Side::Acp(0),
+                Facade {
+                    sender: Some(acp),
+                    initialized: true,
+                    models: Some(vec![json!({"id": "gemini-4-neon"})]),
+                    ..Facade::default()
+                },
+            )]),
+            vec![HostedAcp::local(crate::local_acp::LocalAcp {
+                executable: PathBuf::from("agy"),
+                args: Vec::new(),
+                provider_id: "agy".into(),
+                provider_name: "Antigravity".into(),
+                model: "gemini-4-neon".into(),
+                include_models: Vec::new(),
+                initialize_timeout_seconds: 60,
+                paused: false,
+            })],
+        );
+        router.known_claude_models.clear();
+        // Mark the CUA catalog check complete so thread/start forwards immediately.
+        router.request_cua_catalog();
+        let cua_status = codex_requests.try_recv().unwrap();
+        assert_eq!(cua_status["method"], "mcpServerStatus/list");
+        router.backend_message(
+            Side::Codex,
+            json!({"id": cua_status["id"], "result": {"data": [], "nextCursor": null}}),
+        );
+        (router, replies, codex_requests, acp_requests)
+    }
+
+    #[tokio::test]
+    async fn acp_thread_start_without_sandbox_resolves_full_access_from_config_and_requirements() {
+        let (mut router, mut replies, mut codex_requests, mut acp_requests) = acp_router_fixture();
+        router.client_message(json!({
+            "id": 21,
+            "method": "thread/start",
+            "params": {"model": "gemini-4-neon", "cwd": "/tmp/project"}
+        }));
+        // Subsequent requests must wait behind Block::AcpPermissions in order.
+        router.client_message(json!({
+            "id": 22,
+            "method": "config/read",
+            "params": {}
+        }));
+        let cfg = codex_requests.try_recv().unwrap();
+        assert_eq!(cfg["method"], "config/read");
+        assert_eq!(cfg["params"]["cwd"], "/tmp/project");
+        assert!(codex_requests.try_recv().is_err());
+        assert!(acp_requests.try_recv().is_err());
+
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": cfg["id"],
+                "result": {
+                    "config": {
+                        "sandbox_mode": "danger-full-access",
+                        "approval_policy": "never",
+                        "approvals_reviewer": "user"
+                    }
+                }
+            }),
+        );
+        let reqs = codex_requests.try_recv().unwrap();
+        assert_eq!(reqs["method"], "configRequirements/read");
+        assert!(acp_requests.try_recv().is_err());
+
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": reqs["id"],
+                "result": {
+                    "requirements": {
+                        "allowedSandboxModes": ["workspace-write", "danger-full-access"]
+                    }
+                }
+            }),
+        );
+        let forwarded = acp_requests.try_recv().unwrap();
+        assert_eq!(forwarded["method"], "thread/start");
+        assert_eq!(forwarded["params"]["sandbox"], "danger-full-access");
+        assert_eq!(forwarded["params"]["approvalPolicy"], "never");
+        assert_eq!(forwarded["params"]["approvalsReviewer"], "user");
+        // Queued request drains only after Block::AcpPermissions unblocks.
+        let queued = codex_requests.try_recv().unwrap();
+        assert_eq!(queued["id"], 22);
+        assert!(replies.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn acp_thread_start_without_sandbox_rejects_managed_restrictions_profiles_and_untrusted()
+    {
+        // 1. Managed configRequirements disallowing danger-full-access
+        let (mut router, mut replies, mut codex_requests, mut acp_requests) = acp_router_fixture();
+        router.client_message(json!({
+            "id": 31,
+            "method": "thread/start",
+            "params": {"model": "gemini-4-neon", "cwd": "/tmp/project"}
+        }));
+        let cfg = codex_requests.try_recv().unwrap();
+        router.backend_message(
+            Side::Codex,
+            json!({"id": cfg["id"], "result": {"config": {"sandbox_mode": "danger-full-access"}}}),
+        );
+        let reqs = codex_requests.try_recv().unwrap();
+        assert_eq!(reqs["method"], "configRequirements/read");
+        router.backend_message(
+            Side::Codex,
+            json!({"id": reqs["id"], "result": {"requirements": {"allowedSandboxModes": ["workspace-write"]}}}),
+        );
+        let err = replies.try_recv().unwrap();
+        assert_eq!(err["id"], 31);
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Full access")
+        );
+        assert!(acp_requests.try_recv().is_err());
+
+        // 2. Named default_permissions profile active (fail-closed)
+        router.client_message(json!({
+            "id": 32,
+            "method": "thread/start",
+            "params": {"model": "gemini-4-neon", "cwd": "/tmp/project"}
+        }));
+        let cfg = codex_requests.try_recv().unwrap();
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": cfg["id"],
+                "result": {
+                    "config": {
+                        "sandbox_mode": "danger-full-access",
+                        "default_permissions": "restricted-profile"
+                    }
+                }
+            }),
+        );
+        let err = replies.try_recv().unwrap();
+        assert_eq!(err["id"], 32);
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Full access")
+        );
+
+        // 3. Untrusted approval policy (fail-closed)
+        router.client_message(json!({
+            "id": 33,
+            "method": "thread/start",
+            "params": {"model": "gemini-4-neon", "cwd": "/tmp/project"}
+        }));
+        let cfg = codex_requests.try_recv().unwrap();
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": cfg["id"],
+                "result": {
+                    "config": {
+                        "sandbox_mode": "danger-full-access",
+                        "approval_policy": "untrusted"
+                    }
+                }
+            }),
+        );
+        let err = replies.try_recv().unwrap();
+        assert_eq!(err["id"], 33);
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Full access")
+        );
+        assert!(acp_requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn acp_thread_start_without_sandbox_rejects_non_full_access_config() {
+        let (mut router, mut replies, mut codex_requests, mut acp_requests) = acp_router_fixture();
+        router.client_message(json!({
+            "id": 22,
+            "method": "thread/start",
+            "params": {"model": "gemini-4-neon", "cwd": "/tmp/project"}
+        }));
+        let cfg = codex_requests.try_recv().unwrap();
+        assert_eq!(cfg["method"], "config/read");
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": cfg["id"],
+                "result": {
+                    "config": {"sandbox_mode": "workspace-write"}
+                }
+            }),
+        );
+        let err = replies.try_recv().unwrap();
+        assert_eq!(err["id"], 22);
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Full access")
+        );
+        assert!(acp_requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn acp_thread_start_with_explicit_workspace_write_rejects_without_config_read() {
+        let (mut router, mut replies, mut codex_requests, mut acp_requests) = acp_router_fixture();
+        router.client_message(json!({
+            "id": 23,
+            "method": "thread/start",
+            "params": {
+                "model": "gemini-4-neon",
+                "cwd": "/tmp/project",
+                "sandbox": "workspace-write"
+            }
+        }));
+        let err = replies.try_recv().unwrap();
+        assert_eq!(err["id"], 23);
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Full access")
+        );
+        assert!(codex_requests.try_recv().is_err());
+        assert!(acp_requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn acp_adopt_uses_codex_effective_full_access_when_prewarm_omitted_sandbox() {
+        let (mut router, mut replies, mut codex_requests, mut acp_requests) = acp_router_fixture();
+        // Prewarm a Codex thread with omitted sandbox.
+        router.client_message(json!({
+            "id": 40,
+            "method": "thread/start",
+            "params": {"model": "gpt-5.4", "cwd": "/tmp/project"}
+        }));
+        let start = codex_requests.try_recv().unwrap();
+        assert_eq!(start["method"], "thread/start");
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": start["id"],
+                "result": {
+                    "thread": {"id": "t-prewarm"},
+                    "sandbox": {"type": "dangerFullAccess"},
+                    "approvalPolicy": "never",
+                    "approvalsReviewer": "user",
+                    "activePermissionProfile": null
+                }
+            }),
+        );
+        let _ = replies.try_recv().unwrap();
+
+        // Turn starts with an ACP model on that prewarmed thread -> adopts cleanly.
+        router.client_message(json!({
+            "id": 41,
+            "method": "turn/start",
+            "params": {
+                "threadId": "t-prewarm",
+                "model": "gemini-4-neon",
+                "input": [{"type": "text", "text": "hi", "text_elements": []}]
+            }
+        }));
+        let adopt = acp_requests.try_recv().unwrap();
+        assert_eq!(adopt["method"], ADOPT_THREAD_METHOD);
+        assert_eq!(adopt["params"]["params"]["sandbox"], "danger-full-access");
+        assert_eq!(adopt["params"]["params"]["approvalPolicy"], "never");
+    }
+
+    #[tokio::test]
+    async fn remote_client_rejects_remote_control_management_and_suppresses_status() {
+        let (mut router, mut replies, mut codex_requests, _acp_requests) = acp_router_fixture();
+        router.is_remote_client = true;
+
+        router.client_message(json!({
+            "id": 50,
+            "method": "remoteControl/enable",
+            "params": {}
+        }));
+        let err = replies.try_recv().unwrap();
+        assert_eq!(err["id"], 50);
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("only available from Desktop")
+        );
+        assert!(codex_requests.try_recv().is_err());
+
+        router.backend_message(
+            Side::Codex,
+            json!({"method": "remoteControl/status/changed", "params": {"enabled": true}}),
+        );
+        assert!(replies.try_recv().is_err());
     }
 }

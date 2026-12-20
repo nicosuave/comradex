@@ -2968,6 +2968,12 @@ impl Server {
             | "thread/queue/delete"
             | "thread/queue/reorder"
             | "thread/queue/start" => self.queue_request(client, rpc_id, method, p).await,
+            "thread/backgroundTerminals/list" => {
+                supported_fields(p, &["threadId", "cursor", "limit"])?;
+                let id = required_str(p, "threadId")?;
+                let _ = self.record(id)?;
+                Ok(Some(json!({"data": [], "nextCursor": null})))
+            }
             "turn/steer" => {
                 self.steer_turn(client, rpc_id, p).await?;
                 Ok(None)

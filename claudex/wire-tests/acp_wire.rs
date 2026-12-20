@@ -43,6 +43,7 @@ fn schemas() -> &'static HashMap<String, jsonschema::Validator> {
             "ThreadQueueDeleteResponse",
             "ThreadQueueReorderResponse",
             "ThreadQueueStartResponse",
+            "ThreadBackgroundTerminalsListResponse",
             "ModelListResponse",
             "ConfigReadResponse",
             "ConfigRequirementsReadResponse",
@@ -92,6 +93,7 @@ fn response_schema(method: &str) -> &'static str {
         "thread/queue/delete" => "ThreadQueueDeleteResponse",
         "thread/queue/reorder" => "ThreadQueueReorderResponse",
         "thread/queue/start" => "ThreadQueueStartResponse",
+        "thread/backgroundTerminals/list" => "ThreadBackgroundTerminalsListResponse",
         "model/list" => "ModelListResponse",
         "config/read" => "ConfigReadResponse",
         "configRequirements/read" => "ConfigRequirementsReadResponse",
@@ -1885,5 +1887,13 @@ async fn antigravity_cancelled_steer_before_opening_end_turn_is_preserved() {
         completed["error"]["message"], "The agent cancelled the turn",
         "{completed}"
     );
+    let terminals = client
+        .ok(
+            "thread/backgroundTerminals/list",
+            json!({"threadId": thread}),
+        )
+        .await;
+    assert_eq!(terminals["data"], json!([]));
+    assert!(terminals["nextCursor"].is_null());
     client.close().await;
 }
