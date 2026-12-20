@@ -494,6 +494,7 @@ impl AcpBackend {
                 .collect(),
             desktop_calls: HashSet::new(),
             context_window: None,
+            turn_usage: None,
         };
         backend
             .tasks
@@ -1005,9 +1006,64 @@ struct Driver {
     desktop_tool_names: Vec<String>,
     desktop_calls: HashSet<String>,
     context_window: Option<u64>,
+    /// Cumulative prompt usage across chained prompts within one Codex turn.
+    turn_usage: Option<TurnUsage>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TurnUsage {
+    input_tokens: u64,
+    cache_read_input_tokens: u64,
+    cache_creation_input_tokens: u64,
+    output_tokens: u64,
+}
+
+impl TurnUsage {
+    fn from_acp(usage: &Value) -> Option<Self> {
+        usage.is_object().then(|| {
+            let read = usage["cachedReadTokens"].as_u64().unwrap_or(0);
+            let write = usage["cachedWriteTokens"].as_u64().unwrap_or(0);
+            Self {
+                input_tokens: usage["inputTokens"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_sub(read + write),
+                cache_read_input_tokens: read,
+                cache_creation_input_tokens: write,
+                output_tokens: usage["outputTokens"].as_u64().unwrap_or(0),
+            }
+        })
+    }
+
+    fn add(&mut self, other: Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.cache_read_input_tokens = self
+            .cache_read_input_tokens
+            .saturating_add(other.cache_read_input_tokens);
+        self.cache_creation_input_tokens = self
+            .cache_creation_input_tokens
+            .saturating_add(other.cache_creation_input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+    }
+
+    fn to_claude_usage(self) -> Value {
+        json!({
+            "input_tokens": self.input_tokens,
+            "cache_read_input_tokens": self.cache_read_input_tokens,
+            "cache_creation_input_tokens": self.cache_creation_input_tokens,
+            "output_tokens": self.output_tokens,
+        })
+    }
 }
 
 impl Driver {
+    fn record_usage(&mut self, usage: &Value) {
+        if let Some(usage) = TurnUsage::from_acp(usage) {
+            self.turn_usage
+                .get_or_insert_with(TurnUsage::default)
+                .add(usage);
+        }
+    }
     fn arm_woken_deadline(&mut self, delay: Duration) {
         if self.woken
             && !self.running
@@ -1035,7 +1091,8 @@ impl Driver {
         if let Some(next) = self.queue.pop_front() {
             return self.start_prompt(next).await;
         }
-        self.emit(result_frame(false, None, None, self.context_window))
+        let usage = self.turn_usage.take();
+        self.emit(result_frame(false, None, usage, self.context_window))
             .await
     }
 
@@ -1209,8 +1266,18 @@ impl Driver {
             match prompt_content(&frame["message"]["content"], &self.prompt_capabilities) {
                 Ok(prompt) => prompt,
                 Err(error) => {
+                    self.queue.clear();
+                    self.active_tools.clear();
+                    self.woken = false;
+                    self.woken_idle_deadline = None;
+                    let usage = self.turn_usage.take();
                     return self
-                        .emit(result_frame(false, Some(&error), None, self.context_window))
+                        .emit(result_frame(
+                            false,
+                            Some(&error),
+                            usage,
+                            self.context_window,
+                        ))
                         .await;
                 }
             };
@@ -1235,11 +1302,12 @@ impl Driver {
             self.woken = false;
             self.woken_idle_deadline = None;
             let interrupted = std::mem::take(&mut self.cancelled);
+            let usage = self.turn_usage.take();
             return self
                 .emit(result_frame(
                     interrupted,
                     Some(&format!("ACP session/prompt failed: {error:#}")),
-                    None,
+                    usage,
                     self.context_window,
                 ))
                 .await;
@@ -1253,6 +1321,7 @@ impl Driver {
     async fn prompt_finished(&mut self, done: Result<Value, RpcFailure>) -> Result<bool> {
         match done {
             Ok(response) => {
+                self.record_usage(&response["usage"]);
                 let stop = response["stopReason"].as_str().unwrap_or("end_turn");
                 if stop == "end_turn"
                     && !self.cancelled
@@ -1280,7 +1349,7 @@ impl Driver {
                 let mut result = result_frame(
                     interrupted,
                     error.as_deref(),
-                    Some(&response["usage"]),
+                    self.turn_usage.take(),
                     self.context_window,
                 );
                 result["acp_stop_reason"] = json!(stop);
@@ -1292,10 +1361,11 @@ impl Driver {
                 self.woken = false;
                 self.woken_idle_deadline = None;
                 let interrupted = std::mem::take(&mut self.cancelled);
+                let usage = self.turn_usage.take();
                 self.emit(result_frame(
                     interrupted,
                     Some(&format!("ACP session/prompt failed: {error}")),
-                    None,
+                    usage,
                     self.context_window,
                 ))
                 .await?;
@@ -1317,6 +1387,7 @@ impl Driver {
         if !self.running {
             let was_woken = std::mem::take(&mut self.woken);
             self.active_tools.clear();
+            let usage = self.turn_usage.take();
             let mut result = if was_woken {
                 self.cancelled = true;
                 let _ = self
@@ -1326,11 +1397,11 @@ impl Driver {
                 result_frame(
                     true,
                     Some("The agent cancelled the turn"),
-                    None,
+                    usage,
                     self.context_window,
                 )
             } else {
-                result_frame(true, None, None, self.context_window)
+                result_frame(true, None, usage, self.context_window)
             };
             result["acp_stop_reason"] = json!("cancelled");
             return self.emit(result).await;
@@ -1556,20 +1627,15 @@ impl Driver {
 fn result_frame(
     interrupted: bool,
     error: Option<&str>,
-    usage: Option<&Value>,
+    usage: Option<TurnUsage>,
     context_window: Option<u64>,
 ) -> Value {
     let mut frame = json!({"type":"result",
         "subtype": if error.is_none() { "success" } else { "error_during_execution" },
         "is_error": error.is_some() && !interrupted, "result": "",
         "errors": error.into_iter().collect::<Vec<_>>()});
-    if let Some(usage) = usage.filter(|usage| usage.is_object()) {
-        let read = usage["cachedReadTokens"].as_u64().unwrap_or(0);
-        let write = usage["cachedWriteTokens"].as_u64().unwrap_or(0);
-        frame["usage"] = json!({
-            "input_tokens": usage["inputTokens"].as_u64().unwrap_or(0).saturating_sub(read + write),
-            "cache_read_input_tokens": read, "cache_creation_input_tokens": write,
-            "output_tokens": usage["outputTokens"].as_u64().unwrap_or(0)});
+    if let Some(usage) = usage {
+        frame["usage"] = usage.to_claude_usage();
     }
     if let Some(size) = context_window {
         frame["modelUsage"] = json!({"acp": {"contextWindow": size}});
@@ -1937,18 +2003,26 @@ mod tests {
 
     #[test]
     fn results_carry_usage_and_context_window() {
-        let frame = result_frame(
-            false,
-            None,
-            Some(
-                &json!({"inputTokens":100,"outputTokens":7,"totalTokens":107,"cachedReadTokens":60}),
-            ),
-            Some(200_000),
-        );
+        let mut usage = TurnUsage::from_acp(
+            &json!({"inputTokens":100,"outputTokens":7,"totalTokens":107,"cachedReadTokens":60}),
+        )
+        .unwrap();
+        let frame = result_frame(false, None, Some(usage), Some(200_000));
         assert_eq!(frame["subtype"], "success");
         assert_eq!(frame["usage"]["input_tokens"], 40);
         assert_eq!(frame["usage"]["cache_read_input_tokens"], 60);
         assert_eq!(frame["modelUsage"]["acp"]["contextWindow"], 200_000);
+        usage.add(
+            TurnUsage::from_acp(
+                &json!({"inputTokens":50,"outputTokens":5,"totalTokens":55,"cachedReadTokens":20,"cachedWriteTokens":10}),
+            )
+            .unwrap(),
+        );
+        let chained = result_frame(false, None, Some(usage), Some(200_000));
+        assert_eq!(chained["usage"]["input_tokens"], 60);
+        assert_eq!(chained["usage"]["cache_read_input_tokens"], 80);
+        assert_eq!(chained["usage"]["cache_creation_input_tokens"], 10);
+        assert_eq!(chained["usage"]["output_tokens"], 12);
         let interrupted = result_frame(true, Some("cancelled"), None, None);
         assert_eq!(interrupted["is_error"], false);
         assert_eq!(interrupted["subtype"], "error_during_execution");

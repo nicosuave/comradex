@@ -37,6 +37,12 @@ fn schemas() -> &'static HashMap<String, jsonschema::Validator> {
             "TurnStartResponse",
             "TurnInterruptResponse",
             "TurnSteerResponse",
+            "ThreadQueueAddResponse",
+            "ThreadQueueListResponse",
+            "ThreadQueueUpdateResponse",
+            "ThreadQueueDeleteResponse",
+            "ThreadQueueReorderResponse",
+            "ThreadQueueStartResponse",
             "ModelListResponse",
             "ConfigReadResponse",
             "ConfigRequirementsReadResponse",
@@ -80,6 +86,12 @@ fn response_schema(method: &str) -> &'static str {
         "turn/start" => "TurnStartResponse",
         "turn/interrupt" => "TurnInterruptResponse",
         "turn/steer" => "TurnSteerResponse",
+        "thread/queue/add" => "ThreadQueueAddResponse",
+        "thread/queue/list" => "ThreadQueueListResponse",
+        "thread/queue/update" => "ThreadQueueUpdateResponse",
+        "thread/queue/delete" => "ThreadQueueDeleteResponse",
+        "thread/queue/reorder" => "ThreadQueueReorderResponse",
+        "thread/queue/start" => "ThreadQueueStartResponse",
         "model/list" => "ModelListResponse",
         "config/read" => "ConfigReadResponse",
         "configRequirements/read" => "ConfigRequirementsReadResponse",
@@ -748,6 +760,134 @@ async fn steering_input_runs_as_a_follow_up_prompt_in_the_same_turn() {
             .filter(|item| item["type"] == "userMessage")
             .count(),
         2
+    );
+    // Both chained prompts' usage is accumulated into the turn's billing total.
+    let usage = client
+        .until(|v| {
+            v["method"] == "thread/tokenUsage/updated" && v["params"]["turnId"] == turn.as_str()
+        })
+        .await;
+    assert_eq!(usage["params"]["tokenUsage"]["total"]["outputTokens"], 20);
+    assert_eq!(
+        usage["params"]["tokenUsage"]["total"]["cachedInputTokens"],
+        10
+    );
+    client.close().await;
+}
+
+#[tokio::test]
+async fn acp_queue_persists_accepts_client_metadata_and_starts_after_active_turn() {
+    let state = tempfile::tempdir().unwrap();
+    let mut client = Client::spawn(state.path(), &[]).await;
+    let thread = client.thread(full_access()).await;
+    let first = client.start(&thread, "remember queued context").await;
+    assert_eq!(client.completed(&first).await["status"], "completed");
+
+    let active = client.start(&thread, "slow").await;
+    let first_queued = client
+        .ok(
+            "thread/queue/add",
+            json!({
+                "threadId": thread,
+                "clientUserMessageId": "acp-queued-1",
+                "input": [{"type": "text", "text": "placeholder", "text_elements": []}],
+                "responsesapiClientMetadata": {"origin": "composer"}
+            }),
+        )
+        .await["queuedSubmission"]
+        .clone();
+    let second_queued = client
+        .ok(
+            "thread/queue/add",
+            json!({
+                "threadId": thread,
+                "clientUserMessageId": "acp-queued-2",
+                "input": [{"type": "text", "text": "drop me", "text_elements": []}],
+                "responsesapiClientMetadata": {"origin": "composer"}
+            }),
+        )
+        .await["queuedSubmission"]
+        .clone();
+    client
+        .ok(
+            "thread/queue/update",
+            json!({
+                "threadId": thread,
+                "queuedSubmissionId": first_queued["id"],
+                "input": [{"type": "text", "text": "history", "text_elements": []}],
+                "responsesapiClientMetadata": {"origin": "composer-edit"}
+            }),
+        )
+        .await;
+    client
+        .ok(
+            "thread/queue/reorder",
+            json!({
+                "threadId": thread,
+                "queuedSubmissionIds": [second_queued["id"], first_queued["id"]]
+            }),
+        )
+        .await;
+    assert_eq!(
+        client
+            .ok(
+                "thread/queue/delete",
+                json!({"threadId": thread, "queuedSubmissionId": second_queued["id"]})
+            )
+            .await["deleted"],
+        true
+    );
+
+    // Starting a queued turn while another ACP turn is active fails without consuming it.
+    assert!(
+        !client
+            .error("thread/queue/start", json!({"threadId": thread}))
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        client
+            .ok("thread/queue/list", json!({"threadId": thread}))
+            .await["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    client
+        .ok(
+            "turn/interrupt",
+            json!({"threadId": thread, "turnId": active}),
+        )
+        .await;
+    assert_eq!(client.completed(&active).await["status"], "interrupted");
+
+    let started = client
+        .ok("thread/queue/start", json!({"threadId": thread}))
+        .await["turn"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let completed = client.completed(&started).await;
+    assert_eq!(completed["status"], "completed", "{completed}");
+    assert!(
+        completed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["clientId"] == "acp-queued-1"),
+        "{completed}"
+    );
+    assert!(
+        Client::reply(&completed).contains("turns=3 "),
+        "{completed}"
+    );
+    assert_eq!(
+        client
+            .ok("thread/queue/list", json!({"threadId": thread}))
+            .await["data"],
+        json!([])
     );
     client.close().await;
 }
