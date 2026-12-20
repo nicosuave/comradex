@@ -1315,6 +1315,8 @@ impl Server {
             self.adopt_thread(client, &id, &message["params"]).await
         } else if method == "claudex/delegation/attach" {
             self.attach_delegation_tools(&message["params"])
+        } else if method == protocol::CUA_ATTACH_METHOD {
+            self.attach_cua_tools(&message["params"])
         } else if method == SECTION_CHANGED_METHOD {
             self.section_changed(&message["params"])
         } else {
@@ -1414,6 +1416,60 @@ impl Server {
         {
             let _ = id;
             Err(RpcError::unsupported("claudex/delegation/attach"))
+        }
+    }
+
+    /// Synchronize router-bridged `cua_repl` tools onto a saved facade thread.
+    /// Accepts only the `cua_repl` namespace with `js`/`js_reset` tools (or an
+    /// empty list to detach them when disabled).
+    fn attach_cua_tools(&mut self, params: &Value) -> RpcResult<Option<Value>> {
+        supported_fields(params, &["threadId", "tools"])?;
+        let id = required_str(params, "threadId")?;
+        #[cfg(unix)]
+        {
+            let mut record = self.record(id)?.clone();
+            if record.settings.sandbox.is_read_only() {
+                return Err(RpcError::invalid(
+                    "Read-only helpers cannot attach CUA tools",
+                ));
+            }
+            let expected = crate::dynamic_tools::parse(&params["tools"])?;
+            if expected.iter().any(|tool| {
+                tool.namespace.as_deref() != Some("cua_repl")
+                    || !matches!(tool.name.as_str(), "js" | "js_reset")
+            }) {
+                return Err(RpcError::invalid(
+                    "claudex/cua/attach only accepts cua_repl js and js_reset tools",
+                ));
+            }
+            let current: Vec<_> = record
+                .settings
+                .dynamic_tools
+                .iter()
+                .filter(|tool| tool.namespace.as_deref() == Some("cua_repl"))
+                .collect();
+            let current_json = serde_json::to_value(&current).map_err(RpcError::internal)?;
+            if current_json == json!(expected) {
+                return Ok(Some(json!({})));
+            }
+            if self.active.contains_key(id) {
+                return Err(RpcError::invalid(
+                    "CUA tools can only be attached between turns",
+                ));
+            }
+            record
+                .settings
+                .dynamic_tools
+                .retain(|tool| tool.namespace.as_deref() != Some("cua_repl"));
+            record.settings.dynamic_tools.extend(expected);
+            self.store.save(&record).map_err(RpcError::internal)?;
+            self.records.insert(id.to_owned(), record);
+            Ok(Some(json!({})))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = id;
+            Err(RpcError::unsupported(protocol::CUA_ATTACH_METHOD))
         }
     }
 
@@ -5123,9 +5179,27 @@ impl Server {
         let owner = active.owner;
         let turn_id = active.id.clone();
         let call_id = protocol::id();
-        let item = json!({"type":"dynamicToolCall","id":call_id,"namespace":tool.namespace,
-            "tool":tool.name,"arguments":arguments,"status":"inProgress",
-            "contentItems":null,"success":null,"durationMs":null});
+        let item = if tool.namespace.as_deref() == Some("cua_repl") {
+            json!({
+                "type": "mcpToolCall",
+                "id": call_id,
+                "server": "cua_repl",
+                "tool": tool.name,
+                "status": "inProgress",
+                "arguments": arguments,
+                "appContext": null,
+                "mcpAppUi": null,
+                "pluginId": "unified-computer-use@openai-bundled",
+                "readOnlyHint": tool.name == "js_reset",
+                "result": null,
+                "error": null,
+                "durationMs": null
+            })
+        } else {
+            json!({"type":"dynamicToolCall","id":call_id,"namespace":tool.namespace,
+                "tool":tool.name,"arguments":arguments,"status":"inProgress",
+                "contentItems":null,"success":null,"durationMs":null})
+        };
         let started_ms = now_ms();
         self.translated(
             id,
@@ -5165,6 +5239,7 @@ impl Server {
 
     fn complete_dynamic(&mut self, rpc_id: &str, mut pending: Pending, result: Value) {
         let dynamic = pending.dynamic.take().unwrap();
+        let raw_meta = result.get("_meta").cloned().unwrap_or(Value::Null);
         let result = crate::dynamic_tools::tool_result(&result)
             .unwrap_or_else(|error| crate::dynamic_tools::text_result(error.to_string(), false));
         if let Some(active) = self
@@ -5183,8 +5258,19 @@ impl Server {
         } else {
             "failed"
         });
-        item["success"] = json!(result.success);
-        item["contentItems"] = result.items;
+        if item["type"] == "mcpToolCall" {
+            item["result"] = json!({
+                "content": result.mcp["content"],
+                "structuredContent": result.mcp.get("structuredContent").cloned().unwrap_or(Value::Null),
+                "_meta": raw_meta
+            });
+            if !result.success {
+                item["error"] = json!({"message": "Codex Computer Use tool returned an error"});
+            }
+        } else {
+            item["success"] = json!(result.success);
+            item["contentItems"] = result.items;
+        }
         item["durationMs"] = json!(now_ms().saturating_sub(dynamic.started_ms));
         self.translated(&pending.thread_id, vec![notification("item/completed", json!({
             "threadId":pending.thread_id,"turnId":pending.turn_id,"item":item,"completedAtMs":now_ms()}))]);
@@ -6314,6 +6400,16 @@ async fn run_backend(turn: BackendTurn) {
     }
     // The desktop validates inline visualization paths against this thread's
     // workspace, not the genuine Codex subprocess's plugin home.
+    if options
+        .dynamic_tools
+        .iter()
+        .any(|tool| tool["name"] == "cua_repl__js")
+    {
+        options.append_system_prompt = Some(format!(
+            "{}\nCodex Desktop's Computer Use / Browser / Chrome runtime (`@Computer`, `@Browser`, `@Chrome`, `plugin://computer-use@openai-bundled`, `plugin://browser@openai-bundled`, `plugin://chrome@openai-bundled`) is available through the `codex_desktop` tools `cua_repl__js` and `cua_repl__js_reset`. Follow the `cua_repl__js` tool instructions when controlling desktop apps or browsers.\n",
+            options.append_system_prompt.as_deref().unwrap_or("")
+        ));
+    }
     let visualization_dir = options.cwd.join("outputs/visualizations").join(&thread_id);
     options.append_system_prompt = Some(format!(
         "{}\nDesktop visualization output directory for this chat: {}. For inline Visualize output, create this directory as needed and save lowercase-hyphenated .html files there. Emit the absolute path in the visualization reference. Do not infer a directory under ~/.codex from the installed skill path; that home belongs to plugin discovery and is not this chat's permitted visualization directory.\n",

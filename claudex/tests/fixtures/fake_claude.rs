@@ -350,6 +350,13 @@ fn main() {
                             "request":{"subtype":"mcp_message","server_name":"codex_desktop",
                                 "message":{"jsonrpc":"2.0","id":73,"method":"tools/call","params":{"name":name,"arguments":arguments}}}}));
                     }
+                    text if text.starts_with("cua-call:") => {
+                        assert!(args.iter().any(|a| a.contains("\"codex_desktop\"")), "missing SDK MCP registration");
+                        let code = text.strip_prefix("cua-call:").unwrap();
+                        emit(json!({"type":"control_request","request_id":"desktop_call",
+                            "request":{"subtype":"mcp_message","server_name":"codex_desktop",
+                                "message":{"jsonrpc":"2.0","id":73,"method":"tools/call","params":{"name":"cua_repl__js","arguments":{"code":code}}}}}));
+                    }
                     "hang" => {
                         hanging = true;
                         emit(json!({"type":"stream_event","session_id":session,"event":{"type":"message_start","message":{"id":"working"}}}));

@@ -457,6 +457,64 @@ fn run_prompt(
         message(agent, session_id, &reply);
         return ("end_turn", reply, usage);
     }
+    if let Some(code) = command.strip_prefix("cua:") {
+        let server = session
+            .mcp_servers
+            .first()
+            .cloned()
+            .unwrap_or_else(|| fail("no MCP server configured"));
+        if server["name"] != "codex_desktop" {
+            fail("unexpected MCP server name");
+        }
+        let mut client = McpClient::start(&server);
+        let tools = client.desktop_catalog();
+        let names: Vec<&str> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|spec| spec["name"].as_str())
+            .collect();
+        if !names.contains(&"cua_repl__js") || !names.contains(&"cua_repl__js_reset") {
+            fail(&format!("missing cua_repl tools in {tools}"));
+        }
+        if names.iter().any(|name| name.contains("turn_ended")) {
+            fail(&format!("internal turn_ended exposed in {tools}"));
+        }
+        let tool_name = "mcp_codex_desktop_cua_repl__js";
+        let preview = json!({"code": code, "toolSummary": "Run Computer Use snippet"});
+        agent.update(
+            session_id,
+            tool(
+                "call-cua-0",
+                "other",
+                tool_name,
+                json!({"name": tool_name, "rawInput": preview}),
+            ),
+        );
+        let choice = permission(
+            agent,
+            session_id,
+            json!({"toolCallId": "call-cua-0", "name": tool_name, "title": tool_name, "rawInput": preview}),
+        );
+        if choice != "yes" {
+            fail(&format!("cua tool permission {choice}"));
+        }
+        let response = client
+            .call(json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {"name": "cua_repl__js", "arguments": {"code": code, "toolSummary": "Run Computer Use snippet"}}
+            }))
+            .unwrap();
+        agent.update(
+            session_id,
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "call-cua-0", "status": "completed"}),
+        );
+        let reply = response["result"].to_string();
+        message(agent, session_id, &reply);
+        return ("end_turn", reply, usage);
+    }
     if let Some(actions) = command.strip_prefix("delegate:") {
         let server = session
             .mcp_servers

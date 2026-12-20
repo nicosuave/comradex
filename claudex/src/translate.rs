@@ -132,7 +132,13 @@ impl Translator {
             && item["type"] == "agentMessage"
             && let Some(text) = item["text"].as_str()
         {
-            item["text"] = json!(normalize_visualization(text));
+            let normalized = normalize_visualization(text);
+            if is_browser_complete_directive(&normalized) {
+                item["text"] = json!(normalized.trim());
+                item["phase"] = json!("commentary");
+            } else {
+                item["text"] = json!(normalized);
+            }
         }
         if let Some(item) = self.items.iter().find(|v| v["id"] == id) {
             events.push(self.event(
@@ -942,6 +948,11 @@ fn acp_content_text(block: &Value) -> String {
         Some("audio") => "[audio]".into(),
         _ => String::new(),
     }
+}
+
+fn is_browser_complete_directive(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with("::browser-complete{") && trimmed.ends_with('}') && !trimmed.contains('\n')
 }
 
 fn agent_message(id: &str) -> Value {

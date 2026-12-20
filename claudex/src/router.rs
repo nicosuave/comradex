@@ -96,6 +96,8 @@ macro_rules! note {
 
 #[path = "router_delegation.rs"]
 mod agents;
+#[path = "router_cua.rs"]
+mod cua;
 #[path = "router_local_provider.rs"]
 mod local_provider;
 #[path = "router_search.rs"]
@@ -308,6 +310,7 @@ enum Continuation {
         side: Side,
         step: agents::Step,
     },
+    Cua(cua::Step),
 }
 
 enum MergeKind {
@@ -335,6 +338,7 @@ struct Forwarded {
     method: String,
     params: Value,
     delegation_scope: Option<String>,
+    cua_config: Option<cua::ThreadConfig>,
 }
 
 #[derive(Clone)]
@@ -430,6 +434,7 @@ pub struct Router {
     draining: bool,
     redrain: bool,
     agents: agents::State,
+    cua: cua::State,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -442,6 +447,7 @@ enum Block {
     Section,
     DefaultModel,
     LocalProvider,
+    CuaCatalog,
 }
 
 /// Run the router on stdio until the desktop or genuine Codex disconnects.
@@ -745,6 +751,7 @@ where
         }
     }
     router.stop_agents();
+    router.cua_shutdown();
     // Native Claude sessions live in the facade. Wait for interruption
     // acknowledgements before closing its transport; never leave delegated work
     // running merely because the desktop disconnected.
@@ -1164,6 +1171,7 @@ impl Router {
             draining: false,
             redrain: false,
             agents: agents::State::default(),
+            cua: cua::State::default(),
         }
     }
 
@@ -1290,6 +1298,17 @@ impl Router {
             return;
         }
         if side != Side::Codex
+            && matches!(
+                message["method"].as_str(),
+                Some("thread/start" | "thread/resume")
+            )
+            && !self.cua_catalog_ready()
+        {
+            self.request_cua_catalog();
+            self.block(Block::CuaCatalog, message);
+            return;
+        }
+        if side != Side::Codex
             && message["method"] == "turn/start"
             && let Some(thread) = message["params"]["threadId"].as_str()
             && self.deferred_attach.remove(thread)
@@ -1306,6 +1325,17 @@ impl Router {
                 },
             );
             return;
+        }
+        if side != Side::Codex
+            && message["method"] == "turn/start"
+            && let Some(thread) = message["params"]["threadId"].as_str()
+            && self.cua_take_deferred_attach(thread)
+        {
+            let thread_id = thread.to_owned();
+            if self.cua_attach_tools(side, &thread_id, Some(message.clone())) {
+                self.block_thread(&thread_id, Block::Resume);
+                return;
+            }
         }
         if side != Side::Codex
             && message["method"] == "thread/resume"
@@ -1342,11 +1372,23 @@ impl Router {
                 return;
             }
         };
+        let cua_config = self.prepare_cua_tools(side, &mut message);
         self.invalidate_agent_snapshot(&message);
         if message["method"] == "turn/interrupt"
             && let Some(thread) = message["params"]["threadId"].as_str()
         {
             self.interrupt_descendants(thread);
+            if side != Side::Codex {
+                let turn_id = message["params"]["turnId"]
+                    .as_str()
+                    .or_else(|| {
+                        self.facade_turns
+                            .get(thread)
+                            .and_then(|turn| turn["id"].as_str())
+                    })
+                    .map(str::to_owned);
+                self.cua_turn_ended(thread, "Interrupt", turn_id.as_deref());
+            }
         }
         // Keep the original start payload for recreating an empty prewarm on
         // either provider; Self-hosted overrides belong only to its native request.
@@ -1364,6 +1406,7 @@ impl Router {
                     method: message["method"].as_str().unwrap_or("").to_owned(),
                     params: tracked_params,
                     delegation_scope,
+                    cua_config,
                 },
             );
         }
@@ -1636,6 +1679,7 @@ impl Router {
             self.send_backend(Side::Codex, message);
             if method == "initialized" {
                 self.recover_agents();
+                self.request_cua_catalog();
             }
             return;
         };
@@ -1946,6 +1990,7 @@ impl Router {
         self.prediction_providers.remove(thread);
         self.facade_turns.remove(thread);
         self.agent_thread_deleted(thread);
+        self.cua_forget_thread(thread);
     }
 
     /// Facade threads keep their own copy of the section they are filed in.
@@ -1974,6 +2019,11 @@ impl Router {
                     side.service()
                 ),
             ));
+            return;
+        }
+        if !self.cua_catalog_ready() {
+            self.request_cua_catalog();
+            self.block(Block::CuaCatalog, turn);
             return;
         }
         let fresh = self
@@ -2032,6 +2082,13 @@ impl Router {
         if let Err(failure) = self.prepare_agent_tools(side, &mut start) {
             self.send_client(error(turn["id"].clone(), failure.to_string()));
             return;
+        }
+        let mut cua_cfg = self.prepare_cua_tools(side, &mut start);
+        if let Some(cfg) = cua_cfg.as_mut() {
+            cfg.merge_params(&turn["params"]);
+        }
+        if let Some(cfg) = cua_cfg {
+            self.cua_remember_thread(thread, Some(cfg), &json!({}));
         }
         let mut params = start["params"].clone();
         let model = selected_model(&turn["params"]);
@@ -2460,8 +2517,13 @@ impl Router {
         match (method, id) {
             (None, Some(id)) => self.backend_response(side, id, message),
             (Some(_), Some(id)) => {
+                if side == Side::Codex && self.cua_rewrite_codex_request(&mut message) {
+                    self.send_client(message);
+                    return;
+                }
                 self.learn(side, &message);
-                if self.agent_dynamic_call(side, &message) {
+                if self.agent_dynamic_call(side, &message) || self.cua_dynamic_call(side, &message)
+                {
                     return;
                 }
                 if let Some(prefix) = side.request_prefix() {
@@ -2475,6 +2537,10 @@ impl Router {
                 self.send_client(message);
             }
             (Some(method), None) => {
+                if side == Side::Codex && self.cua_filter_codex_notification(&method, &mut message)
+                {
+                    return;
+                }
                 let ids = thread_ids(&message);
                 if side != Side::Codex && ids.is_empty() {
                     // Facade-wide plugin events duplicate genuine Codex's own.
@@ -2517,7 +2583,17 @@ impl Router {
                                 .insert(thread.to_owned(), message["params"]["turn"].clone());
                         }
                         "turn/completed" => {
-                            self.facade_turns.remove(thread);
+                            let prev = self.facade_turns.remove(thread);
+                            let turn_id = message["params"]["turn"]["id"]
+                                .as_str()
+                                .or_else(|| prev.as_ref().and_then(|t| t["id"].as_str()))
+                                .map(str::to_owned);
+                            let hook = if message["params"]["turn"]["status"] == "interrupted" {
+                                "Interrupt"
+                            } else {
+                                "Stop"
+                            };
+                            self.cua_turn_ended(thread, hook, turn_id.as_deref());
                         }
                         _ => {}
                     }
@@ -2592,8 +2668,18 @@ impl Router {
                 && let Some(thread) = forwarded.params["threadId"].as_str()
             {
                 self.agent_thread_unloaded(thread);
+                self.cua_close_shadow(thread);
                 // Its later turn events no longer reach this connection.
                 self.facade_turns.remove(thread);
+            }
+            if side == Side::Codex
+                && result.is_ok()
+                && matches!(
+                    forwarded.method.as_str(),
+                    "config/mcpServer/reload" | "plugin/install" | "plugin/uninstall"
+                )
+            {
+                self.refresh_cua_catalog();
             }
             if result.is_ok()
                 && forwarded.method == "thread/delete"
@@ -2671,11 +2757,18 @@ impl Router {
                 self.agents.scopes.insert(scope.clone(), thread.to_owned());
                 self.agents.attached.insert(thread.to_owned());
             }
+            if side != Side::Codex
+                && matches!(forwarded.method.as_str(), "thread/start" | "thread/resume")
+            {
+                self.cua_remember_thread(thread, forwarded.cua_config, result);
+            }
             if side != Side::Codex && forwarded.method == "thread/resume" {
                 if result["thread"]["status"]["type"] == "active" {
                     self.deferred_attach.insert(thread.to_owned());
+                    self.cua_mark_deferred_attach(thread);
                 } else {
                     self.deferred_attach.remove(thread);
+                    self.cua_take_deferred_attach(thread);
                     self.internal_request(
                         side,
                         "claudex/delegation/attach",
@@ -2685,6 +2778,7 @@ impl Router {
                             request: None,
                         },
                     );
+                    self.cua_attach_tools(side, thread, None);
                 }
             }
             self.threads.insert(thread.to_owned(), side);
@@ -2837,6 +2931,7 @@ impl Router {
                 match result {
                     Ok(adopted) => {
                         self.remember_agent_snapshot(&adopted);
+                        self.cua_remember_thread(&thread_id, None, &adopted);
                         self.fresh.remove(&thread_id);
                         self.threads.insert(thread_id.clone(), side);
                         self.facade_loaded.insert(thread_id.clone());
@@ -2859,13 +2954,18 @@ impl Router {
                 match result {
                     Ok(resumed) => {
                         self.remember_agent_snapshot(&resumed);
+                        if side != Side::Codex {
+                            self.cua_remember_thread(&thread_id, None, &resumed);
+                        }
                         self.restore_active_turn(side, &resumed);
                         self.facade_loaded.insert(thread_id.clone());
                         if side != Side::Codex {
                             if resumed["thread"]["status"]["type"] == "active" {
                                 self.deferred_attach.insert(thread_id.clone());
+                                self.cua_mark_deferred_attach(&thread_id);
                             } else if request["method"] == "turn/start" {
                                 self.deferred_attach.remove(&thread_id);
+                                self.cua_mark_deferred_attach(&thread_id);
                                 self.internal_request(
                                     side,
                                     "claudex/delegation/attach",
@@ -2892,6 +2992,11 @@ impl Router {
                     );
                 }
                 if let Some(request) = request {
+                    if self.cua_take_deferred_attach(&thread_id)
+                        && self.cua_attach_tools(side, &thread_id, Some(request.clone()))
+                    {
+                        return;
+                    }
                     self.forward(side, request);
                     self.unblock_thread(&thread_id, Block::Resume);
                 }
@@ -2992,6 +3097,7 @@ impl Router {
             Continuation::Merge { merge, side } => self.merge_part(merge, side, result),
             Continuation::Search(key) => self.search_response(key, side, result),
             Continuation::Delegation { side, step } => self.agent_continue(side, step, result),
+            Continuation::Cua(step) => self.cua_continue(side, step, result),
         }
     }
 
@@ -3004,6 +3110,7 @@ impl Router {
         *facade = Facade::default();
         note!("lost the {} facade connection", side.name());
         self.agent_backend_failed(side);
+        self.cua_facade_failed(side);
         self.facade_loaded
             .retain(|thread| self.threads.get(thread) != Some(&side));
         let failed: Vec<(Side, String)> = self
@@ -3054,6 +3161,7 @@ impl Router {
             .collect();
         for thread_id in threads {
             let mut turn = self.facade_turns.remove(&thread_id).unwrap();
+            self.cua_turn_ended(&thread_id, "Interrupt", turn["id"].as_str());
             turn["status"] = json!("interrupted");
             turn["error"] = json!({"message":format!("{} stopped while this turn was running", side.service()),
                 "codexErrorInfo":null,"additionalDetails":null,"misalignment":null});

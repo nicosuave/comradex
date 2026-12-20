@@ -270,10 +270,27 @@ fn main() {
     let histories: Histories = Arc::new(Mutex::new(HashMap::new()));
     let mut active = HashMap::<String, (String, Arc<AtomicBool>)>::new();
     let mut permissions = HashMap::<String, (String, String)>::new();
+    let mut pending_cua_elicit = HashMap::<String, Value>::new();
+    let cua_enabled = std::env::var("FAKE_CODEX_CUA").as_deref() == Ok("1");
+    let cua_log = std::env::var("FAKE_CODEX_CUA_LOG").ok();
     let mut held_searches = HashMap::<(String, String), Value>::new();
     for line in io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let Some(method) = message["method"].as_str() else {
+            if let Some(call_id) = pending_cua_elicit.remove(message["id"].as_str().unwrap_or("")) {
+                let accepted = message["result"]["action"] == "accept";
+                emit(json!({
+                    "id": call_id,
+                    "result": {
+                        "isError": !accepted,
+                        "content": [
+                            {"type": "text", "text": if accepted { "cua approved: Chess.app" } else { "cua denied" }},
+                            {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}
+                        ]
+                    }
+                }));
+                continue;
+            }
             if let Some((thread, turn)) = permissions.remove(message["id"].as_str().unwrap_or("")) {
                 let allowed = message["result"]["decision"] == "accept"
                     || message["result"]["decision"] == "acceptForSession";
@@ -312,7 +329,115 @@ fn main() {
                     "serviceTiers": [{"id":"ultrafast", "name":"Ultrafast", "description":"Fixture speed tier"}]},
                 {"id": "gpt-fake-mini", "model": "gpt-fake-mini", "displayName": "GPT Fake Mini", "isDefault": false}
             ], "nextCursor": null})),
-            "skills/list" | "mcpServerStatus/list" => Ok(json!({"data": [], "nextCursor": null})),
+            "skills/list" => Ok(json!({"data": [], "nextCursor": null})),
+            "mcpServerStatus/list" => {
+                if cua_enabled && (p["serverName"].is_null() || p["serverName"] == "cua_repl") {
+                    Ok(json!({
+                        "data": [{
+                            "name": "cua_repl",
+                            "environmentId": "local",
+                            "pluginId": "unified-computer-use@openai-bundled",
+                            "tools": {
+                                "turn_ended": {
+                                    "name": "turn_ended",
+                                    "description": "internal turn_ended hook",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "hook_event_name": {"type": "string"},
+                                            "session_id": {"type": "string"},
+                                            "turn_id": {"type": "string"}
+                                        },
+                                        "required": ["hook_event_name", "session_id", "turn_id"],
+                                        "additionalProperties": false
+                                    }
+                                },
+                                "js": {
+                                    "name": "js",
+                                    "description": "Control native apps or browsers via cua_repl.",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "code": {"type": "string"},
+                                            "title": {"type": "string"}
+                                        },
+                                        "required": ["code"],
+                                        "additionalProperties": false
+                                    }
+                                },
+                                "js_reset": {
+                                    "name": "js_reset",
+                                    "description": "Reset persistent cua_repl JS session.",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": {},
+                                        "additionalProperties": false
+                                    }
+                                }
+                            }
+                        }],
+                        "nextCursor": null
+                    }))
+                } else {
+                    Ok(json!({"data": [], "nextCursor": null}))
+                }
+            }
+            "mcpServer/tool/call" if cua_enabled && p["server"] == "cua_repl" => {
+                let tool = p["tool"].as_str().unwrap_or("");
+                let thread_id = p["threadId"].as_str().unwrap_or("");
+                if let Some(path) = &cua_log {
+                    let mut file = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                        .unwrap();
+                    writeln!(
+                        file,
+                        "{}",
+                        json!({"threadId": thread_id, "tool": tool, "arguments": p["arguments"]})
+                    )
+                    .unwrap();
+                }
+                match tool {
+                    "js" => {
+                        let code = p["arguments"]["code"].as_str().unwrap_or("");
+                        if code.contains("elicit") {
+                            serial += 1;
+                            let req_id = format!("cua-elicit-{serial}");
+                            pending_cua_elicit.insert(req_id.clone(), id);
+                            emit(json!({
+                                "id": req_id,
+                                "method": "mcpServer/elicitation/request",
+                                "params": {
+                                    "threadId": thread_id,
+                                    "turnId": null,
+                                    "serverName": "cua_repl",
+                                    "mode": "form",
+                                    "message": "Allow controlling Chess.app?",
+                                    "requestedSchema": {"type": "object", "properties": {}}
+                                }
+                            }));
+                            continue;
+                        }
+                        Ok(json!({
+                            "isError": false,
+                            "content": [
+                                {"type": "text", "text": format!("cua eval({thread_id}): {code}")},
+                                {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}
+                            ]
+                        }))
+                    }
+                    "js_reset" => Ok(json!({
+                        "isError": false,
+                        "content": [{"type": "text", "text": "js kernel reset"}]
+                    })),
+                    "turn_ended" => Ok(json!({
+                        "isError": false,
+                        "content": [{"type": "text", "text": "{}"}]
+                    })),
+                    _ => Err("unknown cua_repl tool"),
+                }
+            }
             "config/read" => Ok(json!({"config":{"model":default_model}})),
             "config/batchWrite" => {
                 for edit in p["edits"].as_array().into_iter().flatten() {
@@ -338,6 +463,9 @@ fn main() {
                 let created = 2_000_000_000 + serial as i64;
                 let mut started = thread(&id, created, model, 0);
                 started["modelProvider"] = json!(provider);
+                if p["ephemeral"] == json!(true) {
+                    started["ephemeral"] = json!(true);
+                }
                 thread_configs.insert(id.clone(), p["config"].clone());
                 effective.insert(id.clone(), settings(p));
                 if p["config"]["mcp_servers.comradex_agents"].is_object() {
@@ -348,7 +476,9 @@ fn main() {
                         ))),
                     );
                 }
-                threads.push(started.clone());
+                if p["ephemeral"] != json!(true) {
+                    threads.push(started.clone());
+                }
                 emit(json!({"method": "thread/started", "params": {"thread": started}}));
                 let mut result = effective[&id].clone();
                 result["thread"] = started;
