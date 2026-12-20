@@ -15,12 +15,13 @@ Codex, Claude, and ACP models.
 
 | Tool | Arguments | Behavior |
 | --- | --- | --- |
-| `spawn_agent` | `harness`, `model`, `message`; optional `name`, `effort` | Starts a native child session and returns its `agent_id`. |
-| `list_agents` | None | Returns this task tree's delegated agents, statuses and reports. |
-| `wait_agent` | `agent_id`; optional `timeout_ms` | Waits for completion, interruption or error; a timeout returns current state without stopping the child. Maximum 60 seconds. |
+| `list_capabilities` | Optional `harness`, `query` | Lists available harnesses, advertised models, reasoning efforts, supported narrowing modes, caller ceiling, and live launch-pacing headroom. |
+| `spawn_agent` | `harness`, `model`, `message`; optional `name`, `effort`, `sandbox`, `approval_policy`, `isolation`, `idempotency_key`, `notify_parent` | Starts a native child session and returns its `agent_id` (plus `worktree_path` when isolated). Deduplicates retries when `idempotency_key` matches an existing or in-flight spawn for the same parent. |
+| `list_agents` | None | Returns this task tree's delegated agents, statuses, pending approval/input requests, worktree paths, and final reports. |
+| `wait_agent` | `agent_id`; optional `timeout_ms` | Waits for completion, interruption or error; a timeout returns current state (including any `pending_request`) without stopping the child. Maximum 60 seconds. |
 | `send_message` | `agent_id`, `message` | Steers an active turn; queues input for an idle child's next follow-up. |
 | `followup_task` | `agent_id`, `message` | Continues the same native child session; steers it if already active. |
-| `interrupt_agent` | `agent_id` | Interrupts the child and its running descendants through native turn controls. |
+| `interrupt_agent` | `agent_id` | Interrupts the child and its running descendants through native turn controls. Does not delete its thread or edits. |
 
 For example, a Codex parent can call:
 
@@ -66,11 +67,43 @@ top-level thread. Desktop starts retain their own scoped endpoints.
 ## Permissions and scope
 
 The caller's thread is bound by its transport. Tool arguments cannot select a
-parent thread, cwd, sandbox, approval policy or reviewer. Spawn uses the effective
-settings reported by the native server and checks the child's effective settings
-before submitting its task. Working directory, writable roots, network policy,
-temporary-directory restrictions, approval policy and reviewer must agree.
+parent thread, arbitrary `cwd`, or approval reviewer, and can never escalate
+permissions above the parent. Optional `sandbox` (`read-only`,
+`workspace-write`, `danger-full-access`) and `approval_policy` (`on-request`,
+`never`) may explicitly **narrow** a child below the parent's effective
+permissions (`child <= parent`); any broader request is rejected. Optional `isolation: "worktree"` creates a detached git worktree at `HEAD`
+(preserving any repo-relative subdirectory) under Comradex's private worktrees
+directory so parallel coding children do not collide on the parent checkout.
+Worktree operations run asynchronously off the router loop; deleting a child
+thread removes its worktree only when it is clean, still at `HEAD`, and not
+referenced by descendant agents (dirty or advanced-HEAD worktrees are preserved).
+Spawn uses the effective settings reported by the native server and checks the
+child's effective settings before submitting its task. Working directory (or
+recorded worktree path), writable roots, network policy, temporary-directory
+restrictions, approval policy and reviewer are all verified fail-closed.
 Disabled plugin selections and project placement are inherited too.
+
+## Event-driven wakeups, control lane, and pacing
+
+By default (`notify_parent: true`), a parent does not have to poll `wait_agent`
+for long-running children:
+- If the parent ends its turn while children are still running, the router
+  automatically wakes the parent with a compact pointer turn when a child
+  completes, errors, or blocks on an approval/input request.
+- Multiple updates arriving while the parent is active coalesce into a single
+  wake turn when the parent becomes idle.
+- If a blocked approval/input request is resolved by the user before the queued
+  wake fires, the router cancels the stale wake.
+- If the parent already collected a child's terminal report via `wait_agent` or
+  `list_agents`, no duplicate completion wake is sent.
+- Interrupting a parent (`turn/interrupt`) runs on the router's control lane
+  (bypassing queued turns and global catalog blocks), stops running descendants,
+  and drops queued wakes for that parent.
+
+Delegated launch concurrency adapts to live account-pool health (when hosted in
+the Comradex daemon) and recent rate-limit/overload turn failures (`429`, `529`,
+`overloaded`, `usage_limit`), scaling below the static ceiling of 10 when pools
+are pressured or cooling down.
 
 Codex MCP calls must carry the native `_meta.threadId` matching their bound
 endpoint. Native same-harness children that inherit a parent's endpoint are

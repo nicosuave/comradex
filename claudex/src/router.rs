@@ -248,6 +248,10 @@ enum Input {
     BackendClosed(Side),
     FacadeConnected(Side, mpsc::Sender<Value>),
     LocalProviderModels(Result<crate::local_provider::Config, String>),
+    WorktreeCreated {
+        call: String,
+        result: Result<crate::worktree::WorktreeRecord, String>,
+    },
 }
 
 enum Continuation {
@@ -433,6 +437,7 @@ pub struct Router {
     blocked_threads: HashMap<String, Block>,
     draining: bool,
     redrain: bool,
+    pool_pressure: Option<tokio::sync::watch::Receiver<crate::orchestrator::PoolPressureSnapshot>>,
     agents: agents::State,
     cua: cua::State,
 }
@@ -486,6 +491,8 @@ pub async fn run(
             launcher_pid: None,
             native_environment: None,
             hosted_agents: None,
+            pool_pressure: None,
+            shared_orchestration: None,
         },
         tokio::io::stdin(),
         tokio::io::stdout(),
@@ -503,6 +510,9 @@ pub(crate) struct Connection<'a> {
     pub launcher_pid: Option<u32>,
     pub native_environment: Option<NativeEnvironment<'a>>,
     pub hosted_agents: Option<&'a [HostedAcp]>,
+    pub pool_pressure:
+        Option<tokio::sync::watch::Receiver<crate::orchestrator::PoolPressureSnapshot>>,
+    pub shared_orchestration: Option<crate::orchestrator::SharedOrchestration>,
 }
 
 pub(crate) struct NativeEnvironment<'a> {
@@ -529,6 +539,8 @@ where
         launcher_pid,
         native_environment,
         hosted_agents,
+        pool_pressure,
+        shared_orchestration,
     } = connection;
     let websocket = is_desktop_proxy(args);
     let proxy_args = [
@@ -719,9 +731,15 @@ where
         }
     }
     router.agents.calls = Some(calls);
+    router.pool_pressure = pool_pressure;
+    if let Some(shared) = shared_orchestration {
+        router.agents.shared = shared;
+    }
+    router.agents.connection_id = router.agents.shared.next_connection_id();
     if let Some(socket) = &claude_socket {
         router.agents.registry =
             crate::delegation::Registry::open(socket.with_extension("agents"))?;
+        router.agents.sync_registry_into_shared();
     }
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
     loop {
@@ -733,6 +751,7 @@ where
         };
         match input {
             Input::LocalProviderModels(result) => router.local_provider_models_received(result),
+            Input::WorktreeCreated { call, result } => router.agent_worktree_created(call, result),
             Input::Client(message) => router.client_message(message),
             Input::Backend(side, message) => router.backend_message(side, message),
             Input::ClientClosed | Input::BackendClosed(Side::Codex) => break,
@@ -1170,9 +1189,17 @@ impl Router {
             blocked_threads: HashMap::new(),
             draining: false,
             redrain: false,
+            pool_pressure: None,
             agents: agents::State::default(),
             cua: cua::State::default(),
         }
+    }
+
+    pub(super) fn current_pool_pressure(&self) -> crate::orchestrator::PoolPressureSnapshot {
+        self.pool_pressure
+            .as_ref()
+            .map(|rx| rx.borrow().clone())
+            .unwrap_or_default()
     }
 
     fn send_client(&self, message: Value) {
@@ -1583,6 +1610,19 @@ impl Router {
     /// earlier waiting request it may depend on: one for the same thread, or
     /// one without a thread.
     fn must_wait(&self, message: &Value, earlier: &VecDeque<Value>) -> bool {
+        // Control-lane requests (`turn/interrupt`) for a thread whose backend
+        // is already known and that has no per-thread in-flight continuation
+        // (`Probe`/`Adopt`/`Resume`/`Image`/`LocalProvider`) bypass global
+        // catalog blocks and unrelated queued turns so slow discovery never
+        // starves Stop without reordering a thread's own deferred work.
+        if message["method"].as_str().is_some_and(|method| {
+            crate::orchestrator::request_lane(method) == crate::orchestrator::Lane::Control
+        }) && let Some(thread) = message["params"]["threadId"].as_str()
+            && self.threads.contains_key(thread)
+            && !self.blocked_threads.contains_key(thread)
+        {
+            return false;
+        }
         if self.blocked.is_some() {
             return true;
         }
@@ -1648,6 +1688,7 @@ impl Router {
     }
 
     fn client_response(&mut self, mut message: Value) {
+        self.agent_server_request_resolved(&id_key(&message["id"]));
         let decoded = message["id"].as_str().and_then(|id| {
             self.facade_requests.remove(id);
             self.facade_sides().into_iter().find_map(|side| {
@@ -2516,7 +2557,7 @@ impl Router {
         let id = message.get("id").cloned();
         match (method, id) {
             (None, Some(id)) => self.backend_response(side, id, message),
-            (Some(_), Some(id)) => {
+            (Some(method), Some(id)) => {
                 if side == Side::Codex && self.cua_rewrite_codex_request(&mut message) {
                     self.send_client(message);
                     return;
@@ -2526,13 +2567,18 @@ impl Router {
                 {
                     return;
                 }
+                let thread = message["params"]["threadId"].as_str().map(str::to_owned);
                 if let Some(prefix) = side.request_prefix() {
                     let request_id = format!("{prefix}{id}");
-                    if let Some(thread) = message["params"]["threadId"].as_str() {
+                    if let Some(thread) = &thread {
                         self.facade_requests
-                            .insert(request_id.clone(), (side, thread.to_owned()));
+                            .insert(request_id.clone(), (side, thread.clone()));
                     }
                     message["id"] = json!(request_id);
+                }
+                if let Some(thread) = thread {
+                    let wire_id = id_key(&message["id"]);
+                    self.agent_server_request(&wire_id, &thread, &method, &message["params"]);
                 }
                 self.send_client(message);
             }
@@ -2567,12 +2613,14 @@ impl Router {
                     }
                 }
                 if method == "serverRequest/resolved"
-                    && let Some(prefix) = side.request_prefix()
                     && let Some(request) = message["params"].get("requestId").cloned()
                 {
-                    let request_id = format!("{prefix}{request}");
-                    self.facade_requests.remove(&request_id);
-                    message["params"]["requestId"] = json!(request_id);
+                    if let Some(prefix) = side.request_prefix() {
+                        let request_id = format!("{prefix}{request}");
+                        self.facade_requests.remove(&request_id);
+                        message["params"]["requestId"] = json!(request_id);
+                    }
+                    self.agent_server_request_resolved(&id_key(&message["params"]["requestId"]));
                 }
                 if side != Side::Codex
                     && let Some(thread) = message["params"]["threadId"].as_str()
@@ -2667,6 +2715,7 @@ impl Router {
                 )
                 && let Some(thread) = forwarded.params["threadId"].as_str()
             {
+                self.facade_loaded.remove(thread);
                 self.agent_thread_unloaded(thread);
                 self.cua_close_shadow(thread);
                 // Its later turn events no longer reach this connection.
@@ -3149,6 +3198,7 @@ impl Router {
             .collect();
         for request_id in requests {
             let (_, thread_id) = self.facade_requests.remove(&request_id).unwrap();
+            self.agent_server_request_resolved(&id_key(&json!(request_id)));
             self.send_client(json!({"method":"serverRequest/resolved",
                 "params":{"threadId":thread_id,"requestId":request_id}}));
         }
@@ -3162,6 +3212,7 @@ impl Router {
         for thread_id in threads {
             let mut turn = self.facade_turns.remove(&thread_id).unwrap();
             self.cua_turn_ended(&thread_id, "Interrupt", turn["id"].as_str());
+            self.agent_thread_disconnected(&thread_id);
             turn["status"] = json!("interrupted");
             turn["error"] = json!({"message":format!("{} stopped while this turn was running", side.service()),
                 "codexErrorInfo":null,"additionalDetails":null,"misalignment":null});
@@ -3340,5 +3391,58 @@ mod tests {
         // The thread's own requests then follow in their original order.
         assert_eq!(codex_requests.try_recv().unwrap()["id"], 1);
         assert_eq!(codex_requests.try_recv().unwrap()["id"], 2);
+    }
+
+    #[tokio::test]
+    async fn control_lane_interrupt_bypasses_global_block_and_queued_turns() {
+        let (client, _replies) = mpsc::channel(16);
+        let (codex, mut codex_requests) = mpsc::channel(16);
+        let (claude, mut claude_requests) = mpsc::channel(16);
+        let mut router = Router::new(
+            client,
+            codex,
+            HashMap::from([(
+                Side::Claude,
+                Facade {
+                    sender: Some(claude),
+                    initialized: true,
+                    ..Facade::default()
+                },
+            )]),
+            Vec::new(),
+        );
+        router.threads.insert("t-claude".into(), Side::Claude);
+        router.facade_loaded.insert("t-claude".into());
+        router.threads.insert("t-codex".into(), Side::Codex);
+        // Simulate a slow global catalog block holding normal turns.
+        router.blocked = Some(Block::Models);
+        router.client_message(json!({
+            "id": 10,
+            "method": "turn/start",
+            "params": {"threadId": "t-codex", "input": [{"type": "text", "text": "slow", "text_elements": []}]}
+        }));
+        assert!(
+            codex_requests.try_recv().is_err(),
+            "normal turn must wait while blocked"
+        );
+
+        // Control-lane turn/interrupt for known threads must bypass the block immediately.
+        router.client_message(json!({
+            "id": 11,
+            "method": "turn/interrupt",
+            "params": {"threadId": "t-codex", "turnId": "turn-1"}
+        }));
+        let forwarded_codex = codex_requests.try_recv().unwrap();
+        assert_eq!(forwarded_codex["method"], "turn/interrupt");
+        assert_eq!(forwarded_codex["id"], 11);
+
+        router.client_message(json!({
+            "id": 12,
+            "method": "turn/interrupt",
+            "params": {"threadId": "t-claude", "turnId": "turn-2"}
+        }));
+        let forwarded_claude = claude_requests.try_recv().unwrap();
+        assert_eq!(forwarded_claude["method"], "turn/interrupt");
+        assert_eq!(forwarded_claude["id"], 12);
     }
 }

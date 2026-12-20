@@ -1,8 +1,18 @@
 //! Router-owned control plane for both native agent adapters.
 use super::*;
-use crate::delegation::{self, Agent, Bridge, Harness, McpCall, Registry};
-use std::time::Duration;
+use crate::{
+    delegation::{self, Agent, Bridge, Harness, McpCall, Registry, SpawnOptions},
+    orchestrator::{
+        ChildSummary, IdempotencyConflict, IdempotencyGuard, LaunchGuard, LaunchRequest,
+        PacingHarness, ServerRequestInfo, SharedOrchestration, WakeDispatch, WakeMailbox,
+    },
+    worktree::{AbandonedWorktreeGuard, WorktreeRecord},
+};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use tokio::time::Instant;
+
+const MAX_IDEMPOTENT_WAITERS: usize = 32;
+const CAPABILITIES_DEADLINE: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 enum Reply {
@@ -25,6 +35,27 @@ impl McpCall {
     }
 }
 
+struct SpawnPhase {
+    idem_guard: Option<IdempotencyGuard>,
+    launch_guard: Option<LaunchGuard>,
+    worktree_guard: Option<AbandonedWorktreeGuard>,
+    pending_worktree: Option<PendingWorktreeSpawn>,
+}
+
+enum CallPhase {
+    Simple,
+    Capabilities {
+        remaining: HashSet<Side>,
+        collected: Vec<(Harness, Side, Value)>,
+        errors: Vec<Value>,
+    },
+    Spawn(Box<SpawnPhase>),
+    Followup {
+        child: String,
+        launch_guard: Option<LaunchGuard>,
+    },
+}
+
 struct Call {
     parent: String,
     parent_turn: String,
@@ -37,6 +68,7 @@ struct Call {
     deadline: Instant,
     child: Option<String>,
     queued_count: usize,
+    phase: CallPhase,
 }
 
 /// A call that arrived before its parent's turn/started notification. The
@@ -54,9 +86,29 @@ struct EarlyCall {
 /// How long an early call waits for its parent turn to be announced.
 const EARLY_CALL_GRACE: Duration = Duration::from_secs(10);
 
+struct IdempotentWaiter {
+    reply: Reply,
+    deadline: Instant,
+}
+
+struct PendingWorktreeSpawn {
+    harness: Harness,
+    target: Side,
+    native_model: String,
+    snapshot: Value,
+    agent_name: String,
+    notify_parent: bool,
+    idempotency_key: Option<String>,
+}
+
 pub(super) enum Step {
     RemoteParent {
         parent: String,
+    },
+    Capability {
+        call: String,
+        harness: Harness,
+        queried_side: Side,
     },
     Models {
         call: String,
@@ -71,10 +123,12 @@ pub(super) enum Step {
         agent: Box<Agent>,
         scope: Option<String>,
         expected: Value,
+        parent_expected: Value,
     },
     TurnStarted {
         call: String,
         child: String,
+        initial_spawn: bool,
     },
     Resumed {
         call: String,
@@ -96,11 +150,23 @@ pub(super) enum Step {
     Interrupted {
         child: String,
     },
+    WakeResumed {
+        parent: String,
+        generation: u64,
+        attempt_id: u64,
+    },
+    WakeStarted {
+        parent: String,
+        attempt_id: u64,
+    },
 }
 
 #[derive(Default)]
 pub(super) struct State {
     pub registry: Registry,
+    pub mailbox: WakeMailbox,
+    pub shared: SharedOrchestration,
+    pub connection_id: u64,
     pub calls: Option<mpsc::Sender<McpCall>>,
     pub scopes: HashMap<String, String>,
     pub attached: HashSet<String>,
@@ -116,6 +182,12 @@ pub(super) struct State {
     /// Root turn ids of the `active` turns that reported one.
     roots: HashMap<String, String>,
     pending: HashMap<String, Call>,
+    /// Coalesced waiters for concurrent duplicate `spawn_agent` calls sharing
+    /// `(parent_thread_id, idempotency_key)`.
+    idempotent_waiters: HashMap<(String, String), Vec<IdempotentWaiter>>,
+    /// Children currently undergoing an idle `followup_task` resume/start so
+    /// concurrent idle follow-ups serialize cleanly.
+    in_flight_followups: HashSet<String>,
     early: Vec<EarlyCall>,
     owned: HashSet<String>,
     shutting_down: HashSet<String>,
@@ -126,6 +198,40 @@ pub(super) struct State {
 impl State {
     pub fn has_shutdown_work(&self) -> bool {
         !self.shutting_down.is_empty()
+    }
+
+    /// Seed persisted accepted idempotency keys and worktree consumers from the
+    /// opened registry into `SharedOrchestration` so all hosted connections
+    /// share an authoritative view.
+    pub fn sync_registry_into_shared(&self) {
+        for agent in self.registry.agents.values() {
+            if let Some(key) = agent.idempotency_key.as_deref()
+                && (agent.spawn_accepted || agent.turn_id.is_some() || agent.status == "completed")
+            {
+                self.shared
+                    .record_accepted_idempotency(&agent.parent, key, &agent.id);
+            }
+            if let Some(wt) = &agent.worktree {
+                self.shared.register_worktree_consumer(&wt.path, &agent.id);
+            }
+        }
+        // Second pass registers inheriting descendants whose cwd falls inside
+        // another agent's worktree root.
+        for agent in self.registry.agents.values() {
+            if agent.worktree.is_none()
+                && let Some(cwd) = agent.thread["cwd"].as_str()
+            {
+                self.shared.register_cwd_consumer(Path::new(cwd), &agent.id);
+            }
+        }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        if self.connection_id != 0 {
+            self.shared.release_connection_launches(self.connection_id);
+        }
     }
 }
 
@@ -416,10 +522,158 @@ impl Router {
         }
     }
 
+    fn agent_state(&self, agent: &Agent) -> Value {
+        let pending = self.agents.mailbox.pending_requests_for(&agent.id);
+        agent.state_with_pending(&pending)
+    }
+
+    fn has_parent_waiter(&self, agent_id: &str, parent_id: &str) -> bool {
+        self.agents.pending.values().any(|call| {
+            call.name == "wait_agent"
+                && call.parent == parent_id
+                && call.arguments["agent_id"] == agent_id
+        })
+    }
+
     fn finish_agent_call(&mut self, id: &str, result: Result<Value, String>) {
+        // Removing `Call` automatically drops its `CallPhase` RAII guards
+        // (`IdempotencyGuard`, uncommitted `LaunchGuard`, uncommitted
+        // `AbandonedWorktreeGuard`), guaranteeing leak-free cleanup on every
+        // error, timeout, or cancellation path.
         if let Some(call) = self.agents.pending.remove(id) {
-            self.agent_reply(call.reply, result);
+            if let CallPhase::Followup { ref child, .. } = call.phase {
+                self.agents.in_flight_followups.remove(child);
+            }
+            let idem_key = if call.name == "spawn_agent" {
+                call.arguments["idempotency_key"]
+                    .as_str()
+                    .map(|key| (call.parent.clone(), key.to_owned()))
+            } else {
+                None
+            };
+            self.agent_reply(call.reply, result.clone());
+            if let Some(key) = idem_key
+                && let Some(waiters) = self.agents.idempotent_waiters.remove(&key)
+            {
+                let dedup_result = result.map(|mut value| {
+                    if value.is_object() {
+                        value["deduplicated"] = json!(true);
+                    }
+                    value
+                });
+                for waiter in waiters {
+                    self.agent_reply(waiter.reply, dedup_result.clone());
+                }
+            }
         }
+    }
+
+    fn dispatch_wake(&mut self, dispatch: Option<WakeDispatch>) {
+        let Some(dispatch) = dispatch else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let Some(side) = self.threads.get(&dispatch.parent).copied() else {
+            self.agents
+                .mailbox
+                .on_wake_failed(&dispatch.parent, dispatch.attempt_id, now);
+            return;
+        };
+        if side != Side::Codex && !self.facade_available(side) {
+            self.agents
+                .mailbox
+                .on_wake_failed(&dispatch.parent, dispatch.attempt_id, now);
+            return;
+        }
+        if side != Side::Codex && !self.facade_loaded.contains(&dispatch.parent) {
+            self.agents
+                .mailbox
+                .mark_wake_resuming(&dispatch.parent, dispatch.attempt_id);
+            self.agent_request(
+                side,
+                "thread/resume",
+                json!({"threadId": dispatch.parent, "excludeTurns": true}),
+                Step::WakeResumed {
+                    parent: dispatch.parent,
+                    generation: dispatch.generation,
+                    attempt_id: dispatch.attempt_id,
+                },
+            );
+        } else {
+            self.agent_request(
+                side,
+                "turn/start",
+                json!({"threadId": dispatch.parent, "input": text_input(&dispatch.message)}),
+                Step::WakeStarted {
+                    parent: dispatch.parent,
+                    attempt_id: dispatch.attempt_id,
+                },
+            );
+        }
+    }
+
+    pub(super) fn agent_server_request(
+        &mut self,
+        request_id: &str,
+        thread_id: &str,
+        method: &str,
+        params: &Value,
+    ) {
+        let child = self.agents.registry.agents.get(thread_id).map(|agent| {
+            (
+                agent.id.clone(),
+                agent.parent.clone(),
+                agent.name.clone(),
+                agent.status.clone(),
+                agent.turn_id.clone(),
+                agent.notify_parent,
+            )
+        });
+        let parent_active = child
+            .as_ref()
+            .is_some_and(|(_, parent, ..)| self.agents.active.contains_key(parent));
+        let has_parent_waiter = child
+            .as_ref()
+            .is_some_and(|(id, parent, ..)| self.has_parent_waiter(id, parent));
+        let summary =
+            child.as_ref().map(
+                |(id, parent, name, status, turn_id, notify_parent)| ChildSummary {
+                    id,
+                    parent,
+                    name,
+                    status,
+                    turn_id: turn_id.as_deref(),
+                    notify_parent: *notify_parent,
+                },
+            );
+        let dispatch = self.agents.mailbox.on_server_request(
+            ServerRequestInfo {
+                request_id,
+                thread_id,
+                method,
+                params,
+            },
+            summary,
+            parent_active,
+            has_parent_waiter,
+            std::time::Instant::now(),
+        );
+        self.dispatch_wake(dispatch);
+    }
+
+    pub(super) fn agent_server_request_resolved(&mut self, request_id: &str) {
+        self.agents.mailbox.on_server_request_resolved(request_id);
+    }
+
+    pub(super) fn agent_thread_disconnected(&mut self, thread_id: &str) {
+        self.agents.active.remove(thread_id);
+        self.agents.roots.remove(thread_id);
+        self.agents.remote_turns.remove(thread_id);
+        self.cancel_parent_calls(thread_id);
+        self.agents
+            .mailbox
+            .on_thread_disconnected(thread_id, std::time::Instant::now());
+        self.agents.shared.release_launch(thread_id);
     }
 
     fn agent_request(&mut self, side: Side, method: &str, params: Value, step: Step) {
@@ -470,6 +724,8 @@ impl Router {
         let id = uuid::Uuid::new_v4().to_string();
         let timeout = if name == "wait_agent" {
             arguments["timeout_ms"].as_u64().unwrap_or(60_000)
+        } else if name == "list_capabilities" {
+            CAPABILITIES_DEADLINE.as_millis() as u64
         } else {
             120_000
         };
@@ -494,32 +750,142 @@ impl Router {
                 deadline: Instant::now() + Duration::from_millis(timeout),
                 child: None,
                 queued_count: 0,
+                phase: CallPhase::Simple,
             },
         );
+        if name == "list_capabilities" {
+            let filter_harness: Option<Harness> = arguments
+                .get("harness")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let mut targets = Vec::new();
+            if filter_harness.is_none_or(|h| h == Harness::Codex) {
+                targets.push((Harness::Codex, Side::Codex));
+            }
+            if filter_harness.is_none_or(|h| h == Harness::Claude)
+                && self.facades.contains_key(&Side::Claude)
+                && self.facade_available(Side::Claude)
+            {
+                targets.push((Harness::Claude, Side::Claude));
+            }
+            if filter_harness.is_none_or(|h| h == Harness::Acp) {
+                for index in 0..self.acp.len() {
+                    let acp_side = Side::Acp(index);
+                    if self.facade_available(acp_side) {
+                        targets.push((Harness::Acp, acp_side));
+                    }
+                }
+            }
+            if targets.is_empty() {
+                self.finish_capabilities(&id, Vec::new(), Vec::new());
+            } else {
+                let remaining: HashSet<Side> = targets.iter().map(|(_, s)| *s).collect();
+                self.agents.pending.get_mut(&id).unwrap().phase = CallPhase::Capabilities {
+                    remaining,
+                    collected: Vec::new(),
+                    errors: Vec::new(),
+                };
+                for (harness, queried_side) in targets {
+                    self.agent_request(
+                        queried_side,
+                        "model/list",
+                        json!({"limit": 1000}),
+                        Step::Capability {
+                            call: id.clone(),
+                            harness,
+                            queried_side,
+                        },
+                    );
+                }
+            }
+            return;
+        }
         if name == "spawn_agent" {
-            let root = self.agents.registry.root(&parent);
-            let running = self
-                .agents
-                .registry
-                .agents
-                .values()
-                .filter(|agent| agent.root == root && agent.running())
-                .count();
-            let starting = self
-                .agents
-                .pending
-                .values()
-                .filter(|call| {
-                    call.name == "spawn_agent" && self.agents.registry.root(&call.parent) == root
-                })
-                .count();
+            let mut idem_guard = None;
+            if let Some(key) = arguments["idempotency_key"].as_str() {
+                // Check active in-flight spawns BEFORE the persisted registry so
+                // concurrent retries never observe an unaccepted `starting` entry.
+                let local_in_flight = self.agents.pending.iter().any(|(other_id, call)| {
+                    other_id != &id
+                        && call.name == "spawn_agent"
+                        && call.parent == parent
+                        && call.arguments["idempotency_key"].as_str() == Some(key)
+                });
+                if local_in_flight {
+                    if let Some(dup) = self.agents.pending.remove(&id) {
+                        let waiters = self
+                            .agents
+                            .idempotent_waiters
+                            .entry((parent, key.to_owned()))
+                            .or_default();
+                        if waiters.len() >= MAX_IDEMPOTENT_WAITERS {
+                            self.agent_reply(
+                                dup.reply,
+                                Err("Too many concurrent idempotent retries for this key".into()),
+                            );
+                        } else {
+                            waiters.push(IdempotentWaiter {
+                                reply: dup.reply,
+                                deadline: dup.deadline,
+                            });
+                        }
+                    }
+                    return;
+                }
+                if let Some(existing) = self
+                    .agents
+                    .registry
+                    .find_by_idempotency(&parent, key)
+                    .cloned()
+                {
+                    let mut state = self.agent_state(&existing);
+                    state["deduplicated"] = json!(true);
+                    self.finish_agent_call(&id, Ok(state));
+                    return;
+                }
+                // Cross-connection atomic reservation guarded by RAII drop.
+                match self.agents.shared.reserve_idempotency(&parent, key, &id) {
+                    Ok(guard) => idem_guard = Some(guard),
+                    Err(IdempotencyConflict::Accepted(agent_id)) => {
+                        if let Some(existing) = self.agents.registry.reload_agent(&agent_id) {
+                            let mut state = self.agent_state(&existing);
+                            state["deduplicated"] = json!(true);
+                            self.finish_agent_call(&id, Ok(state));
+                        } else {
+                            self.finish_agent_call(
+                                &id,
+                                Ok(json!({
+                                    "agent_id": agent_id,
+                                    "parent_thread_id": parent,
+                                    "idempotency_key": key,
+                                    "deduplicated": true,
+                                })),
+                            );
+                        }
+                        return;
+                    }
+                    Err(IdempotencyConflict::InFlight(_)) => {
+                        self.finish_agent_call(
+                            &id,
+                            Err("A delegated spawn with this idempotency_key is already in progress in another connection; retry shortly".into()),
+                        );
+                        return;
+                    }
+                }
+            }
+            self.agents.pending.get_mut(&id).unwrap().phase =
+                CallPhase::Spawn(Box::new(SpawnPhase {
+                    idem_guard,
+                    launch_guard: None,
+                    worktree_guard: None,
+                    pending_worktree: None,
+                }));
             let depth = self
                 .agents
                 .registry
                 .agents
                 .get(&parent)
                 .map_or(1, |agent| agent.depth + 1);
-            if depth > delegation::MAX_DEPTH || running + starting > delegation::MAX_RUNNING {
+            if depth > delegation::MAX_DEPTH {
                 self.finish_agent_call(
                     &id,
                     Err("Delegation depth or concurrency limit reached".into()),
@@ -549,15 +915,26 @@ impl Router {
             return;
         }
         if name == "list_agents" {
-            let root = self.agents.registry.root(&parent);
-            let agents: Vec<Value> = self
+            let root = self.agents.registry.root(&parent).to_owned();
+            let matching: Vec<Agent> = self
                 .agents
                 .registry
                 .agents
                 .values()
                 .filter(|agent| agent.root == root)
-                .map(Agent::state)
+                .cloned()
                 .collect();
+            for agent in &matching {
+                if !agent.running() {
+                    self.agents.mailbox.on_report_delivered(
+                        &parent,
+                        &agent.parent,
+                        &agent.id,
+                        agent.turn_id.as_deref(),
+                    );
+                }
+            }
+            let agents: Vec<Value> = matching.iter().map(|a| self.agent_state(a)).collect();
             self.finish_agent_call(&id, Ok(json!({"agents":agents})));
             return;
         }
@@ -570,15 +947,30 @@ impl Router {
             }
         };
         if name == "wait_agent" {
-            if !agent.running() || timeout == 0 {
-                self.finish_agent_call(&id, Ok(agent.state()));
+            if !agent.running() {
+                self.agents.mailbox.on_report_delivered(
+                    &parent,
+                    &agent.parent,
+                    &agent.id,
+                    agent.turn_id.as_deref(),
+                );
+                self.finish_agent_call(&id, Ok(self.agent_state(&agent)));
+            } else if timeout == 0 {
+                self.finish_agent_call(&id, Ok(self.agent_state(&agent)));
             }
             return;
         }
         if name == "interrupt_agent" {
             self.interrupt_descendants(&agent.id);
             self.interrupt_agent_native(&agent.id);
-            self.finish_agent_call(&id, Ok(self.agents.registry.agents[&agent.id].state()));
+            let state = self
+                .agents
+                .registry
+                .agents
+                .get(&agent.id)
+                .map(|a| self.agent_state(a))
+                .unwrap_or_else(|| self.agent_state(&agent));
+            self.finish_agent_call(&id, Ok(state));
             return;
         }
         if name == "send_message" && !agent.running() {
@@ -622,6 +1014,36 @@ impl Router {
                 },
             );
         } else {
+            if !self.agents.in_flight_followups.insert(agent.id.clone()) {
+                self.finish_agent_call(
+                    &id,
+                    Err("A follow-up turn is already starting for this agent; wait or steer it instead".into()),
+                );
+                return;
+            }
+            let pool = self.current_pool_pressure();
+            let launch_guard = match self.agents.shared.try_reserve_launch(
+                LaunchRequest {
+                    connection_id: self.agents.connection_id,
+                    reservation_id: &agent.id,
+                    root: &agent.root,
+                    harness: agent.harness.into(),
+                    max_tree: delegation::MAX_RUNNING,
+                },
+                &pool,
+                std::time::Instant::now(),
+            ) {
+                Ok(guard) => guard,
+                Err(reason) => {
+                    self.agents.in_flight_followups.remove(&agent.id);
+                    self.finish_agent_call(&id, Err(reason));
+                    return;
+                }
+            };
+            self.agents.pending.get_mut(&id).unwrap().phase = CallPhase::Followup {
+                child: agent.id.clone(),
+                launch_guard: Some(launch_guard),
+            };
             let parent_confirmed = self.agents.snapshots.contains_key(&parent)
                 && !self.agents.stale_snapshots.contains(&parent);
             if !parent_confirmed {
@@ -697,6 +1119,40 @@ impl Router {
                     }
                 }
             }
+            Step::Capability {
+                call,
+                harness,
+                queried_side,
+            } => {
+                let done = if let Some(pending) = self.agents.pending.get_mut(&call)
+                    && let CallPhase::Capabilities {
+                        remaining,
+                        collected,
+                        errors,
+                    } = &mut pending.phase
+                {
+                    remaining.remove(&queried_side);
+                    match result {
+                        Ok(catalog) => collected.push((harness, queried_side, catalog)),
+                        Err(error) => errors.push(json!({
+                            "harness": harness,
+                            "service": queried_side.service(),
+                            "error": error,
+                        })),
+                    }
+                    remaining.is_empty()
+                } else {
+                    false
+                };
+                if done
+                    && let Some(pending) = self.agents.pending.get_mut(&call)
+                    && let CallPhase::Capabilities {
+                        collected, errors, ..
+                    } = std::mem::replace(&mut pending.phase, CallPhase::Simple)
+                {
+                    self.finish_capabilities(&call, collected, errors);
+                }
+            }
             Step::Models { call, harness } => {
                 let Some(pending) = self.agents.pending.get(&call) else {
                     return;
@@ -734,6 +1190,31 @@ impl Router {
                         }
                         let parent = pending.parent.clone();
                         let source = pending.side;
+                        let root = self.agents.registry.root(&parent).to_owned();
+                        let pool = self.current_pool_pressure();
+                        match self.agents.shared.try_reserve_launch(
+                            LaunchRequest {
+                                connection_id: self.agents.connection_id,
+                                reservation_id: &call,
+                                root: &root,
+                                harness: harness.into(),
+                                max_tree: delegation::MAX_RUNNING,
+                            },
+                            &pool,
+                            std::time::Instant::now(),
+                        ) {
+                            Ok(guard) => {
+                                if let Some(pending) = self.agents.pending.get_mut(&call)
+                                    && let CallPhase::Spawn(spawn_phase) = &mut pending.phase
+                                {
+                                    spawn_phase.launch_guard = Some(guard);
+                                }
+                            }
+                            Err(reason) => {
+                                self.finish_agent_call(&call, Err(reason));
+                                return;
+                            }
+                        }
                         let step = Step::Snapshot {
                             call: call.clone(),
                             harness,
@@ -802,86 +1283,92 @@ impl Router {
                 let acp = self.acp_backend(target);
                 let native_model = acp
                     .and_then(|agent| dedicated_model(&agent.agent.provider_id, model))
-                    .unwrap_or(model);
-                let params = delegation::child_params(
-                    &snapshot,
+                    .unwrap_or(model)
+                    .to_owned();
+                let agent_name = pending.arguments["name"]
+                    .as_str()
+                    .unwrap_or("Delegated agent")
+                    .to_owned();
+                let notify_parent = pending.arguments["notify_parent"].as_bool().unwrap_or(true);
+                let idempotency_key = pending.arguments["idempotency_key"]
+                    .as_str()
+                    .map(str::to_owned);
+                let wants_worktree = pending.arguments["isolation"].as_str() == Some("worktree");
+                let spawn = PendingWorktreeSpawn {
                     harness,
-                    native_model,
-                    pending.arguments["effort"].as_str(),
-                );
-                let mut params = match params {
-                    Ok(params) => params,
-                    Err(error) => {
-                        self.finish_agent_call(&call, Err(error.to_string()));
-                        return;
-                    }
-                };
-                if let Some(acp) = acp {
-                    params["modelProvider"] = json!(acp.agent.provider_id);
-                }
-                let agent = Agent {
-                    id: String::new(),
-                    parent: pending.parent.clone(),
-                    root: self.agents.registry.root(&pending.parent).to_owned(),
-                    harness,
-                    name: pending.arguments["name"]
-                        .as_str()
-                        .unwrap_or("Delegated agent")
-                        .to_owned(),
-                    depth: self
-                        .agents
-                        .registry
-                        .agents
-                        .get(&pending.parent)
-                        .map_or(1, |agent| agent.depth + 1),
-                    thread: json!({}),
-                    turn_id: None,
-                    status: "starting".into(),
-                    report: None,
-                    queued: vec![],
-                    spawn_parent_turn: pending.parent_turn.clone(),
-                    spawn_item: json!({}),
-                    owner_pid: self.owner_pid,
-                    archived: false,
-                };
-                let mut message = json!({"method":"thread/start","params":params});
-                let scope = match self.prepare_agent_tools(target, &mut message) {
-                    Ok(scope) => scope,
-                    Err(error) => {
-                        self.finish_agent_call(&call, Err(error.to_string()));
-                        return;
-                    }
-                };
-                self.prepare_cua_tools(target, &mut message);
-                let expected = match delegation::permissions(&snapshot) {
-                    Ok(expected) => expected,
-                    Err(error) => {
-                        self.finish_agent_call(&call, Err(error.to_string()));
-                        return;
-                    }
-                };
-                self.agent_request(
                     target,
-                    "thread/start",
-                    message["params"].clone(),
-                    Step::Started {
-                        call,
-                        agent: Box::new(agent),
-                        scope,
-                        expected,
-                    },
-                );
+                    native_model,
+                    snapshot,
+                    agent_name,
+                    notify_parent,
+                    idempotency_key,
+                };
+                if wants_worktree {
+                    if spawn.snapshot["thread"]["ephemeral"] == true {
+                        self.finish_agent_call(
+                            &call,
+                            Err("Worktree isolation is not supported for ephemeral threads".into()),
+                        );
+                        return;
+                    }
+                    let Some(parent_cwd) = spawn.snapshot["cwd"].as_str().map(PathBuf::from) else {
+                        self.finish_agent_call(&call, Err("Parent has no effective cwd".into()));
+                        return;
+                    };
+                    let Some(events) = self.events.clone() else {
+                        self.finish_agent_call(
+                            &call,
+                            Err(
+                                "Router event loop is unavailable for async worktree creation"
+                                    .into(),
+                            ),
+                        );
+                        return;
+                    };
+                    let base_dir = self.agents.registry.worktrees_dir();
+                    let slug = spawn.agent_name.clone();
+                    let call_id = call.clone();
+                    if let Some(pending) = self.agents.pending.get_mut(&call)
+                        && let CallPhase::Spawn(spawn_phase) = &mut pending.phase
+                    {
+                        spawn_phase.pending_worktree = Some(spawn);
+                    }
+                    tokio::spawn(async move {
+                        let result =
+                            crate::worktree::create_worktree_async(parent_cwd, base_dir, slug)
+                                .await
+                                .map_err(|e| format!("{e:#}"));
+                        if events
+                            .send(Input::WorktreeCreated {
+                                call: call_id,
+                                result: result.clone(),
+                            })
+                            .await
+                            .is_err()
+                            && let Ok(record) = result
+                        {
+                            let _ = crate::worktree::force_remove_abandoned_worktree_async(record)
+                                .await;
+                        }
+                    });
+                } else {
+                    self.launch_child_thread(call, spawn);
+                }
             }
             Step::Started {
                 call,
                 agent,
                 scope,
                 expected,
+                parent_expected,
             } => {
                 let mut agent = *agent;
                 let snapshot = match result {
                     Ok(snapshot) => snapshot,
                     Err(error) => {
+                        if let Some(scope) = scope {
+                            self.agents.bridges.remove(&scope);
+                        }
                         self.finish_agent_call(&call, Err(error));
                         return;
                     }
@@ -893,13 +1380,33 @@ impl Router {
                     self.finish_agent_call(&call, Err("Native spawn returned no thread id".into()));
                     return;
                 };
-                if delegation::permissions(&snapshot).ok().as_ref() != Some(&expected) {
+                // Check whether the parent call is still live BEFORE publishing
+                // the child to the registry or emitting client spawn events.
+                if !self.agents.pending.contains_key(&call) {
+                    if let Some(scope) = scope {
+                        self.agents.bridges.remove(&scope);
+                    }
+                    self.internal_request(
+                        side,
+                        "thread/unsubscribe",
+                        json!({"threadId": thread}),
+                        Continuation::Ignore,
+                    );
+                    return;
+                }
+                let actual = delegation::permissions(&snapshot).ok();
+                let wt_cwd = agent.worktree.as_ref().map(|w| w.cwd());
+                let valid_permissions = actual.as_ref().is_some_and(|actual| {
+                    *actual == expected
+                        && delegation::permissions_within(actual, &parent_expected, wt_cwd)
+                });
+                if !valid_permissions {
                     if let Some(scope) = scope {
                         self.agents.bridges.remove(&scope);
                     }
                     self.finish_agent_call(
                         &call,
-                        Err("Native child settings differ from the parent's effective permissions; no task was submitted".into()),
+                        Err("Native child settings differ from the expected effective permissions; no task was submitted".into()),
                     );
                     return;
                 }
@@ -922,6 +1429,35 @@ impl Router {
                     self.finish_agent_call(&call, Err(error.to_string()));
                     return;
                 }
+                if let Some(pending) = self.agents.pending.get_mut(&call)
+                    && let CallPhase::Spawn(spawn_phase) = &mut pending.phase
+                {
+                    if let Some(guard) = spawn_phase.launch_guard.as_mut()
+                        && !guard.rekey(&child)
+                    {
+                        self.finish_agent_call(
+                            &call,
+                            Err("Delegated child launch slot conflict".into()),
+                        );
+                        return;
+                    }
+                    // Disarm forced-cleanup ownership BEFORE submitting
+                    // `turn/start`: once native execution can begin, only
+                    // clean-checked removal is permitted so cancellation or
+                    // disconnect can never wipe child edits.
+                    if let Some(guard) = spawn_phase.worktree_guard.take() {
+                        guard.commit();
+                    }
+                }
+                if let Some(wt) = &agent.worktree {
+                    self.agents
+                        .shared
+                        .register_worktree_consumer(&wt.path, &child);
+                } else if let Some(cwd) = agent.thread["cwd"].as_str() {
+                    self.agents
+                        .shared
+                        .register_cwd_consumer(Path::new(cwd), &child);
+                }
                 self.agents.registry.agents.insert(child.clone(), agent);
                 self.agents.owned.insert(child.clone());
                 self.emit_agent_spawn(&child);
@@ -931,14 +1467,7 @@ impl Router {
                     json!({"threadId":child,"name":self.agents.registry.agents[&child].name}),
                     Continuation::Ignore,
                 );
-                let Some(pending) = self.agents.pending.get_mut(&call) else {
-                    self.mark_agent(
-                        &child,
-                        "interrupted",
-                        Some("Parent stopped before child execution began".into()),
-                    );
-                    return;
-                };
+                let pending = self.agents.pending.get_mut(&call).expect("checked live");
                 pending.child = Some(child.clone());
                 let params =
                     pending.child_turn(&child, pending.arguments["message"].as_str().unwrap());
@@ -946,21 +1475,57 @@ impl Router {
                     side,
                     "turn/start",
                     params,
-                    Step::TurnStarted { call, child },
+                    Step::TurnStarted {
+                        call,
+                        child,
+                        initial_spawn: true,
+                    },
                 );
             }
-            Step::TurnStarted { call, child } => match result {
+            Step::TurnStarted {
+                call,
+                child,
+                initial_spawn,
+            } => match result {
                 Ok(result) => {
-                    if let Some(turn) = result["turn"]["id"].as_str()
-                        && let Some(agent) = self.agents.registry.agents.get_mut(&child)
-                    {
-                        agent.turn_id = Some(turn.into());
-                        if agent.running() {
-                            agent.status = "running".into();
-                            self.agents.active.insert(child.clone(), turn.into());
+                    if let Some(agent) = self.agents.registry.agents.get(&child) {
+                        self.agents.mailbox.on_child_started(&agent.parent, &child);
+                    }
+                    if let Some(agent) = self.agents.registry.agents.get_mut(&child) {
+                        if initial_spawn {
+                            agent.spawn_accepted = true;
+                        }
+                        if let Some(turn) = result["turn"]["id"].as_str() {
+                            agent.turn_id = Some(turn.into());
+                            if agent.running() {
+                                agent.status = "running".into();
+                                self.agents.active.insert(child.clone(), turn.into());
+                            }
                         }
                     }
-                    if let Some(pending) = self.agents.pending.get(&call) {
+                    if let Some(pending) = self.agents.pending.get_mut(&call) {
+                        // Native turn accepted: commit RAII guards so dropping
+                        // `Call` transfers ownership to the live child and
+                        // retains durable cross-connection idempotency.
+                        match &mut pending.phase {
+                            CallPhase::Spawn(spawn_phase) => {
+                                if let Some(guard) = spawn_phase.idem_guard.take() {
+                                    guard.commit(child.clone());
+                                }
+                                if let Some(guard) = spawn_phase.launch_guard.take() {
+                                    guard.commit();
+                                }
+                                if let Some(guard) = spawn_phase.worktree_guard.take() {
+                                    guard.commit();
+                                }
+                            }
+                            CallPhase::Followup { launch_guard, .. } => {
+                                if let Some(guard) = launch_guard.take() {
+                                    guard.commit();
+                                }
+                            }
+                            _ => {}
+                        }
                         if let Some(agent) = self.agents.registry.agents.get_mut(&child) {
                             agent.queued.drain(..pending.queued_count);
                         }
@@ -969,15 +1534,29 @@ impl Router {
                         }
                     }
                     if self.agents.pending.contains_key(&call) {
-                        self.finish_agent_call(
-                            &call,
-                            Ok(self.agents.registry.agents[&child].state()),
-                        );
+                        let state = self
+                            .agents
+                            .registry
+                            .agents
+                            .get(&child)
+                            .map(|agent| self.agent_state(agent))
+                            .ok_or_else(|| "Delegated agent was removed".to_owned());
+                        self.finish_agent_call(&call, state);
                     } else {
                         self.interrupt_agent_native(&child);
                     }
                 }
                 Err(error) => {
+                    if initial_spawn
+                        && let Some(agent) = self.agents.registry.agents.get_mut(&child)
+                        && !agent.spawn_accepted
+                    {
+                        // Clear unaccepted idempotency key so retries can launch
+                        // fresh. Keep `agent.worktree` intact so any files
+                        // written before a transport error remain visible and
+                        // are subject only to clean-checked deletion.
+                        agent.idempotency_key = None;
+                    }
                     self.mark_agent(&child, "errored", Some(error.clone()));
                     self.finish_agent_call(&call, Err(error));
                 }
@@ -1025,12 +1604,20 @@ impl Router {
                     .snapshots
                     .get(&parent)
                     .filter(|_| !self.agents.stale_snapshots.contains(&parent));
+                let worktree_cwd = self
+                    .agents
+                    .registry
+                    .agents
+                    .get(&child)
+                    .and_then(|agent| agent.worktree.as_ref())
+                    .map(|wt| wt.cwd());
                 let matched = matches!(
                     (
                         delegation::permissions(&snapshot),
                         parent_snapshot.map(delegation::permissions),
                     ),
-                    (Ok(child_perms), Some(Ok(parent_perms))) if child_perms == parent_perms
+                    (Ok(child_perms), Some(Ok(parent_perms)))
+                        if delegation::permissions_within(&child_perms, &parent_perms, worktree_cwd)
                 );
                 if !matched {
                     if let Some(scope) = scope {
@@ -1054,7 +1641,10 @@ impl Router {
                 if side != Side::Codex {
                     self.facade_loaded.insert(child.clone());
                 }
-                let agent = self.agents.registry.agents.get_mut(&child).unwrap();
+                let Some(agent) = self.agents.registry.agents.get_mut(&child) else {
+                    self.finish_agent_call(&call, Err("Delegated agent was removed".into()));
+                    return;
+                };
                 let mut messages = agent.queued.clone();
                 pending.queued_count = messages.len();
                 pending.child = Some(child.clone());
@@ -1069,14 +1659,25 @@ impl Router {
                     side,
                     "turn/start",
                     params,
-                    Step::TurnStarted { call, child },
+                    Step::TurnStarted {
+                        call,
+                        child,
+                        initial_spawn: false,
+                    },
                 );
             }
             Step::Controlled { call, child } => {
-                self.finish_agent_call(
-                    &call,
-                    result.map(|_| self.agents.registry.agents[&child].state()),
-                );
+                // Propagate native errors before touching the registry so a
+                // concurrent thread deletion cannot panic the router.
+                let reply = result.and_then(|_| {
+                    self.agents
+                        .registry
+                        .agents
+                        .get(&child)
+                        .map(|agent| self.agent_state(agent))
+                        .ok_or_else(|| "Delegated agent was deleted".to_owned())
+                });
+                self.finish_agent_call(&call, reply);
             }
             Step::Interrupted { child } => {
                 if let Err(error) = result {
@@ -1119,7 +1720,351 @@ impl Router {
                 }
                 Err(error) => self.mark_agent(&child, "errored", Some(error)),
             },
+            Step::WakeResumed {
+                parent,
+                generation,
+                attempt_id,
+            } => match result {
+                Ok(_) => {
+                    if side != Side::Codex {
+                        self.facade_loaded.insert(parent.clone());
+                    }
+                    let parent_active = self.agents.active.contains_key(&parent);
+                    if let Some(message) = self.agents.mailbox.prepare_resumed_wake(
+                        &parent,
+                        generation,
+                        attempt_id,
+                        parent_active,
+                    ) {
+                        self.agent_request(
+                            side,
+                            "turn/start",
+                            json!({"threadId": parent, "input": text_input(&message)}),
+                            Step::WakeStarted { parent, attempt_id },
+                        );
+                    }
+                }
+                Err(error) => {
+                    note!("Could not resume parent {parent} for delegation wake: {error}");
+                    self.agents.mailbox.on_wake_failed(
+                        &parent,
+                        attempt_id,
+                        std::time::Instant::now(),
+                    );
+                }
+            },
+            Step::WakeStarted { parent, attempt_id } => match result {
+                Ok(result) => {
+                    let turn_id = result["turn"]["id"].as_str().map(str::to_owned);
+                    self.agents
+                        .mailbox
+                        .on_wake_accepted(&parent, attempt_id, turn_id);
+                }
+                Err(error) => {
+                    note!("Could not start delegation wake turn on parent {parent}: {error}");
+                    self.agents.mailbox.on_wake_failed(
+                        &parent,
+                        attempt_id,
+                        std::time::Instant::now(),
+                    );
+                }
+            },
         }
+    }
+
+    pub(super) fn agent_worktree_created(
+        &mut self,
+        call: String,
+        result: Result<WorktreeRecord, String>,
+    ) {
+        let guard = result
+            .as_ref()
+            .ok()
+            .cloned()
+            .map(AbandonedWorktreeGuard::new);
+        let Some(pending) = self.agents.pending.get_mut(&call) else {
+            // `guard` drops here and automatically removes the orphaned worktree.
+            drop(guard);
+            return;
+        };
+        let CallPhase::Spawn(spawn_phase) = &mut pending.phase else {
+            drop(guard);
+            return;
+        };
+        let Some(spawn) = spawn_phase.pending_worktree.take() else {
+            drop(guard);
+            return;
+        };
+        match result {
+            Ok(_) => {
+                spawn_phase.worktree_guard = guard;
+                self.launch_child_thread(call, spawn);
+            }
+            Err(error) => self.finish_agent_call(&call, Err(error)),
+        }
+    }
+
+    fn launch_child_thread(&mut self, call: String, spawn: PendingWorktreeSpawn) {
+        let Some(pending) = self.agents.pending.get(&call) else {
+            return;
+        };
+        let worktree = match &pending.phase {
+            CallPhase::Spawn(spawn_phase) => spawn_phase
+                .worktree_guard
+                .as_ref()
+                .and_then(AbandonedWorktreeGuard::record)
+                .cloned(),
+            _ => None,
+        };
+        let spawn_options = SpawnOptions {
+            effort: pending.arguments["effort"].as_str(),
+            sandbox: pending.arguments["sandbox"].as_str(),
+            approval_policy: pending.arguments["approval_policy"].as_str(),
+            cwd_override: worktree.as_ref().map(|wt| wt.cwd()),
+        };
+        let mut params = match delegation::child_params_with_options(
+            &spawn.snapshot,
+            spawn.harness,
+            &spawn.native_model,
+            &spawn_options,
+        ) {
+            Ok(params) => params,
+            Err(error) => {
+                self.finish_agent_call(&call, Err(error.to_string()));
+                return;
+            }
+        };
+        if let Some(acp) = self.acp_backend(spawn.target) {
+            params["modelProvider"] = json!(acp.agent.provider_id);
+        }
+        let expected = match delegation::expected_child_permissions(&spawn.snapshot, &spawn_options)
+        {
+            Ok(expected) => expected,
+            Err(error) => {
+                self.finish_agent_call(&call, Err(error.to_string()));
+                return;
+            }
+        };
+        let parent_expected = match delegation::permissions(&spawn.snapshot) {
+            Ok(parent_expected) => parent_expected,
+            Err(error) => {
+                self.finish_agent_call(&call, Err(error.to_string()));
+                return;
+            }
+        };
+        let agent = Agent {
+            id: String::new(),
+            parent: pending.parent.clone(),
+            root: self.agents.registry.root(&pending.parent).to_owned(),
+            harness: spawn.harness,
+            name: spawn.agent_name,
+            depth: self
+                .agents
+                .registry
+                .agents
+                .get(&pending.parent)
+                .map_or(1, |agent| agent.depth + 1),
+            thread: json!({}),
+            turn_id: None,
+            status: "starting".into(),
+            report: None,
+            queued: vec![],
+            spawn_parent_turn: pending.parent_turn.clone(),
+            spawn_item: json!({}),
+            owner_pid: self.owner_pid,
+            archived: false,
+            notify_parent: spawn.notify_parent,
+            idempotency_key: spawn.idempotency_key,
+            spawn_accepted: false,
+            worktree,
+        };
+        let mut message = json!({"method":"thread/start","params":params});
+        let scope = match self.prepare_agent_tools(spawn.target, &mut message) {
+            Ok(scope) => scope,
+            Err(error) => {
+                self.finish_agent_call(&call, Err(error.to_string()));
+                return;
+            }
+        };
+        self.prepare_cua_tools(spawn.target, &mut message);
+        self.agent_request(
+            spawn.target,
+            "thread/start",
+            message["params"].clone(),
+            Step::Started {
+                call,
+                agent: Box::new(agent),
+                scope,
+                expected,
+                parent_expected,
+            },
+        );
+    }
+
+    fn finish_capabilities(
+        &mut self,
+        call: &str,
+        collected: Vec<(Harness, Side, Value)>,
+        errors: Vec<Value>,
+    ) {
+        let Some(pending) = self.agents.pending.get(call) else {
+            return;
+        };
+        let parent = pending.parent.clone();
+        let query = pending.arguments["query"]
+            .as_str()
+            .map(str::to_ascii_lowercase);
+        let pool = self.current_pool_pressure();
+        let now = std::time::Instant::now();
+        let mut by_harness: BTreeMap<PacingHarness, Vec<Value>> = BTreeMap::new();
+        for (harness, queried_side, catalog) in collected {
+            let acp = self.acp_backend(queried_side);
+            let models = catalog["data"].as_array().cloned().unwrap_or_default();
+            let entry = by_harness.entry(harness.into()).or_default();
+            for model in models {
+                if queried_side != Side::Codex && !self.selectable_model(queried_side, &model) {
+                    continue;
+                }
+                let raw_id = model["id"]
+                    .as_str()
+                    .or_else(|| model["model"].as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                if raw_id.is_empty() {
+                    continue;
+                }
+                // Match Desktop's exact qualified ACP model format so callers
+                // can pass advertised IDs straight into `spawn_agent`.
+                let id = if let Some(acp) = acp
+                    && acp.uses_qualified_models()
+                {
+                    format!("acp:{}/{raw_id}", acp.agent.provider_id)
+                } else {
+                    raw_id
+                };
+                let display_name = model["displayName"].as_str().unwrap_or(&id).to_owned();
+                let provider = acp
+                    .map(|agent| agent.agent.provider_id.clone())
+                    .or_else(|| model["provider"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| match harness {
+                        Harness::Codex => self.codex_provider.clone(),
+                        Harness::Claude => CLAUDE_PROVIDER.into(),
+                        Harness::Acp => "acp".into(),
+                    });
+                if let Some(q) = &query
+                    && !id.to_ascii_lowercase().contains(q)
+                    && !display_name.to_ascii_lowercase().contains(q)
+                    && !provider.to_ascii_lowercase().contains(q)
+                {
+                    continue;
+                }
+                // Filter out `"none"` which `spawn_agent` rejects; expose only
+                // valid selectable reasoning efforts.
+                let efforts: Vec<String> = model["supportedReasoningEfforts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e["reasoningEffort"].as_str())
+                    .filter(|e| *e != "none")
+                    .map(str::to_owned)
+                    .collect();
+                let default_effort = model["defaultReasoningEffort"]
+                    .as_str()
+                    .filter(|e| *e != "none");
+                entry.push(json!({
+                    "id": id,
+                    "display_name": display_name,
+                    "provider": provider,
+                    "reasoning_efforts": efforts,
+                    "default_effort": default_effort,
+                }));
+            }
+        }
+        let mut harnesses = Vec::new();
+        for (pacing_harness, name, sandboxes, approvals) in [
+            (
+                PacingHarness::Codex,
+                "codex",
+                json!(["read-only", "workspace-write", "danger-full-access"]),
+                json!(["on-request", "never"]),
+            ),
+            (
+                PacingHarness::Claude,
+                "claude",
+                json!(["workspace-write", "danger-full-access"]),
+                json!(["on-request", "never"]),
+            ),
+            (
+                PacingHarness::Acp,
+                "acp",
+                json!(["danger-full-access"]),
+                json!(["on-request", "never"]),
+            ),
+        ] {
+            let Some(models) = by_harness.remove(&pacing_harness) else {
+                continue;
+            };
+            let (available, pacing) = self.agents.shared.pacing_status(pacing_harness, &pool, now);
+            harnesses.push(json!({
+                "harness": name,
+                "available": available,
+                "supported_sandboxes": sandboxes,
+                "supported_approval_policies": approvals,
+                "supports_worktree": true,
+                "supports_notify_parent": true,
+                "pacing": pacing,
+                "models": models,
+            }));
+        }
+        let caller_ceiling = self
+            .agents
+            .snapshots
+            .get(&parent)
+            .filter(|_| !self.agents.stale_snapshots.contains(&parent))
+            .map(|snap| {
+                let sandbox = match snap["sandbox"]["type"].as_str() {
+                    Some("readOnly") => json!("read-only"),
+                    Some("workspaceWrite") => json!("workspace-write"),
+                    Some("dangerFullAccess") => json!("danger-full-access"),
+                    other => json!(other),
+                };
+                json!({
+                    "sandbox": sandbox,
+                    "approval_policy": snap["approvalPolicy"],
+                })
+            });
+        // Surface any self-hosted local provider (e.g. MLX) models explicitly
+        // as non-delegatable picker models so discovery matches the UI cleanly.
+        let non_delegatable_local_models: Vec<Value> = self
+            .local_provider
+            .as_ref()
+            .map(|lp| {
+                lp.config
+                    .models
+                    .iter()
+                    .filter(|m| self.local_provider_model(&m.id))
+                    .map(|m| {
+                        json!({
+                            "id": m.id,
+                            "provider": crate::local_provider::PROVIDER,
+                            "delegatable": false,
+                            "reason": "Self-hosted local provider models are available in top-level chats only"
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut payload = json!({
+            "caller_ceiling": caller_ceiling,
+            "harnesses": harnesses,
+        });
+        if !non_delegatable_local_models.is_empty() {
+            payload["non_delegatable_local_models"] = json!(non_delegatable_local_models);
+        }
+        if !errors.is_empty() {
+            payload["provider_errors"] = json!(errors);
+        }
+        self.finish_agent_call(call, Ok(payload));
     }
 
     fn emit_agent_spawn(&mut self, id: &str) {
@@ -1147,17 +2092,54 @@ impl Router {
         if let Err(error) = self.agents.registry.save(&snapshot) {
             note!("Cannot persist delegation state: {error:#}");
         }
-        let waits: Vec<String> = self
-            .agents
-            .pending
-            .iter()
-            .filter(|(_, call)| call.name == "wait_agent" && call.arguments["agent_id"] == id)
-            .map(|(id, _)| id.clone())
-            .collect();
         if !snapshot.running() {
-            for wait in waits {
-                self.finish_agent_call(&wait, Ok(snapshot.state()));
+            self.agents.shared.release_launch(&snapshot.id);
+            self.agents.in_flight_followups.remove(&snapshot.id);
+            // Clear pending requests BEFORE constructing terminal waiter states
+            // so terminal `wait_agent` replies never carry stale pending requests.
+            self.agents.mailbox.clear_thread_requests(&snapshot.id);
+            let now = std::time::Instant::now();
+            match snapshot.status.as_str() {
+                "completed" => self
+                    .agents
+                    .shared
+                    .record_success(snapshot.harness.into(), now),
+                "errored" => {
+                    if let Some(err) = snapshot.report.as_deref() {
+                        self.agents
+                            .shared
+                            .record_error(snapshot.harness.into(), err, now);
+                    }
+                }
+                _ => {}
             }
+            let waits: Vec<(String, String)> = self
+                .agents
+                .pending
+                .iter()
+                .filter(|(_, call)| call.name == "wait_agent" && call.arguments["agent_id"] == id)
+                .map(|(call_id, call)| (call_id.clone(), call.parent.clone()))
+                .collect();
+            let has_parent_waiter = waits.iter().any(|(_, caller)| caller == &snapshot.parent);
+            let parent_active = self.agents.active.contains_key(&snapshot.parent);
+            let state = self.agent_state(&snapshot);
+            for (wait, _) in waits {
+                self.finish_agent_call(&wait, Ok(state.clone()));
+            }
+            let dispatch = self.agents.mailbox.on_child_terminal(
+                ChildSummary {
+                    id: &snapshot.id,
+                    parent: &snapshot.parent,
+                    name: &snapshot.name,
+                    status: &snapshot.status,
+                    turn_id: snapshot.turn_id.as_deref(),
+                    notify_parent: snapshot.notify_parent,
+                },
+                parent_active,
+                has_parent_waiter,
+                now,
+            );
+            self.dispatch_wake(dispatch);
         }
     }
 
@@ -1199,6 +2181,7 @@ impl Router {
             }
             Some("turn/started") => {
                 if let Some(turn) = p["turn"]["id"].as_str() {
+                    self.agents.mailbox.on_thread_turn_started(thread, turn);
                     self.agents.active.insert(thread.into(), turn.into());
                     match p["turn"]["rootTurnId"].as_str() {
                         Some(root) => self.agents.roots.insert(thread.into(), root.into()),
@@ -1220,6 +2203,7 @@ impl Router {
                     if let Some(agent) = self.agents.registry.agents.get_mut(thread) {
                         agent.turn_id = Some(turn.into());
                         agent.status = "running".into();
+                        agent.spawn_accepted = true;
                     }
                     if let Some(agent) = self.agents.registry.agents.get(thread) {
                         let _ = self.agents.registry.save(agent);
@@ -1228,37 +2212,56 @@ impl Router {
             }
             Some("turn/completed") => {
                 self.agents.shutting_down.remove(thread);
-                if self
-                    .agents
-                    .active
-                    .get(thread)
-                    .is_some_and(|turn| p["turn"]["id"] == *turn)
-                {
+                let turn_id = p["turn"]["id"].as_str();
+                let turn_status = p["turn"]["status"].as_str().unwrap_or("errored");
+                let active_matches = match (self.agents.active.get(thread), turn_id) {
+                    (Some(active_turn), Some(completed_id)) => active_turn == completed_id,
+                    (None, _) => true,
+                    (Some(_), None) => true,
+                };
+                if active_matches && self.agents.active.contains_key(thread) {
                     self.agents.active.remove(thread);
                     self.agents.remote_turns.remove(thread);
                     self.agents.roots.remove(thread);
                 }
-                if self.agents.registry.agents.contains_key(thread) {
-                    let status = match p["turn"]["status"].as_str() {
-                        Some("completed") => "completed",
-                        Some("interrupted") => "interrupted",
-                        _ => "errored",
+                if let Some(agent) = self.agents.registry.agents.get(thread) {
+                    let agent_turn_matches = match (agent.turn_id.as_deref(), turn_id) {
+                        (Some(current), Some(completed_id)) => current == completed_id,
+                        _ => true,
                     };
-                    let text: Vec<&str> = p["turn"]["items"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|item| item["type"] == "agentMessage")
-                        .filter_map(|item| item["text"].as_str())
-                        .collect();
-                    let report = if status == "errored" {
-                        p["turn"]["error"]["message"].as_str().map(str::to_owned)
-                    } else {
-                        Some(text.join("\n\n"))
-                    };
-                    self.mark_agent(thread, status, report);
+                    if agent_turn_matches {
+                        let status = match p["turn"]["status"].as_str() {
+                            Some("completed") => "completed",
+                            Some("interrupted") => "interrupted",
+                            _ => "errored",
+                        };
+                        let text: Vec<&str> = p["turn"]["items"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|item| item["type"] == "agentMessage")
+                            .filter_map(|item| item["text"].as_str())
+                            .collect();
+                        let report = if status == "errored" {
+                            p["turn"]["error"]["message"].as_str().map(str::to_owned)
+                        } else {
+                            Some(text.join("\n\n"))
+                        };
+                        self.mark_agent(thread, status, report);
+                    }
                 }
-                self.cancel_parent_calls(thread);
+                // Gate parent-turn cleanup and wake flushing on matching active
+                // turn ID so a stale late completion cannot cancel a newer turn.
+                if active_matches {
+                    self.cancel_parent_calls(thread);
+                    let dispatch = self.agents.mailbox.on_parent_turn_completed(
+                        thread,
+                        turn_id,
+                        turn_status,
+                        std::time::Instant::now(),
+                    );
+                    self.dispatch_wake(dispatch);
+                }
             }
             Some("thread/started") => {
                 if let Some(agent) = self.agents.registry.agents.get_mut(thread) {
@@ -1475,16 +2478,25 @@ impl Router {
     }
 
     pub(super) fn interrupt_descendants(&mut self, parent: &str) {
-        let children: Vec<String> = self
+        self.agents.mailbox.on_parent_interrupted(parent);
+        // Suppress and advance the generation for EVERY descendant in the
+        // subtree (including idle intermediate parents like B in A -> B -> C),
+        // so late interrupted completions from grandchildren can never restart
+        // an idle intermediate agent after the root was stopped.
+        let descendants: Vec<(String, bool)> = self
             .agents
             .registry
             .agents
             .values()
-            .filter(|agent| self.agents.registry.related(agent, parent, true) && agent.running())
-            .map(|agent| agent.id.clone())
+            .filter(|agent| self.agents.registry.related(agent, parent, true))
+            .map(|agent| (agent.id.clone(), agent.running()))
             .collect();
-        for child in children {
-            self.interrupt_agent_native(&child);
+        for (descendant, running) in descendants {
+            self.agents.mailbox.on_parent_interrupted(&descendant);
+            self.cancel_parent_calls(&descendant);
+            if running {
+                self.interrupt_agent_native(&descendant);
+            }
         }
         self.cancel_parent_calls(parent);
     }
@@ -1517,13 +2529,47 @@ impl Router {
                 Err("Delegation calls require an active parent turn".into()),
             );
         }
+        // Expire/prune coalesced idempotent waiters independently of the leader.
+        let mut expired_waiters = Vec::new();
+        for waiters in self.agents.idempotent_waiters.values_mut() {
+            let mut idx = 0;
+            while idx < waiters.len() {
+                let closed =
+                    matches!(&waiters[idx].reply, Reply::Mcp { sender, .. } if sender.is_closed());
+                if waiters[idx].deadline <= now || closed {
+                    let removed = waiters.remove(idx);
+                    if !closed {
+                        expired_waiters.push(removed.reply);
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        self.agents.idempotent_waiters.retain(|_, v| !v.is_empty());
+        for reply in expired_waiters {
+            self.agent_reply(
+                reply,
+                Err("Delegation idempotent wait timed out; retry with the same key".into()),
+            );
+        }
         let expired: Vec<String> = self
             .agents
             .pending
             .iter()
             .filter(|(_, call)| {
-                call.deadline <= Instant::now()
-                    || matches!(&call.reply,Reply::Mcp{sender,..} if sender.is_closed())
+                let closed = matches!(&call.reply, Reply::Mcp { sender, .. } if sender.is_closed());
+                // Do not abort an in-flight idempotent spawn on leader disconnect
+                // if coalesced waiters are still actively waiting for it.
+                let has_live_waiters = call.name == "spawn_agent"
+                    && call.arguments["idempotency_key"]
+                        .as_str()
+                        .is_some_and(|key| {
+                            self.agents
+                                .idempotent_waiters
+                                .contains_key(&(call.parent.clone(), key.to_owned()))
+                        });
+                call.deadline <= now || (closed && !has_live_waiters)
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -1535,9 +2581,33 @@ impl Router {
                     .registry
                     .agents
                     .get(call.arguments["agent_id"].as_str().unwrap_or(""))
-                    .map(Agent::state)
+                    .map(|agent| self.agent_state(agent))
                     .ok_or_else(|| "Unknown delegated agent".into());
                 self.finish_agent_call(&id, result);
+            } else if call.name == "list_capabilities" {
+                let partial = self.agents.pending.get_mut(&id).and_then(|pending| {
+                    match std::mem::replace(&mut pending.phase, CallPhase::Simple) {
+                        CallPhase::Capabilities {
+                            remaining,
+                            collected,
+                            mut errors,
+                        } => {
+                            for timed_out in remaining {
+                                errors.push(json!({
+                                    "service": timed_out.service(),
+                                    "error": "Timed out fetching model catalog",
+                                }));
+                            }
+                            Some((collected, errors))
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some((collected, errors)) = partial {
+                    self.finish_capabilities(&id, collected, errors);
+                } else {
+                    self.finish_agent_call(&id, Err("Capability discovery timed out".into()));
+                }
             } else {
                 if let Some(child) = call.child.clone() {
                     self.interrupt_agent_native(&child);
@@ -1547,6 +2617,17 @@ impl Router {
                     Err("Delegation request timed out; native mutations are not replayed".into()),
                 );
             }
+        }
+        // Expire unaccepted wakes and flush retryable wakes for idle parents.
+        let active = &self.agents.active;
+        let dispatches = self
+            .agents
+            .mailbox
+            .tick(std::time::Instant::now(), |parent| {
+                active.contains_key(parent)
+            });
+        for dispatch in dispatches {
+            self.dispatch_wake(Some(dispatch));
         }
     }
 
@@ -1584,6 +2665,7 @@ impl Router {
     }
 
     pub(super) fn stop_agents(&mut self) {
+        self.agents.mailbox.enter_shutdown();
         let running: Vec<String> = self
             .agents
             .owned
@@ -1609,19 +2691,64 @@ impl Router {
 
     pub(super) fn agent_thread_deleted(&mut self, thread: &str) {
         self.agent_thread_unloaded(thread);
+        self.agents.mailbox.on_thread_removed(thread);
+        self.agents.shared.release_launch(thread);
+        self.agents.shared.forget_idempotency_for_agent(thread);
+        self.agents.in_flight_followups.remove(thread);
         self.agents.remote_turns.remove(thread);
         self.agents.snapshots.remove(thread);
         self.agents.stale_snapshots.remove(thread);
         // Shared listings would otherwise keep showing a deleted delegate.
-        if self
-            .agents
-            .registry
-            .agents
-            .get(thread)
-            .is_some_and(|agent| !agent.running())
-            && let Err(error) = self.agents.registry.remove(thread)
+        if let Some(agent) = self.agents.registry.agents.get(thread).cloned()
+            && !agent.running()
         {
-            note!("Cannot forget deleted agent {thread}: {error:#}");
+            if let Some(worktree) = agent.worktree.clone() {
+                if self
+                    .agents
+                    .registry
+                    .has_worktree_consumer(thread, &worktree.path)
+                {
+                    self.agents.shared.unregister_worktree_consumer(thread);
+                    note!(
+                        "Preserving worktree {} for deleted agent {thread}: still referenced by descendant agents",
+                        worktree.path.display()
+                    );
+                } else if let Some(cleanup_guard) = self
+                    .agents
+                    .shared
+                    .try_claim_worktree_cleanup(&worktree.path, thread)
+                {
+                    let thread_id = thread.to_owned();
+                    tokio::spawn(async move {
+                        let _cleanup_guard = cleanup_guard;
+                        match crate::worktree::remove_worktree_if_clean_async(worktree.clone())
+                            .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => note!(
+                                "Preserving worktree {} for deleted agent {thread_id}: uncommitted changes or new commits detected",
+                                worktree.path.display()
+                            ),
+                            Err(error) => note!(
+                                "Cannot remove deleted agent worktree {thread_id} ({}): {error:#}",
+                                worktree.path.display()
+                            ),
+                        }
+                    });
+                } else {
+                    note!(
+                        "Preserving worktree {} for deleted agent {thread}: referenced in another connection or cleanup already in progress",
+                        worktree.path.display()
+                    );
+                }
+            } else {
+                self.agents.shared.unregister_worktree_consumer(thread);
+            }
+            if let Err(error) = self.agents.registry.remove(thread) {
+                note!("Cannot forget deleted agent {thread}: {error:#}");
+            }
+        } else {
+            self.agents.shared.unregister_worktree_consumer(thread);
         }
     }
 
@@ -1985,6 +3112,10 @@ mod tests {
                 spawn_item: json!({}),
                 owner_pid: std::process::id(),
                 archived: false,
+                notify_parent: true,
+                idempotency_key: None,
+                spawn_accepted: true,
+                worktree: None,
             };
             router.agents.registry.save(&agent).unwrap();
             router.agents.registry.agents.insert(id.clone(), agent);

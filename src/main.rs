@@ -786,13 +786,21 @@ async fn serve(path: &Path) -> Result<()> {
     let shutdown = CancellationToken::new();
     let mut desktop_tasks = tokio::task::JoinSet::<Result<()>>::new();
     #[cfg(unix)]
+    let (pool_pressure_tx, pool_pressure_rx) = tokio::sync::watch::channel(
+        claude_codex_server::orchestrator::PoolPressureSnapshot::default(),
+    );
+    #[cfg(unix)]
     let desktop_config = load_config(path)?
         .proxy
         .codex_app_server
         .filter(|config| !config.paused);
     #[cfg(unix)]
     if let Some(desktop) = desktop_config.clone() {
-        desktop_tasks.spawn(desktop_service::serve(desktop, shutdown.child_token()));
+        desktop_tasks.spawn(desktop_service::serve(
+            desktop,
+            Some(pool_pressure_rx),
+            shutdown.child_token(),
+        ));
     }
     let relay = async {
         #[cfg(unix)]
@@ -802,7 +810,21 @@ async fn serve(path: &Path) -> Result<()> {
                 result = desktop_service::wait_ready(config) => result?,
             }
         }
-        while serve_once(path, &shutdown).await? {}
+        #[cfg(unix)]
+        let pressure_tx = desktop_config.as_ref().map(|_| &pool_pressure_tx);
+        while serve_once(
+            path,
+            &shutdown,
+            #[cfg(unix)]
+            pressure_tx,
+        )
+        .await?
+        {
+            #[cfg(unix)]
+            if let Some(tx) = pressure_tx {
+                let _ = tx.send(claude_codex_server::orchestrator::PoolPressureSnapshot::default());
+            }
+        }
         Ok(())
     };
     tokio::pin!(relay);
@@ -828,7 +850,116 @@ async fn serve(path: &Path) -> Result<()> {
     result
 }
 
-async fn serve_once(path: &Path, shutdown: &CancellationToken) -> Result<bool> {
+#[cfg(unix)]
+fn build_pool_pressure(
+    config: &comradex::config::Config,
+    account_states: &std::collections::BTreeMap<String, comradex::routing::AccountRoutingStatus>,
+) -> claude_codex_server::orchestrator::PoolPressureSnapshot {
+    let mut pressure = claude_codex_server::orchestrator::PoolPressureSnapshot::default();
+    let fill_bucket = |bucket: &mut claude_codex_server::orchestrator::HarnessPoolHealth,
+                       pool_name: &str,
+                       want_claude: bool| {
+        let Some(pool) = config.pools.get(pool_name) else {
+            return;
+        };
+        let mut seen = std::collections::HashSet::new();
+        for account_id in &pool.members {
+            if !seen.insert(account_id.as_str()) {
+                continue;
+            }
+            let Some(account) = config.accounts.get(account_id) else {
+                continue;
+            };
+            if account.is_claude() != want_claude {
+                continue;
+            }
+            bucket.total_accounts += 1;
+            if let Some(status) = account_states.get(account_id) {
+                let backed_off = status.capacity_backoff_until_unix.is_some();
+                if status.available {
+                    bucket.available_accounts += 1;
+                    if !backed_off {
+                        bucket.fresh_available_accounts += 1;
+                    }
+                }
+                if backed_off {
+                    bucket.backoff_accounts += 1;
+                }
+                if status
+                    .unavailable_reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("quota") || reason.contains("limit"))
+                {
+                    bucket.quota_limited_accounts += 1;
+                }
+                bucket.inflight_requests = bucket.inflight_requests.saturating_add(status.inflight);
+            } else {
+                bucket.available_accounts += 1;
+                bucket.fresh_available_accounts += 1;
+            }
+        }
+    };
+
+    // For Codex, prefer the explicit Desktop listener pool when configured;
+    // otherwise only attach when a single unambiguous Codex listener pool exists
+    // so unrelated listeners never cross-throttle each other.
+    if let Some(desktop) = &config.proxy.desktop {
+        fill_bucket(&mut pressure.codex, &desktop.pool, false);
+    } else {
+        let codex_pools: std::collections::BTreeSet<&str> = config
+            .listeners
+            .values()
+            .filter(|listener| {
+                config.pools.get(&listener.pool).is_some_and(|pool| {
+                    pool.members.iter().any(|id| {
+                        config
+                            .accounts
+                            .get(id)
+                            .is_some_and(|account| !account.is_claude())
+                    })
+                })
+            })
+            .map(|listener| listener.pool.as_str())
+            .collect();
+        if codex_pools.len() == 1
+            && let Some(pool_name) = codex_pools.into_iter().next()
+        {
+            fill_bucket(&mut pressure.codex, pool_name, false);
+        }
+    }
+
+    // For Claude, attach only when a single unambiguous Claude listener pool exists.
+    let claude_pools: std::collections::BTreeSet<&str> = config
+        .listeners
+        .values()
+        .filter(|listener| {
+            config.pools.get(&listener.pool).is_some_and(|pool| {
+                pool.members.iter().any(|id| {
+                    config
+                        .accounts
+                        .get(id)
+                        .is_some_and(|account| account.is_claude())
+                })
+            })
+        })
+        .map(|listener| listener.pool.as_str())
+        .collect();
+    if claude_pools.len() == 1
+        && let Some(pool_name) = claude_pools.into_iter().next()
+    {
+        fill_bucket(&mut pressure.claude, pool_name, true);
+    }
+
+    pressure
+}
+
+async fn serve_once(
+    path: &Path,
+    shutdown: &CancellationToken,
+    #[cfg(unix)] pool_pressure_tx: Option<
+        &tokio::sync::watch::Sender<claude_codex_server::orchestrator::PoolPressureSnapshot>,
+    >,
+) -> Result<bool> {
     let startup = std::time::Instant::now();
     info!(
         pid = std::process::id(),
@@ -919,6 +1050,28 @@ async fn serve_once(path: &Path, shutdown: &CancellationToken) -> Result<bool> {
             .run_usage_refresh(usage_refresh_requested)
             .await;
     });
+    #[cfg(unix)]
+    let pool_pressure_background = pool_pressure_tx.map(|tx| {
+        let pressure_config = config.clone();
+        let pressure_router = router.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                interval.tick().await;
+                let states = pressure_router.lightweight_account_states().await;
+                let pressure = build_pool_pressure(&pressure_config, &states);
+                let _ = tx.send_if_modified(|current| {
+                    if *current == pressure {
+                        false
+                    } else {
+                        *current = pressure;
+                        true
+                    }
+                });
+            }
+        })
+    });
     let mut reload_requested = false;
     let listener_error = tokio::select! {
         _ = shutdown.cancelled() => None,
@@ -953,6 +1106,11 @@ async fn serve_once(path: &Path, shutdown: &CancellationToken) -> Result<bool> {
     let _ = refresh_background.await;
     usage_refresh_background.abort();
     let _ = usage_refresh_background.await;
+    #[cfg(unix)]
+    if let Some(task) = pool_pressure_background {
+        task.abort();
+        let _ = task.await;
+    }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     app.shutdown_connections().await;

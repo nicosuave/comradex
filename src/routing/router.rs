@@ -911,6 +911,21 @@ impl Router {
         (preferred.get(pool).cloned(), preserved.get(pool).cloned())
     }
 
+    /// In-memory-only account routing status snapshot with zero filesystem I/O,
+    /// reconciling elapsed retry/quota deadlines in memory.
+    pub async fn lightweight_account_states(&self) -> BTreeMap<String, AccountRoutingStatus> {
+        let now = Instant::now();
+        let wall_now = Utc::now();
+        let mut accounts = self.accounts.lock().await;
+        for runtime in accounts.values_mut() {
+            reconcile_runtime(runtime, now, wall_now);
+        }
+        accounts
+            .iter()
+            .map(|(name, runtime)| (name.clone(), account_routing_status(runtime, now, wall_now)))
+            .collect()
+    }
+
     pub async fn routing_snapshot(&self) -> RoutingSnapshot {
         let now = Instant::now();
         let wall_now = Utc::now();

@@ -1,5 +1,10 @@
 //! Shared, parent-scoped MCP delegation. Execution stays in the native harnesses.
-use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
@@ -9,6 +14,11 @@ use tokio::{io::AsyncWriteExt, sync::mpsc};
 use tokio_util::{
     codec::{FramedRead, LinesCodec},
     sync::CancellationToken,
+};
+
+use crate::{
+    orchestrator::{PacingHarness, PendingRequest},
+    worktree::WorktreeRecord,
 };
 
 pub const NAMESPACE: &str = "comradex_agents";
@@ -27,6 +37,28 @@ pub enum Harness {
     Acp,
 }
 
+impl From<Harness> for PacingHarness {
+    fn from(harness: Harness) -> Self {
+        match harness {
+            Harness::Codex => Self::Codex,
+            Harness::Claude => Self::Claude,
+            Harness::Acp => Self::Acp,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SpawnOptions<'a> {
+    pub effort: Option<&'a str>,
+    pub sandbox: Option<&'a str>,
+    pub approval_policy: Option<&'a str>,
+    pub cwd_override: Option<&'a Path>,
+}
+
+fn default_notify_parent() -> bool {
+    true
+}
+
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({"name":name,"description":description,"inputSchema":{
         "type":"object","properties":properties,"required":required,"additionalProperties":false}})
@@ -38,23 +70,46 @@ pub fn catalog() -> Vec<Value> {
     let target = json!({"type":"string","minLength":1});
     vec![
         tool(
+            "list_capabilities",
+            "List available delegation harnesses, advertised models, reasoning efforts, supported narrowing modes, and current launch pacing headroom. Optionally filter by harness or query.",
+            json!({
+                "harness":{"type":"string","enum":["codex","claude","acp"]},
+                "query":{"type":"string","minLength":1,"maxLength":120}
+            }),
+            &[],
+        ),
+        tool(
             "spawn_agent",
-            "Start a visible child agent in Codex, Claude or the configured ACP provider. ACP requires an advertised model and a full-access parent. Supply a self-contained task briefing. Workspace and native approvals are inherited. Returns agent_id immediately; use wait_agent for the result.",
-            json!({"harness":{"type":"string","enum":["codex","claude","acp"]},"model":target,"message":text,
+            "Start a visible child agent in Codex, Claude or the configured ACP provider. ACP requires an advertised model and a full-access parent. Supply a self-contained task briefing. Workspace and native approvals are inherited by default and may be explicitly narrowed (never escalated). Optional isolation='worktree' creates an isolated git worktree, idempotency_key deduplicates retries, and notify_parent (default true) wakes the parent automatically when the child finishes or blocks on input if you end your turn instead of polling wait_agent.",
+            json!({
+                "harness":{"type":"string","enum":["codex","claude","acp"]},
+                "model":target,
+                "message":text,
                 "name":{"type":"string","minLength":1,"maxLength":120},
                 "effort":{"type":"string","enum":["low","medium","high","xhigh","max","ultra","persistent"],
-                    "description":"Use an effort advertised by the selected model. Persistent is available on supported Codex models for long-running tasks."}}),
+                    "description":"Use an effort advertised by the selected model. Persistent is available on supported Codex models for long-running tasks."},
+                "sandbox":{"type":"string","enum":["read-only","workspace-write","danger-full-access"],
+                    "description":"Optional narrower sandbox mode (must be <= parent's effective sandbox; never escalates)."},
+                "approval_policy":{"type":"string","enum":["on-request","never"],
+                    "description":"Optional narrower approval policy (e.g. on-request from a never parent; never escalates)."},
+                "isolation":{"type":"string","enum":["inherit","worktree"],
+                    "description":"Use 'worktree' to run the child in its own detached git worktree at HEAD so parallel coding agents do not collide."},
+                "idempotency_key":{"type":"string","minLength":1,"maxLength":128,
+                    "description":"Optional deduplication key scoped to this parent thread; retries return the existing child instead of spawning a duplicate."},
+                "notify_parent":{"type":"boolean",
+                    "description":"When true (default), automatically wake the parent thread if the child finishes or blocks on approval/input while the parent is not actively waiting."}
+            }),
             &["harness", "model", "message"],
         ),
         tool(
             "list_agents",
-            "List this task's delegated agents and their current status and final reports.",
+            "List this task's delegated agents and their current status, pending requests, worktree paths, and final reports.",
             json!({}),
             &[],
         ),
         tool(
             "wait_agent",
-            "Wait for a delegated agent to finish or fail. A timeout returns its current state and does not cancel it. Maximum timeout is 60 seconds.",
+            "Wait for a delegated agent to finish or fail. A timeout returns its current state (including any pending approval/input request) and does not cancel it. Maximum timeout is 60 seconds. Prefer ending your turn and letting notify_parent wake you for long-running work.",
             json!({"agent_id":target,"timeout_ms":{"type":"integer","minimum":0,"maximum":60_000}}),
             &["agent_id"],
         ),
@@ -66,7 +121,7 @@ pub fn catalog() -> Vec<Value> {
         ),
         tool(
             "followup_task",
-            "Start a new task in an idle delegated agent's existing native session. If it is running, steer its current task. Preserves its harness, model and permissions.",
+            "Start a new task in an idle delegated agent's existing native session. If it is running, steer its current task. Preserves its harness, model, worktree, and permissions.",
             json!({"agent_id":target,"message":text}),
             &["agent_id", "message"],
         ),
@@ -84,7 +139,11 @@ pub fn dynamic_spec() -> Value {
 }
 
 pub fn dynamic_spec_for(namespace: &str) -> Value {
-    let tools: Vec<Value> = catalog()
+    dynamic_spec_from(namespace, catalog())
+}
+
+fn dynamic_spec_from(namespace: &str, tools: Vec<Value>) -> Value {
+    let tools: Vec<Value> = tools
         .into_iter()
         .map(|mut t| {
             t["type"] = json!("function");
@@ -92,6 +151,68 @@ pub fn dynamic_spec_for(namespace: &str) -> Value {
         })
         .collect();
     json!({"type":"namespace","name":namespace,"description":"Cross-harness child agents with native workspace permissions.","tools":tools})
+}
+
+/// Frozen literal 6-tool catalog from v0.20.9 (with and without `persistent`
+/// effort, and under both `comradex_agents` and `claudex_agents` namespaces) so
+/// existing persisted Claude and ACP threads migrate seamlessly to the 7-tool
+/// catalog without triggering the reserved-namespace rejection.
+pub fn previous_dynamic_specs() -> Vec<Value> {
+    let text = json!({"type":"string","minLength":1,"maxLength":100_000});
+    let target = json!({"type":"string","minLength":1});
+    let v0209 = |effort: Value| {
+        vec![
+            tool(
+                "spawn_agent",
+                "Start a visible child agent in Codex, Claude or the configured ACP provider. ACP requires an advertised model and a full-access parent. Supply a self-contained task briefing. Workspace and native approvals are inherited. Returns agent_id immediately; use wait_agent for the result.",
+                json!({"harness":{"type":"string","enum":["codex","claude","acp"]},"model":target,"message":text,
+                    "name":{"type":"string","minLength":1,"maxLength":120},
+                    "effort":effort}),
+                &["harness", "model", "message"],
+            ),
+            tool(
+                "list_agents",
+                "List this task's delegated agents and their current status and final reports.",
+                json!({}),
+                &[],
+            ),
+            tool(
+                "wait_agent",
+                "Wait for a delegated agent to finish or fail. A timeout returns its current state and does not cancel it. Maximum timeout is 60 seconds.",
+                json!({"agent_id":target,"timeout_ms":{"type":"integer","minimum":0,"maximum":60_000}}),
+                &["agent_id"],
+            ),
+            tool(
+                "send_message",
+                "Steer a running delegated agent without interrupting it, or queue a message for its next follow-up. Does not start an idle agent.",
+                json!({"agent_id":target,"message":text}),
+                &["agent_id", "message"],
+            ),
+            tool(
+                "followup_task",
+                "Start a new task in an idle delegated agent's existing native session. If it is running, steer its current task. Preserves its harness, model and permissions.",
+                json!({"agent_id":target,"message":text}),
+                &["agent_id", "message"],
+            ),
+            tool(
+                "interrupt_agent",
+                "Interrupt a delegated agent and its running descendants through their native turn controls. Does not delete its thread or edits.",
+                json!({"agent_id":target}),
+                &["agent_id"],
+            ),
+        ]
+    };
+    let with_persistent = json!({"type":"string","enum":["low","medium","high","xhigh","max","ultra","persistent"],
+        "description":"Use an effort advertised by the selected model. Persistent is available on supported Codex models for long-running tasks."});
+    let without_persistent =
+        json!({"type":"string","enum":["low","medium","high","xhigh","max","ultra"]});
+    let mut specs = Vec::new();
+    for ns in [NAMESPACE, LEGACY_NAMESPACE] {
+        specs.push(dynamic_spec_for(ns));
+        specs.push(dynamic_spec_from(ns, v0209(with_persistent.clone())));
+        specs.push(dynamic_spec_from(ns, v0209(without_persistent.clone())));
+    }
+    specs
 }
 
 pub fn validate(name: &str, arguments: &Value) -> Result<()> {
@@ -106,6 +227,110 @@ pub fn validate(name: &str, arguments: &Value) -> Result<()> {
     Ok(())
 }
 
+fn sandbox_rank(sandbox: &Value) -> Option<u8> {
+    match sandbox["type"].as_str() {
+        Some("readOnly") => Some(0),
+        Some("workspaceWrite") => Some(1),
+        Some("dangerFullAccess") => Some(2),
+        _ => None,
+    }
+}
+
+fn requested_sandbox_rank(mode: &str) -> Option<u8> {
+    match mode {
+        "read-only" => Some(0),
+        "workspace-write" => Some(1),
+        "danger-full-access" => Some(2),
+        _ => None,
+    }
+}
+
+fn approval_policy_rank(policy: &Value) -> Option<u8> {
+    match policy.as_str() {
+        Some("on-request") => Some(0),
+        Some("never") => Some(1),
+        _ => None,
+    }
+}
+
+fn resolve_target_policy(parent_policy: &Value, requested: Option<&str>) -> Result<Value> {
+    let Some(requested) = requested else {
+        return Ok(parent_policy.clone());
+    };
+    let req_value = json!(requested);
+    let Some(parent_rank) = approval_policy_rank(parent_policy) else {
+        if *parent_policy == req_value {
+            return Ok(req_value);
+        }
+        bail!("Parent approval policy cannot be overridden by child approval_policy");
+    };
+    let Some(req_rank) = approval_policy_rank(&req_value) else {
+        bail!("Unsupported child approval_policy {requested}");
+    };
+    if req_rank > parent_rank {
+        bail!(
+            "Requested approval_policy '{requested}' is broader than parent approval policy {}",
+            parent_policy
+        );
+    }
+    Ok(req_value)
+}
+
+fn resolve_target_sandbox(
+    parent_sandbox: &Value,
+    requested: Option<&str>,
+    effective_cwd: &str,
+    worktree_isolated: bool,
+) -> Result<Value> {
+    let Some(parent_rank) = sandbox_rank(parent_sandbox) else {
+        bail!("Unsupported parent sandbox policy");
+    };
+    let target_rank = match requested {
+        Some(mode) => {
+            let Some(rank) = requested_sandbox_rank(mode) else {
+                bail!("Unsupported child sandbox mode '{mode}'");
+            };
+            if rank > parent_rank {
+                bail!(
+                    "Requested sandbox '{mode}' is broader than parent sandbox {}",
+                    parent_sandbox["type"].as_str().unwrap_or("unknown")
+                );
+            }
+            rank
+        }
+        None => parent_rank,
+    };
+    match target_rank {
+        0 => Ok(json!({
+            "type": "readOnly",
+            "networkAccess": if parent_rank == 0 {
+                parent_sandbox["networkAccess"].as_bool().unwrap_or(false)
+            } else {
+                false
+            }
+        })),
+        1 => {
+            if parent_rank == 1 {
+                let mut narrowed = parent_sandbox.clone();
+                if worktree_isolated {
+                    narrowed["writableRoots"] = json!([effective_cwd]);
+                }
+                Ok(narrowed)
+            } else {
+                Ok(json!({
+                    "type": "workspaceWrite",
+                    "writableRoots": [effective_cwd],
+                    "networkAccess": false,
+                    "excludeSlashTmp": false,
+                    "excludeTmpdirEnvVar": false
+                }))
+            }
+        }
+        2 => Ok(json!({"type": "dangerFullAccess"})),
+        _ => bail!("Unsupported sandbox rank"),
+    }
+}
+
 /// Translate an effective native snapshot, never guessed defaults or model arguments.
 pub fn child_params(
     snapshot: &Value,
@@ -113,10 +338,36 @@ pub fn child_params(
     model: &str,
     effort: Option<&str>,
 ) -> Result<Value> {
-    let cwd = snapshot["cwd"]
+    child_params_with_options(
+        snapshot,
+        harness,
+        model,
+        &SpawnOptions {
+            effort,
+            ..SpawnOptions::default()
+        },
+    )
+}
+
+/// Translate an effective native snapshot with optional permission narrowing and
+/// isolated worktree cwd override.
+pub fn child_params_with_options(
+    snapshot: &Value,
+    harness: Harness,
+    model: &str,
+    options: &SpawnOptions<'_>,
+) -> Result<Value> {
+    let parent_cwd = snapshot["cwd"]
         .as_str()
         .context("Parent has no effective cwd")?;
-    let policy = snapshot
+    let effective_cwd = match options.cwd_override {
+        Some(path) => path
+            .to_str()
+            .context("Worktree path must be valid UTF-8")?
+            .to_owned(),
+        None => parent_cwd.to_owned(),
+    };
+    let parent_policy = snapshot
         .get("approvalPolicy")
         .filter(|v| !v.is_null())
         .context("Parent has no effective approval policy")?;
@@ -124,7 +375,7 @@ pub fn child_params(
         .get("approvalsReviewer")
         .filter(|v| !v.is_null())
         .context("Parent has no effective approval reviewer")?;
-    let sandbox = snapshot
+    let parent_sandbox = snapshot
         .get("sandbox")
         .filter(|v| v.is_object())
         .context("Parent has no effective sandbox policy")?;
@@ -143,7 +394,14 @@ pub fn child_params(
     {
         bail!("Cross-harness agents require the parent's local execution environment");
     }
-    let mut params = json!({"cwd":cwd,"model":model,"approvalPolicy":policy,"approvalsReviewer":reviewer,
+    let policy = resolve_target_policy(parent_policy, options.approval_policy)?;
+    let sandbox = resolve_target_sandbox(
+        parent_sandbox,
+        options.sandbox,
+        &effective_cwd,
+        options.cwd_override.is_some(),
+    )?;
+    let mut params = json!({"cwd":effective_cwd,"model":model,"approvalPolicy":policy,"approvalsReviewer":reviewer,
         "ephemeral":snapshot["thread"]["ephemeral"].as_bool().unwrap_or(false),
         "projectId":snapshot["thread"]["projectId"],"historyMode":snapshot["thread"]["historyMode"],
         "disabledPluginIds":snapshot["disabledPluginIds"].as_array().cloned().unwrap_or_default(),
@@ -153,19 +411,19 @@ pub fn child_params(
             if harness == Harness::Acp && sandbox["type"] != "dangerFullAccess" {
                 bail!("Local ACP agents require a full-access parent");
             }
-            if ![json!("on-request"), json!("never")].contains(policy) {
-                bail!("{harness:?} cannot reproduce the parent's approval policy");
+            if ![json!("on-request"), json!("never")].contains(&policy) {
+                bail!("{harness:?} cannot reproduce the child's approval policy");
             }
             let native: crate::sandbox::Policy = serde_json::from_value(sandbox.clone())
-                .context("Unsupported parent sandbox policy")?;
+                .context("Unsupported child sandbox policy")?;
             native.validate()?;
             if native.is_read_only() {
                 bail!(
                     "Read-only Claude sessions are limited to standalone ephemeral helpers, not delegated agents"
                 );
             }
-            params["sandboxPolicy"] = sandbox.clone();
-            if let Some(effort) = effort {
+            params["sandboxPolicy"] = sandbox;
+            if let Some(effort) = options.effort {
                 params["effort"] = json!(effort);
             }
         }
@@ -174,7 +432,7 @@ pub fn child_params(
                 Some("dangerFullAccess") => "danger-full-access",
                 Some("workspaceWrite") => "workspace-write",
                 Some("readOnly") => "read-only",
-                _ => bail!("Codex cannot reproduce the parent's sandbox policy"),
+                _ => bail!("Codex cannot reproduce the child's sandbox policy"),
             };
             params["sandbox"] = json!(mode);
             if mode == "workspace-write" {
@@ -186,15 +444,51 @@ pub fn child_params(
             } else if mode == "read-only" && sandbox["networkAccess"] == true {
                 bail!("Read-only network access cannot be inherited by this Codex start contract");
             }
-            if let Some(effort) = effort {
+            if let Some(effort) = options.effort {
                 params["config"]["model_reasoning_effort"] = json!(effort);
             }
-            if let Some(roots) = snapshot.get("runtimeWorkspaceRoots") {
+            if options.cwd_override.is_some() {
+                params["runtimeWorkspaceRoots"] = json!([effective_cwd]);
+            } else if let Some(roots) = snapshot.get("runtimeWorkspaceRoots") {
                 params["runtimeWorkspaceRoots"] = roots.clone();
             }
         }
     }
     Ok(params)
+}
+
+/// Compute the normalized expected permissions for a child spawned from `snapshot`
+/// with `options`, used for fail-closed verification against the backend's
+/// reported effective snapshot before any task is submitted.
+pub fn expected_child_permissions(snapshot: &Value, options: &SpawnOptions<'_>) -> Result<Value> {
+    let mut synthetic = snapshot.clone();
+    let parent_cwd = snapshot["cwd"]
+        .as_str()
+        .context("Parent has no effective cwd")?;
+    let effective_cwd = match options.cwd_override {
+        Some(path) => path
+            .to_str()
+            .context("Worktree path must be valid UTF-8")?
+            .to_owned(),
+        None => parent_cwd.to_owned(),
+    };
+    let parent_policy = snapshot
+        .get("approvalPolicy")
+        .filter(|v| !v.is_null())
+        .context("Parent has no effective approval policy")?;
+    let parent_sandbox = snapshot
+        .get("sandbox")
+        .filter(|v| v.is_object())
+        .context("Parent has no effective sandbox policy")?;
+    synthetic["cwd"] = json!(effective_cwd);
+    synthetic["approvalPolicy"] = resolve_target_policy(parent_policy, options.approval_policy)?;
+    synthetic["sandbox"] = resolve_target_sandbox(
+        parent_sandbox,
+        options.sandbox,
+        synthetic["cwd"].as_str().unwrap(),
+        options.cwd_override.is_some(),
+    )?;
+    permissions(&synthetic)
 }
 
 /// Check the backend's effective result before submitting any child task. A
@@ -211,8 +505,8 @@ pub fn permissions(snapshot: &Value) -> Result<Value> {
     } else {
         reviewer
     };
-    let cwd = std::path::Path::new(snapshot["cwd"].as_str().context("Missing effective cwd")?)
-        .canonicalize()?;
+    let cwd =
+        Path::new(snapshot["cwd"].as_str().context("Missing effective cwd")?).canonicalize()?;
     let sandbox = &snapshot["sandbox"];
     let sandbox = match sandbox["type"].as_str() {
         Some("dangerFullAccess") => json!({"type":"dangerFullAccess"}),
@@ -223,7 +517,7 @@ pub fn permissions(snapshot: &Value) -> Result<Value> {
                 .unwrap_or_default();
             for root in &mut roots {
                 if let Some(path) = root.as_str() {
-                    *root = json!(std::path::Path::new(path).canonicalize()?);
+                    *root = json!(Path::new(path).canonicalize()?);
                 }
             }
             // Both harnesses always grant cwd and omit it from reported roots,
@@ -255,6 +549,118 @@ pub fn permissions(snapshot: &Value) -> Result<Value> {
         "disabledPluginIds":disabled_plugins}))
 }
 
+/// Verify that `child` normalized permissions are no broader than `parent`
+/// normalized permissions (i.e. `child <= parent`). When `worktree_cwd` is
+/// supplied, `child.cwd` must match that canonical worktree path instead of
+/// `parent.cwd`.
+pub fn permissions_within(child: &Value, parent: &Value, worktree_cwd: Option<&Path>) -> bool {
+    if child["approvalsReviewer"] != parent["approvalsReviewer"] {
+        return false;
+    }
+    let expected_cwd = match worktree_cwd {
+        Some(path) => match path.canonicalize() {
+            Ok(canon) => json!(canon),
+            Err(_) => return false,
+        },
+        None => parent["cwd"].clone(),
+    };
+    if child["cwd"] != expected_cwd {
+        return false;
+    }
+    // Child must disable at least every plugin disabled on the parent.
+    let parent_disabled = parent["disabledPluginIds"].as_array();
+    let child_disabled = child["disabledPluginIds"].as_array();
+    if let (Some(p_dis), Some(c_dis)) = (parent_disabled, child_disabled) {
+        if !p_dis.iter().all(|id| c_dis.contains(id)) {
+            return false;
+        }
+    } else if parent_disabled != child_disabled {
+        return false;
+    }
+    // Approval policy: child <= parent.
+    let policy_ok = match (
+        approval_policy_rank(&child["approvalPolicy"]),
+        approval_policy_rank(&parent["approvalPolicy"]),
+    ) {
+        (Some(c), Some(p)) => c <= p,
+        _ => child["approvalPolicy"] == parent["approvalPolicy"],
+    };
+    if !policy_ok {
+        return false;
+    }
+    // Sandbox: child <= parent.
+    let (Some(c_rank), Some(p_rank)) = (
+        sandbox_rank(&child["sandbox"]),
+        sandbox_rank(&parent["sandbox"]),
+    ) else {
+        return false;
+    };
+    if c_rank > p_rank {
+        return false;
+    }
+    match (c_rank, p_rank) {
+        (0, 0) => {
+            let c_net = child["sandbox"]["networkAccess"].as_bool().unwrap_or(false);
+            let p_net = parent["sandbox"]["networkAccess"]
+                .as_bool()
+                .unwrap_or(false);
+            !c_net || p_net
+        }
+        (0, 1) => {
+            let c_net = child["sandbox"]["networkAccess"].as_bool().unwrap_or(false);
+            let p_net = parent["sandbox"]["networkAccess"]
+                .as_bool()
+                .unwrap_or(false);
+            !c_net || p_net
+        }
+        (0, 2) => true,
+        (1, 1) => {
+            let c_net = child["sandbox"]["networkAccess"].as_bool().unwrap_or(false);
+            let p_net = parent["sandbox"]["networkAccess"]
+                .as_bool()
+                .unwrap_or(false);
+            if c_net && !p_net {
+                return false;
+            }
+            let c_tmp = child["sandbox"]["excludeSlashTmp"]
+                .as_bool()
+                .unwrap_or(false);
+            let p_tmp = parent["sandbox"]["excludeSlashTmp"]
+                .as_bool()
+                .unwrap_or(false);
+            if p_tmp && !c_tmp {
+                return false;
+            }
+            let c_tmpdir = child["sandbox"]["excludeTmpdirEnvVar"]
+                .as_bool()
+                .unwrap_or(false);
+            let p_tmpdir = parent["sandbox"]["excludeTmpdirEnvVar"]
+                .as_bool()
+                .unwrap_or(false);
+            if p_tmpdir && !c_tmpdir {
+                return false;
+            }
+            let Some(c_roots) = child["sandbox"]["writableRoots"].as_array() else {
+                return false;
+            };
+            let Some(p_roots) = parent["sandbox"]["writableRoots"].as_array() else {
+                return false;
+            };
+            c_roots
+                .iter()
+                .all(|root| *root == expected_cwd || p_roots.contains(root))
+        }
+        (1, 2) => {
+            let Some(c_roots) = child["sandbox"]["writableRoots"].as_array() else {
+                return false;
+            };
+            c_roots.iter().all(|root| *root == expected_cwd)
+        }
+        (2, 2) => true,
+        _ => false,
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Agent {
     pub id: String,
@@ -272,6 +678,18 @@ pub struct Agent {
     pub spawn_item: Value,
     pub owner_pid: u32,
     pub archived: bool,
+    #[serde(default = "default_notify_parent")]
+    pub notify_parent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// True once the initial `spawn_agent` native turn was accepted. Remains
+    /// true across subsequent `followup_task` cycles (which temporarily clear
+    /// `turn_id` and set `status = "starting"`), so retries of the original
+    /// spawn's `idempotency_key` never lose deduplication.
+    #[serde(default)]
+    pub spawn_accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<WorktreeRecord>,
 }
 
 impl Agent {
@@ -303,8 +721,33 @@ impl Agent {
         format!("{}.{extension}", self.id)
     }
     pub fn state(&self) -> Value {
-        json!({"agent_id":self.id,"parent_thread_id":self.parent,"harness":self.harness,
-            "name":self.name,"status":self.status,"report":self.report})
+        self.state_with_pending(&[])
+    }
+    pub fn state_with_pending(&self, pending: &[&PendingRequest]) -> Value {
+        let mut value = json!({
+            "agent_id": self.id,
+            "parent_thread_id": self.parent,
+            "harness": self.harness,
+            "name": self.name,
+            "status": self.status,
+            "report": self.report,
+            "notify_parent": self.notify_parent,
+        });
+        if let Some(key) = &self.idempotency_key {
+            value["idempotency_key"] = json!(key);
+        }
+        if let Some(worktree) = &self.worktree {
+            value["worktree_path"] = json!(worktree.path);
+            if worktree.cwd() != worktree.path.as_path() {
+                value["worktree_cwd"] = json!(worktree.cwd());
+            }
+        }
+        if let Some(first) = pending.first() {
+            value["pending_request"] = first.to_json();
+            value["pending_requests"] =
+                json!(pending.iter().map(|req| req.to_json()).collect::<Vec<_>>());
+        }
+        value
     }
     pub fn running(&self) -> bool {
         matches!(
@@ -332,6 +775,70 @@ pub struct Registry {
 }
 
 impl Registry {
+    pub fn worktrees_dir(&self) -> PathBuf {
+        match &self.directory {
+            Some(dir) => dir.join("worktrees"),
+            None => std::env::temp_dir().join("comradex-worktrees"),
+        }
+    }
+    pub fn find_by_idempotency(&self, parent: &str, key: &str) -> Option<&Agent> {
+        self.agents.values().find(|agent| {
+            agent.parent == parent
+                && agent.idempotency_key.as_deref() == Some(key)
+                // Deduplicate against an agent whose initial native turn was
+                // accepted (survives follow-up `starting` transitions, while
+                // never matching unstarted or recovered-without-turn entries).
+                && (agent.spawn_accepted || agent.turn_id.is_some() || agent.status == "completed")
+        })
+    }
+    /// Load a single persisted agent record from disk if not yet present in
+    /// this connection's in-memory snapshot (e.g. created on another hosted
+    /// connection).
+    pub fn reload_agent(&mut self, id: &str) -> Option<Agent> {
+        if let Some(existing) = self.agents.get(id) {
+            return Some(existing.clone());
+        }
+        let directory = self.directory.as_ref()?;
+        if uuid::Uuid::parse_str(id).is_err() {
+            return None;
+        }
+        for ext in ["json", "acp"] {
+            let path = directory.join(format!("{id}.{ext}"));
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(mut agent) = serde_json::from_slice::<Agent>(&bytes) else {
+                continue;
+            };
+            if agent.id != id {
+                continue;
+            }
+            agent.check_acp_report();
+            self.agents.insert(agent.id.clone(), agent.clone());
+            return Some(agent);
+        }
+        None
+    }
+    pub fn has_worktree_consumer(&self, exclude_id: &str, worktree_root: &Path) -> bool {
+        self.agents.values().any(|other| {
+            if other.id == exclude_id {
+                return false;
+            }
+            if other
+                .worktree
+                .as_ref()
+                .is_some_and(|wt| wt.path == worktree_root)
+            {
+                return true;
+            }
+            other.thread["cwd"].as_str().is_some_and(|cwd| {
+                let cwd_path = Path::new(cwd);
+                cwd_path.starts_with(worktree_root)
+                    || std::fs::canonicalize(cwd_path)
+                        .is_ok_and(|canon| canon.starts_with(worktree_root))
+            })
+        })
+    }
     pub fn open(directory: PathBuf) -> Result<Self> {
         fs::create_dir_all(&directory)?;
         #[cfg(unix)]
@@ -642,6 +1149,126 @@ mod tests {
         source = snapshot();
         source["activePermissionProfile"] = json!({"id":"restricted"});
         assert!(child_params(&source, Harness::Claude, "opus", None).is_err());
-        assert!(validate("spawn_agent",&json!({"harness":"claude","model":"opus","message":"task","sandbox":"danger-full-access"})).is_err());
+        // Unknown or path-controlling fields remain rejected by the schema.
+        assert!(
+            validate(
+                "spawn_agent",
+                &json!({"harness":"claude","model":"opus","message":"task","cwd":"/etc"})
+            )
+            .is_err()
+        );
+        assert!(validate("spawn_agent",&json!({"harness":"claude","model":"opus","message":"task","parent_thread_id":"other"})).is_err());
+    }
+
+    #[test]
+    fn permission_narrowing_allows_strictly_narrower_child_and_refuses_escalation() {
+        let mut full_parent = snapshot();
+        full_parent["sandbox"] = json!({"type":"dangerFullAccess"});
+        full_parent["approvalPolicy"] = json!("never");
+
+        // Full-access parent can narrow to read-only Codex reviewer with on-request approvals.
+        let narrowed = child_params_with_options(
+            &full_parent,
+            Harness::Codex,
+            "gpt-fake",
+            &SpawnOptions {
+                effort: None,
+                sandbox: Some("read-only"),
+                approval_policy: Some("on-request"),
+                cwd_override: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(narrowed["sandbox"], "read-only");
+        assert_eq!(narrowed["approvalPolicy"], "on-request");
+
+        // Full-access parent can narrow to workspace-write Claude child.
+        let narrowed_claude = child_params_with_options(
+            &full_parent,
+            Harness::Claude,
+            "opus",
+            &SpawnOptions {
+                effort: None,
+                sandbox: Some("workspace-write"),
+                approval_policy: Some("on-request"),
+                cwd_override: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(narrowed_claude["sandboxPolicy"]["type"], "workspaceWrite");
+        assert_eq!(narrowed_claude["approvalPolicy"], "on-request");
+
+        // Workspace-write parent CANNOT escalate to danger-full-access.
+        let ws_parent = snapshot();
+        assert!(
+            child_params_with_options(
+                &ws_parent,
+                Harness::Codex,
+                "gpt-fake",
+                &SpawnOptions {
+                    sandbox: Some("danger-full-access"),
+                    ..SpawnOptions::default()
+                },
+            )
+            .is_err()
+        );
+
+        // on-request parent CANNOT escalate to never.
+        let mut req_parent = snapshot();
+        req_parent["approvalPolicy"] = json!("on-request");
+        assert!(
+            child_params_with_options(
+                &req_parent,
+                Harness::Claude,
+                "opus",
+                &SpawnOptions {
+                    approval_policy: Some("never"),
+                    ..SpawnOptions::default()
+                },
+            )
+            .is_err()
+        );
+
+        // permissions_within validates child <= parent and rejects escalation.
+        let p_full = permissions(&full_parent).unwrap();
+        let c_ro = expected_child_permissions(
+            &full_parent,
+            &SpawnOptions {
+                sandbox: Some("read-only"),
+                approval_policy: Some("on-request"),
+                ..SpawnOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(permissions_within(&c_ro, &p_full, None));
+        assert!(!permissions_within(&p_full, &c_ro, None));
+    }
+
+    #[test]
+    fn list_capabilities_and_new_spawn_fields_validate() {
+        assert!(validate("list_capabilities", &json!({})).is_ok());
+        assert!(
+            validate(
+                "list_capabilities",
+                &json!({"harness":"acp","query":"neon"})
+            )
+            .is_ok()
+        );
+        assert!(
+            validate(
+                "spawn_agent",
+                &json!({
+                    "harness": "codex",
+                    "model": "gpt-fake",
+                    "message": "review",
+                    "sandbox": "read-only",
+                    "approval_policy": "on-request",
+                    "isolation": "worktree",
+                    "idempotency_key": "review-1",
+                    "notify_parent": true
+                })
+            )
+            .is_ok()
+        );
     }
 }
