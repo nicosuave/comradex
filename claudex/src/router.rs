@@ -101,6 +101,9 @@ mod agents;
 mod cua;
 #[path = "router_local_provider.rs"]
 mod local_provider;
+#[path = "router_remote_projects.rs"]
+mod remote_projects;
+pub(crate) use remote_projects::SharedCache as RemoteProjectsShared;
 #[path = "router_search.rs"]
 mod search;
 
@@ -336,6 +339,13 @@ enum Continuation {
         merge: u64,
         side: Side,
     },
+    RemoteProjects {
+        generation: u64,
+    },
+    RemoteCwdCheck {
+        thread_id: String,
+        request: Value,
+    },
     Search(u64),
     Delegation {
         side: Side,
@@ -478,6 +488,7 @@ pub struct Router {
     rc_rpc_tx: Option<mpsc::Sender<(Value, String, Value)>>,
     client_initialized: bool,
     is_remote_client: bool,
+    remote_projects: remote_projects::State,
     agents: agents::State,
     cua: cua::State,
 }
@@ -494,6 +505,7 @@ enum Block {
     AcpPermissions,
     LocalProvider,
     CuaCatalog,
+    RemoteCwdCheck,
 }
 
 /// Run the router on stdio until the desktop or genuine Codex disconnects.
@@ -537,6 +549,7 @@ pub async fn run(
             hosted_agents: None,
             pool_pressure: None,
             shared_orchestration: None,
+            shared_remote_projects: None,
             remote_control: None,
             is_remote_client: false,
         },
@@ -562,6 +575,7 @@ pub(crate) struct Connection<'a> {
     pub pool_pressure:
         Option<tokio::sync::watch::Receiver<crate::orchestrator::PoolPressureSnapshot>>,
     pub shared_orchestration: Option<crate::orchestrator::SharedOrchestration>,
+    pub shared_remote_projects: Option<std::sync::Arc<std::sync::Mutex<RemoteProjectsShared>>>,
     pub remote_control: Option<crate::remote_control::RemoteControlHandle>,
     pub is_remote_client: bool,
 }
@@ -637,6 +651,7 @@ where
         hosted_agents,
         pool_pressure,
         shared_orchestration,
+        shared_remote_projects,
         remote_control,
         is_remote_client,
     } = connection;
@@ -930,6 +945,9 @@ where
     router.remote_control = remote_control;
     router.rc_rpc_tx = rc_rpc_tx;
     router.is_remote_client = is_remote_client;
+    if let Some(shared) = shared_remote_projects {
+        router.remote_projects.set_shared(shared);
+    }
     if let Some(shared) = shared_orchestration {
         router.agents.shared = shared;
     }
@@ -951,7 +969,11 @@ where
                 router.flush_held_agent_work();
                 continue;
             }
-            _ = tick.tick() => { router.agent_tick(); continue; },
+            _ = tick.tick() => {
+                router.agent_tick();
+                router.remote_projects_tick();
+                continue;
+            },
         };
         match input {
             Input::LocalProviderModels(result) => router.local_provider_models_received(result),
@@ -1404,6 +1426,7 @@ impl Router {
             rc_rpc_tx: None,
             client_initialized: false,
             is_remote_client: false,
+            remote_projects: remote_projects::State::default(),
             agents: agents::State::default(),
             cua: cua::State::default(),
         }
@@ -1414,6 +1437,39 @@ impl Router {
             .as_ref()
             .map(|rx| rx.borrow().clone())
             .unwrap_or_default()
+    }
+
+    fn is_ios_remote_client(&self) -> bool {
+        self.is_remote_client
+            && self
+                .initialize_params
+                .as_ref()
+                .and_then(|params| params["clientInfo"]["name"].as_str())
+                == Some(remote_projects::IOS_REMOTE_CLIENT_NAME)
+    }
+
+    fn schedule_remote_project_waiters(&mut self, waiters: Vec<Value>) {
+        for waiter in waiters {
+            if self.must_wait(&waiter, &self.queue) {
+                self.queue.push_back(waiter);
+            } else {
+                self.dispatch(waiter);
+            }
+        }
+    }
+
+    fn retire_remote_projects_refresh(&mut self, retired: remote_projects::RetiredRefresh) {
+        if let Some(id) = retired.internal_request_id {
+            self.internal.remove(&id);
+        }
+        if !retired.waiters.is_empty() {
+            self.schedule_remote_project_waiters(retired.waiters);
+        }
+    }
+
+    fn remote_projects_tick(&mut self) {
+        let retired = self.remote_projects.take_timed_out_refresh();
+        self.retire_remote_projects_refresh(retired);
     }
 
     fn send_client(&self, message: Value) {
@@ -1448,13 +1504,13 @@ impl Router {
         self.send_backend_checked(side, message);
     }
 
-    fn internal_request(
+    fn internal_request_tracked(
         &mut self,
         side: Side,
         method: &str,
         params: Value,
         continuation: Continuation,
-    ) {
+    ) -> Option<String> {
         let id = format!("{INTERNAL_ID}{}", self.next_internal);
         self.next_internal += 1;
         self.internal.insert(id.clone(), (side, continuation));
@@ -1465,7 +1521,19 @@ impl Router {
                 continuation,
                 Err(json!({"code":-32000,"message":"Native backend input queue is unavailable"})),
             );
+            return None;
         }
+        Some(id)
+    }
+
+    fn internal_request(
+        &mut self,
+        side: Side,
+        method: &str,
+        params: Value,
+        continuation: Continuation,
+    ) {
+        let _ = self.internal_request_tracked(side, method, params, continuation);
     }
 
     fn forward(&mut self, side: Side, mut message: Value) {
@@ -1968,7 +2036,7 @@ impl Router {
         }
     }
 
-    fn dispatch(&mut self, message: Value) {
+    fn dispatch(&mut self, mut message: Value) {
         self.refresh_local_provider_routing();
         let Some(method) = message["method"].as_str().map(str::to_owned) else {
             self.send_backend(Side::Codex, message);
@@ -1995,6 +2063,17 @@ impl Router {
             }
             return;
         };
+        if self.is_ios_remote_client()
+            && message["params"]["threadId"].is_null()
+            && matches!(
+                method.as_str(),
+                "thread/resume" | "turn/start" | "thread/settings/update"
+            )
+        {
+            let _ = self
+                .remote_projects
+                .resolve_incoming_paths(&method, &mut message["params"]);
+        }
         let params = message["params"].clone();
         if crate::remote_control::RemoteControlHandle::is_remote_control_method(&method) {
             if self.is_remote_client {
@@ -2033,6 +2112,24 @@ impl Router {
             for field in ["includedThreadIds", "excludedThreadIds"] {
                 if let Err(error) = crate::protocol::thread_id_filter(&params, field) {
                     self.send_client(error.response(id));
+                    return;
+                }
+            }
+        }
+        if method == "thread/list" && self.is_ios_remote_client() && params["cwd"].is_null() {
+            match self.remote_projects.prepare_thread_list(message) {
+                remote_projects::RefreshAction::Proceed(msg) => message = msg,
+                remote_projects::RefreshAction::Queued => return,
+                remote_projects::RefreshAction::Start { generation } => {
+                    if let Some(req_id) = self.internal_request_tracked(
+                        Side::Codex,
+                        "project/list",
+                        json!({"cursor": null, "limit": 100}),
+                        Continuation::RemoteProjects { generation },
+                    ) {
+                        self.remote_projects
+                            .set_in_flight_request_id(generation, req_id);
+                    }
                     return;
                 }
             }
@@ -2194,7 +2291,7 @@ impl Router {
         }
     }
 
-    fn route_by_thread(&mut self, thread: &str, message: Value) {
+    fn route_by_thread(&mut self, thread: &str, mut message: Value) {
         self.sync_shared_agents();
         let side = match self.threads.get(thread) {
             Some(side) => *side,
@@ -2206,6 +2303,34 @@ impl Router {
             }
             None => Side::Codex,
         };
+        let method = message["method"].as_str().unwrap_or("").to_owned();
+        if self.is_ios_remote_client()
+            && matches!(
+                method.as_str(),
+                "thread/resume" | "turn/start" | "thread/settings/update"
+            )
+            && matches!(
+                self.remote_projects
+                    .resolve_incoming_paths(&method, &mut message["params"]),
+                remote_projects::EchoResolution::NeedsAuthoritativeRead
+            )
+        {
+            self.block_thread(thread, Block::RemoteCwdCheck);
+            self.internal_request(
+                side,
+                "thread/read",
+                json!({"threadId": thread, "includeTurns": false}),
+                Continuation::RemoteCwdCheck {
+                    thread_id: thread.to_owned(),
+                    request: message,
+                },
+            );
+            return;
+        }
+        self.continue_route_by_thread(side, thread, message);
+    }
+
+    fn continue_route_by_thread(&mut self, side: Side, thread: &str, message: Value) {
         let method = message["method"].as_str().unwrap_or("").to_owned();
         if side == Side::Codex && self.route_local_provider_selection(thread, &message) {
             return;
@@ -2349,6 +2474,7 @@ impl Router {
         self.deferred_attach.remove(thread);
         self.prediction_providers.remove(thread);
         self.facade_turns.remove(thread);
+        self.remote_projects.forget_thread(thread);
         self.agent_thread_deleted(thread);
         self.cua_forget_thread(thread);
     }
@@ -2900,6 +3026,10 @@ impl Router {
                 if result.get("backwardsCursor").is_some() {
                     result["backwardsCursor"] = Value::Null;
                 }
+                if self.is_ios_remote_client() {
+                    self.remote_projects
+                        .normalize_thread_list(&state.params, &mut result);
+                }
             }
         }
         json!({"id": state.client_id, "result": result})
@@ -2916,6 +3046,10 @@ impl Router {
             return;
         }
         let method = message["method"].as_str().map(str::to_owned);
+        if side == Side::Codex && method.as_deref() == Some("project/changed") {
+            let retired = self.remote_projects.invalidate();
+            self.retire_remote_projects_refresh(retired);
+        }
         if side == Side::Codex
             && (self.remote_control.is_some() || self.is_remote_client)
             && method.as_deref() == Some("remoteControl/status/changed")
@@ -3002,6 +3136,13 @@ impl Router {
                 self.forget_thread(id);
             }
         }
+        if method == "thread/settings/updated"
+            && let Some(thread) = message["params"]["threadId"].as_str()
+            && let Some(cwd) = message["params"]["threadSettings"]["cwd"].as_str()
+        {
+            self.remote_projects
+                .reconcile_authoritative_cwd(thread, cwd);
+        }
         self.agent_notification(side, &message);
         self.decorate_agent_message(&mut message);
         if side == Side::Codex && method == "turn/started" {
@@ -3062,15 +3203,20 @@ impl Router {
         if let Ok(result) = &result {
             self.remember_agent_snapshot(result);
         }
-        if let Some(key) = id.as_str()
-            && self
+        if let Some(key) = id.as_str() {
+            if self
                 .internal
                 .get(key)
                 .is_some_and(|(owner, _)| *owner == side)
-        {
-            let (_, continuation) = self.internal.remove(key).unwrap();
-            self.continue_with(side, continuation, result);
-            return;
+            {
+                let (_, continuation) = self.internal.remove(key).unwrap();
+                self.continue_with(side, continuation, result);
+                return;
+            }
+            if key.starts_with(INTERNAL_ID) {
+                // Retired internal request (e.g. timed-out project/list); never leak to client.
+                return;
+            }
         }
         let forwarded = self.forwarded.remove(&(side, id_key(&id)));
         if let Some(forwarded) = &forwarded {
@@ -3131,6 +3277,38 @@ impl Router {
                 && let Some(thread) = forwarded.params["threadId"].as_str()
             {
                 self.forget_thread(thread);
+            }
+            if let Ok(result) = &result
+                && matches!(
+                    forwarded.method.as_str(),
+                    "thread/settings/update" | "turn/start"
+                )
+                && let Some(thread) = forwarded.params["threadId"].as_str()
+                && let Some(cwd) = result["thread"]["cwd"]
+                    .as_str()
+                    .or_else(|| result["threadSettings"]["cwd"].as_str())
+                    .or_else(|| forwarded.params["cwd"].as_str())
+            {
+                self.remote_projects
+                    .reconcile_authoritative_cwd(thread, cwd);
+            }
+            if side == Side::Codex
+                && result.is_ok()
+                && matches!(
+                    forwarded.method.as_str(),
+                    "project/create" | "project/update" | "project/delete" | "project/import"
+                )
+            {
+                let retired = self.remote_projects.invalidate();
+                self.retire_remote_projects_refresh(retired);
+            }
+            if self.is_ios_remote_client()
+                && side == Side::Codex
+                && forwarded.method == "thread/list"
+                && message["result"].is_object()
+            {
+                self.remote_projects
+                    .normalize_thread_list(&forwarded.params, &mut message["result"]);
             }
             if side == Side::Codex
                 && let Ok(result) = &result
@@ -3247,7 +3425,17 @@ impl Router {
             }
             self.threads.insert(thread.to_owned(), side);
             if forwarded.method == "thread/start" {
+                if self.is_ios_remote_client() {
+                    self.remote_projects
+                        .remember_session_start(&forwarded.params, &result["thread"]);
+                }
                 self.flush_held_agent_notifications_for_thread(side, thread);
+            }
+            if matches!(forwarded.method.as_str(), "thread/resume" | "thread/read")
+                && let Some(cwd) = result["thread"]["cwd"].as_str()
+            {
+                self.remote_projects
+                    .reconcile_authoritative_cwd(thread, cwd);
             }
             if side != Side::Codex
                 && matches!(forwarded.method.as_str(), "thread/start" | "thread/resume")
@@ -3693,6 +3881,43 @@ impl Router {
                 self.unblock(Block::AcpPermissions);
             }
             Continuation::Merge { merge, side } => self.merge_part(merge, side, result),
+            Continuation::RemoteProjects { generation } => {
+                match self.remote_projects.handle_project_page(generation, result) {
+                    remote_projects::PageOutcome::Stale => {}
+                    remote_projects::PageOutcome::NextPage { generation, cursor } => {
+                        if let Some(req_id) = self.internal_request_tracked(
+                            Side::Codex,
+                            "project/list",
+                            json!({"cursor": cursor, "limit": 100}),
+                            Continuation::RemoteProjects { generation },
+                        ) {
+                            self.remote_projects
+                                .set_in_flight_request_id(generation, req_id);
+                        }
+                    }
+                    remote_projects::PageOutcome::Done(waiters) => {
+                        self.schedule_remote_project_waiters(waiters);
+                    }
+                }
+            }
+            Continuation::RemoteCwdCheck {
+                thread_id,
+                mut request,
+            } => {
+                if let Ok(read_result) = result
+                    && let Some(real_cwd) = read_result["thread"]["cwd"].as_str()
+                {
+                    self.remote_projects.apply_authoritative_recovery(
+                        &thread_id,
+                        real_cwd,
+                        read_result["thread"]["path"].as_str(),
+                        read_result["thread"]["createdAt"].as_i64(),
+                        &mut request["params"],
+                    );
+                }
+                self.continue_route_by_thread(side, &thread_id, request);
+                self.unblock_thread(&thread_id, Block::RemoteCwdCheck);
+            }
             Continuation::Search(key) => self.search_response(key, side, result),
             Continuation::Delegation { side, step } => self.agent_continue(side, step, result),
             Continuation::Cua(step) => self.cua_continue(side, step, result),
@@ -4308,5 +4533,615 @@ mod tests {
             json!({"method": "remoteControl/status/changed", "params": {"enabled": true}}),
         );
         assert!(replies.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn remote_client_thread_list_normalizes_worktrees_and_unregistered_cwds() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let repo = root.join("Code/comradex");
+        let wt_gitdir = repo.join(".git/worktrees/c66d");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+
+        let worktree = root.join("Code/.worktrees/codex/c66d/comradex");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+
+        let scratch = root.join("Scratch/Codex/2026-12-18/how-can-i-fix-this-on");
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let (mut router, mut replies, mut codex_requests, mut acp_requests) = acp_router_fixture();
+        router.is_remote_client = true;
+        router.initialize_params =
+            Some(json!({"clientInfo": {"name": "codex_chatgpt_ios_remote", "version": "1.0"}}));
+        router.remote_projects.set_home_for_test(root.clone());
+
+        router.client_message(json!({
+            "id": 60,
+            "method": "thread/list",
+            "params": {"limit": 50}
+        }));
+
+        // Router fetches project/list (including pagination) before forwarding thread/list.
+        let proj_page1 = codex_requests.try_recv().unwrap();
+        assert_eq!(proj_page1["method"], "project/list");
+        assert!(acp_requests.try_recv().is_err());
+
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": proj_page1["id"],
+                "result": {
+                    "data": [{"id": "p1", "name": "other", "roots": [{"path": root.join("Code/other")}]}],
+                    "nextCursor": "page-2"
+                }
+            }),
+        );
+        let proj_page2 = codex_requests.try_recv().unwrap();
+        assert_eq!(proj_page2["method"], "project/list");
+        assert_eq!(proj_page2["params"]["cursor"], "page-2");
+
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": proj_page2["id"],
+                "result": {
+                    "data": [{"id": "p2", "name": "comradex", "roots": [{"path": &repo}]}],
+                    "nextCursor": null
+                }
+            }),
+        );
+
+        let codex_list = codex_requests.try_recv().unwrap();
+        assert_eq!(codex_list["method"], "thread/list");
+        let acp_list = acp_requests.try_recv().unwrap();
+        assert_eq!(acp_list["method"], "thread/list");
+
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": codex_list["id"],
+                "result": {
+                    "data": [
+                        {"id": "t-codex-wt", "cwd": &worktree, "createdAt": 1797724800, "updatedAt": 1797724800},
+                        {"id": "t-codex-scratch", "cwd": &scratch, "createdAt": 1797638400, "updatedAt": 1797638400}
+                    ],
+                    "nextCursor": null
+                }
+            }),
+        );
+        router.backend_message(
+            Side::Acp(0),
+            json!({
+                "id": acp_list["id"],
+                "result": {
+                    "data": [
+                        {"id": "t-acp-wt", "cwd": &worktree, "createdAt": 1797724700, "updatedAt": 1797724700}
+                    ],
+                    "nextCursor": null
+                }
+            }),
+        );
+
+        let list_reply = replies.try_recv().unwrap();
+        assert_eq!(list_reply["id"], 60);
+        let rows = list_reply["result"]["data"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        let by_id: HashMap<&str, &str> = rows
+            .iter()
+            .map(|r| (r["id"].as_str().unwrap(), r["cwd"].as_str().unwrap()))
+            .collect();
+        let repo_str = repo.to_string_lossy();
+        assert_eq!(by_id["t-codex-wt"], repo_str);
+        assert_eq!(by_id["t-acp-wt"], repo_str);
+        assert!(
+            remote_projects::is_default_projectless_path(by_id["t-codex-scratch"]),
+            "expected default projectless cwd, got {}",
+            by_id["t-codex-scratch"]
+        );
+
+        // Echoing the rewritten display cwd on thread/resume strips cwd so the backend keeps the real worktree cwd.
+        router.client_message(json!({
+            "id": 61,
+            "method": "thread/resume",
+            "params": {"threadId": "t-codex-wt", "cwd": &*repo_str}
+        }));
+        let resume_req = codex_requests.try_recv().unwrap();
+        assert_eq!(resume_req["method"], "thread/resume");
+        assert!(resume_req["params"].get("cwd").is_none());
+    }
+
+    #[tokio::test]
+    async fn remote_client_thread_list_falls_back_when_project_list_unsupported() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let repo = root.join("Code/comradex");
+        let wt_gitdir = repo.join(".git/worktrees/c66d");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        let worktree = root.join("Code/.worktrees/codex/c66d/comradex");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+        let other_dir = root.join("Notes");
+        std::fs::create_dir_all(&other_dir).unwrap();
+
+        let (mut router, mut replies, mut codex_requests, mut acp_requests) = acp_router_fixture();
+        router.is_remote_client = true;
+        router.initialize_params =
+            Some(json!({"clientInfo": {"name": "codex_chatgpt_ios_remote", "version": "1.0"}}));
+
+        router.client_message(json!({
+            "id": 70,
+            "method": "thread/list",
+            "params": {"limit": 50}
+        }));
+        let proj = codex_requests.try_recv().unwrap();
+        assert_eq!(proj["method"], "project/list");
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": proj["id"],
+                "error": {"code": -32601, "message": "Method not found"}
+            }),
+        );
+
+        let codex_list = codex_requests.try_recv().unwrap();
+        let acp_list = acp_requests.try_recv().unwrap();
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": codex_list["id"],
+                "result": {
+                    "data": [
+                        {"id": "t-wt", "cwd": &worktree, "createdAt": 100, "updatedAt": 100},
+                        {"id": "t-notes", "cwd": &other_dir, "createdAt": 90, "updatedAt": 90}
+                    ],
+                    "nextCursor": null
+                }
+            }),
+        );
+        router.backend_message(
+            Side::Acp(0),
+            json!({"id": acp_list["id"], "result": {"data": [], "nextCursor": null}}),
+        );
+
+        let reply = replies.try_recv().unwrap();
+        let rows = reply["result"]["data"].as_array().unwrap();
+        assert_eq!(rows[0]["cwd"], json!(repo.to_string_lossy()));
+        assert_eq!(rows[1]["cwd"], json!(other_dir.to_string_lossy()));
+
+        // Second thread/list does NOT retry project/list after -32601.
+        router.client_message(json!({
+            "id": 71,
+            "method": "thread/list",
+            "params": {"limit": 50}
+        }));
+        let next_req = codex_requests.try_recv().unwrap();
+        assert_eq!(next_req["method"], "thread/list");
+    }
+
+    #[tokio::test]
+    async fn desktop_client_thread_list_does_not_rewrite_cwds_or_query_projects() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let repo = root.join("Code/comradex");
+        let wt_gitdir = repo.join(".git/worktrees/c66d");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        let worktree = root.join("Code/.worktrees/codex/c66d/comradex");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+
+        let (mut router, mut replies, mut codex_requests, mut acp_requests) = acp_router_fixture();
+        assert!(!router.is_remote_client);
+
+        router.client_message(json!({
+            "id": 80,
+            "method": "thread/list",
+            "params": {"limit": 50}
+        }));
+        let codex_list = codex_requests.try_recv().unwrap();
+        assert_eq!(codex_list["method"], "thread/list");
+        let acp_list = acp_requests.try_recv().unwrap();
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": codex_list["id"],
+                "result": {
+                    "data": [{"id": "t-wt", "cwd": &worktree, "createdAt": 100, "updatedAt": 100}],
+                    "nextCursor": null
+                }
+            }),
+        );
+        router.backend_message(
+            Side::Acp(0),
+            json!({"id": acp_list["id"], "result": {"data": [], "nextCursor": null}}),
+        );
+
+        let reply = replies.try_recv().unwrap();
+        assert_eq!(
+            reply["result"]["data"][0]["cwd"],
+            json!(worktree.to_string_lossy())
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_client_codex_only_thread_list_and_added_folder_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let repo = root.join("Code/comradex");
+        let wt_gitdir = repo.join(".git/worktrees/c66d");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        let worktree = root.join("Code/.worktrees/codex/c66d/comradex");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+        let added = root.join("Code/added-from-mobile");
+        std::fs::create_dir_all(&added).unwrap();
+
+        let (client_tx, mut replies) = mpsc::channel(64);
+        let (codex_tx, mut codex_requests) = mpsc::channel(64);
+        let mut router = Router::new(client_tx, codex_tx, HashMap::new(), vec![]);
+        router.is_remote_client = true;
+        router.initialize_params =
+            Some(json!({"clientInfo": {"name": "codex_chatgpt_ios_remote", "version": "1.0"}}));
+        router.remote_projects.set_home_for_test(root.clone());
+
+        // Start a chat in a folder added on mobile (not in project/list).
+        router.client_message(json!({
+            "id": 90,
+            "method": "thread/start",
+            "params": {"model": "gpt-5.4", "cwd": &added}
+        }));
+        let start_req = codex_requests.try_recv().unwrap();
+        assert_eq!(start_req["method"], "thread/start");
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": start_req["id"],
+                "result": {"thread": {"id": "t-added", "cwd": &added}}
+            }),
+        );
+        let _ = replies.try_recv().unwrap();
+
+        // Codex-only thread/list (no facades) still fetches project/list and normalizes response.
+        router.client_message(json!({
+            "id": 91,
+            "method": "thread/list",
+            "params": {"limit": 50}
+        }));
+        let proj = codex_requests.try_recv().unwrap();
+        assert_eq!(proj["method"], "project/list");
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": proj["id"],
+                "result": {
+                    "data": [{"id": "p1", "name": "comradex", "roots": [{"path": &repo}]}],
+                    "nextCursor": null
+                }
+            }),
+        );
+        let list_req = codex_requests.try_recv().unwrap();
+        assert_eq!(list_req["method"], "thread/list");
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": list_req["id"],
+                "result": {
+                    "data": [
+                        {"id": "t-wt", "cwd": &worktree, "createdAt": 1797724800},
+                        {"id": "t-added", "cwd": &added, "createdAt": 1797724800},
+                        {"id": "t-junk", "cwd": "/private/tmp", "createdAt": 1797724800}
+                    ],
+                    "nextCursor": null
+                }
+            }),
+        );
+        let reply = replies.try_recv().unwrap();
+        let rows = reply["result"]["data"].as_array().unwrap();
+        assert_eq!(rows[0]["cwd"], json!(repo.to_string_lossy()));
+        assert_eq!(rows[1]["cwd"], json!(added.to_string_lossy()));
+        assert!(remote_projects::is_default_projectless_path(
+            rows[2]["cwd"].as_str().unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn non_ios_remote_client_retains_native_cwds_and_skips_project_list() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let scratch = root.join("Scratch/Codex/2026-12-18/test");
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let (client_tx, mut replies) = mpsc::channel(64);
+        let (codex_tx, mut codex_requests) = mpsc::channel(64);
+        let mut router = Router::new(client_tx, codex_tx, HashMap::new(), vec![]);
+        router.is_remote_client = true;
+        router.initialize_params =
+            Some(json!({"clientInfo": {"name": "backend_srv_sync", "version": "1.0"}}));
+
+        router.client_message(json!({
+            "id": 100,
+            "method": "thread/list",
+            "params": {"limit": 50}
+        }));
+        let list_req = codex_requests.try_recv().unwrap();
+        assert_eq!(list_req["method"], "thread/list");
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": list_req["id"],
+                "result": {"data": [{"id": "t1", "cwd": &scratch}], "nextCursor": null}
+            }),
+        );
+        let reply = replies.try_recv().unwrap();
+        assert_eq!(
+            reply["result"]["data"][0]["cwd"],
+            json!(scratch.to_string_lossy())
+        );
+    }
+
+    #[tokio::test]
+    async fn ios_project_refresh_coalesces_lists_unblocks_unrelated_traffic_and_times_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let repo = root.join("Code/comradex");
+        let wt_gitdir = repo.join(".git/worktrees/c66d");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        let worktree = root.join("Code/.worktrees/codex/c66d/comradex");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+
+        let (client_tx, mut replies) = mpsc::channel(64);
+        let (codex_tx, mut codex_requests) = mpsc::channel(64);
+        let mut router = Router::new(client_tx, codex_tx, HashMap::new(), vec![]);
+        router.is_remote_client = true;
+        router.initialize_params =
+            Some(json!({"clientInfo": {"name": "codex_chatgpt_ios_remote", "version": "1.0"}}));
+        router.remote_projects.set_home_for_test(root.clone());
+
+        // Two concurrent thread/list requests coalesce onto one project/list fetch.
+        router.client_message(json!({"id": 110, "method": "thread/list", "params": {"limit": 10}}));
+        router.client_message(json!({"id": 111, "method": "thread/list", "params": {"limit": 10}}));
+        let proj = codex_requests.try_recv().unwrap();
+        assert_eq!(proj["method"], "project/list");
+        assert!(codex_requests.try_recv().is_err());
+
+        // Unrelated traffic flows through immediately while project/list is hung!
+        router.client_message(
+            json!({"id": 112, "method": "thread/read", "params": {"threadId": "t-other"}}),
+        );
+        let read_req = codex_requests.try_recv().unwrap();
+        assert_eq!(read_req["method"], "thread/read");
+        assert_eq!(read_req["id"], 112);
+
+        // Expire refresh deadline and tick: both queued lists dispatch with fallback,
+        // and the timed-out internal project/list entry is retired from `router.internal`.
+        router.remote_projects.expire_in_flight_for_test();
+        router.remote_projects_tick();
+        assert!(router.internal.is_empty());
+        let list1 = codex_requests.try_recv().unwrap();
+        let list2 = codex_requests.try_recv().unwrap();
+        assert_eq!(list1["method"], "thread/list");
+        assert_eq!(list2["method"], "thread/list");
+
+        // Late reply for timed-out project/list is dropped (neither commits nor leaks to client).
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": proj["id"],
+                "result": {"data": [{"id": "p1", "roots": [{"path": &repo}]}], "nextCursor": null}
+            }),
+        );
+        assert!(replies.try_recv().is_err());
+
+        // Fallback still collapses linked worktrees to main repo.
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": list1["id"],
+                "result": {"data": [{"id": "t-wt", "cwd": &worktree}], "nextCursor": null}
+            }),
+        );
+        let reply1 = replies.try_recv().unwrap();
+        assert_eq!(reply1["id"], 110);
+        assert_eq!(
+            reply1["result"]["data"][0]["cwd"],
+            json!(repo.to_string_lossy())
+        );
+    }
+
+    #[tokio::test]
+    async fn ios_project_changed_invalidates_and_explicit_cwd_filter_is_preserved() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let repo = root.join("Code/comradex");
+        let wt_gitdir = repo.join(".git/worktrees/c66d");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        let worktree = root.join("Code/.worktrees/codex/c66d/comradex");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+
+        let (client_tx, mut replies) = mpsc::channel(64);
+        let (codex_tx, mut codex_requests) = mpsc::channel(64);
+        let mut router = Router::new(client_tx, codex_tx, HashMap::new(), vec![]);
+        router.is_remote_client = true;
+        router.initialize_params =
+            Some(json!({"clientInfo": {"name": "codex_chatgpt_ios_remote", "version": "1.0"}}));
+        router.remote_projects.set_home_for_test(root.clone());
+
+        // Explicit cwd filter skips project/list and keeps returned cwd in caller's namespace.
+        router.client_message(json!({
+            "id": 120,
+            "method": "thread/list",
+            "params": {"cwd": &worktree, "limit": 10}
+        }));
+        let filtered_req = codex_requests.try_recv().unwrap();
+        assert_eq!(filtered_req["method"], "thread/list");
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": filtered_req["id"],
+                "result": {"data": [{"id": "t-wt", "cwd": &worktree}], "nextCursor": null}
+            }),
+        );
+        let filtered_reply = replies.try_recv().unwrap();
+        assert_eq!(
+            filtered_reply["result"]["data"][0]["cwd"],
+            json!(worktree.to_string_lossy())
+        );
+
+        // Unfiltered list triggers project/list, then project/changed invalidates it.
+        router.client_message(json!({"id": 121, "method": "thread/list", "params": {"limit": 10}}));
+        let proj1 = codex_requests.try_recv().unwrap();
+        assert_eq!(proj1["method"], "project/list");
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": proj1["id"],
+                "result": {"data": [{"id": "p1", "roots": [{"path": &repo}]}], "nextCursor": null}
+            }),
+        );
+        let _ = codex_requests.try_recv().unwrap(); // thread/list
+
+        router.backend_message(
+            Side::Codex,
+            json!({"method": "project/changed", "params": {}}),
+        );
+        let _ = replies.try_recv().unwrap(); // forwarded project/changed
+
+        router.client_message(json!({"id": 122, "method": "thread/list", "params": {"limit": 10}}));
+        let proj2 = codex_requests.try_recv().unwrap();
+        assert_eq!(proj2["method"], "project/list");
+    }
+
+    #[tokio::test]
+    async fn ios_cold_daemon_recovers_worktree_alias_via_authoritative_read_and_reconciles_settings_move()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let repo = root.join("Code/comradex");
+        let other = root.join("Code/other");
+        std::fs::create_dir_all(&other).unwrap();
+        let wt_gitdir = repo.join(".git/worktrees/c66d");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        let worktree = root.join("Code/.worktrees/codex/c66d/comradex");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+
+        let (client_tx, mut replies) = mpsc::channel(64);
+        let (codex_tx, mut codex_requests) = mpsc::channel(64);
+        let mut router = Router::new(client_tx, codex_tx, HashMap::new(), vec![]);
+        router.is_remote_client = true;
+        router.initialize_params =
+            Some(json!({"clientInfo": {"name": "codex_chatgpt_ios_remote", "version": "1.0"}}));
+        router.remote_projects.set_home_for_test(root.clone());
+
+        // Cold daemon (no prior thread/list, no project/list): iOS resumes worktree thread echoing main repo cwd.
+        router.client_message(json!({
+            "id": 130,
+            "method": "thread/resume",
+            "params": {"threadId": "t-wt", "cwd": &repo}
+        }));
+        let auth_read = codex_requests.try_recv().unwrap();
+        assert_eq!(auth_read["method"], "thread/read");
+        assert_eq!(auth_read["params"]["threadId"], "t-wt");
+        assert_eq!(auth_read["params"]["includeTurns"], false);
+
+        // Unrelated thread traffic proceeds immediately while t-wt is checking authoritative cwd.
+        router.client_message(json!({
+            "id": 131,
+            "method": "thread/read",
+            "params": {"threadId": "t-other"}
+        }));
+        let other_read = codex_requests.try_recv().unwrap();
+        assert_eq!(other_read["id"], 131);
+
+        // Backend returns authoritative worktree cwd -> echoed main repo cwd is stripped on resume.
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": auth_read["id"],
+                "result": {"thread": {"id": "t-wt", "cwd": &worktree, "createdAt": 1797724800}}
+            }),
+        );
+        let resume_req = codex_requests.try_recv().unwrap();
+        assert_eq!(resume_req["method"], "thread/resume");
+        assert_eq!(resume_req["id"], 130);
+        assert!(resume_req["params"].get("cwd").is_none());
+
+        // Explicit settings move to `other` reconciles and clears the stale worktree alias.
+        router.client_message(json!({
+            "id": 132,
+            "method": "thread/settings/update",
+            "params": {"threadId": "t-wt", "cwd": &other}
+        }));
+        let settings_req = codex_requests.try_recv().unwrap();
+        assert_eq!(settings_req["method"], "thread/settings/update");
+        assert_eq!(
+            settings_req["params"]["cwd"],
+            json!(other.to_string_lossy())
+        );
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": settings_req["id"],
+                "result": {"thread": {"id": "t-wt", "cwd": &other}}
+            }),
+        );
+        let _ = replies.try_recv().unwrap();
+
+        // Later turn explicitly targeting `repo` triggers authoritative read (cache cleared),
+        // sees real cwd is `other` (not a worktree of `repo`), and preserves `repo`!
+        router.client_message(json!({
+            "id": 133,
+            "method": "turn/start",
+            "params": {"threadId": "t-wt", "cwd": &repo, "input": []}
+        }));
+        let recheck = codex_requests.try_recv().unwrap();
+        assert_eq!(recheck["method"], "thread/read");
+        router.backend_message(
+            Side::Codex,
+            json!({
+                "id": recheck["id"],
+                "result": {"thread": {"id": "t-wt", "cwd": &other, "createdAt": 1797724800}}
+            }),
+        );
+        let turn_req = codex_requests.try_recv().unwrap();
+        assert_eq!(turn_req["method"], "turn/start");
+        assert_eq!(turn_req["params"]["cwd"], json!(repo.to_string_lossy()));
     }
 }

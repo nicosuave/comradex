@@ -468,6 +468,7 @@ pub async fn serve(config: HostConfig<'_>, shutdown: CancellationToken) -> Resul
                         hosted_agents: Some(&context.agents),
                         pool_pressure: context.pool_pressure,
                         shared_orchestration: Some(context.shared_orchestration),
+                        shared_remote_projects: None,
                         remote_control: None,
                         is_remote_client: false,
                     },
@@ -573,6 +574,7 @@ async fn local_client(
             hosted_agents: Some(&context.agents),
             pool_pressure: context.pool_pressure,
             shared_orchestration: Some(context.shared_orchestration),
+            shared_remote_projects: None,
             remote_control: if disable_rc {
                 context.remote_control
             } else {

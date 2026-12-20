@@ -2107,6 +2107,7 @@ struct RemoteSessionManager {
     agents: Arc<[HostedAcp]>,
     pool_pressure: Option<tokio::sync::watch::Receiver<PoolPressureSnapshot>>,
     shared_orchestration: SharedOrchestration,
+    shared_remote_projects: Arc<StdMutex<router::RemoteProjectsShared>>,
     desktop_codex: Arc<StdMutex<Option<(u64, PathBuf)>>>,
     runtime_enabled: Arc<AtomicBool>,
     transport_generation: Arc<AtomicU64>,
@@ -2149,6 +2150,9 @@ impl RemoteSessionManager {
             agents,
             pool_pressure,
             shared_orchestration,
+            shared_remote_projects: Arc::new(
+                StdMutex::new(router::RemoteProjectsShared::default()),
+            ),
             desktop_codex,
             runtime_enabled,
             transport_generation,
@@ -2639,6 +2643,7 @@ impl RemoteSessionManager {
         let agents = self.agents.clone();
         let pool_pressure = self.pool_pressure.clone();
         let shared_orchestration = self.shared_orchestration.clone();
+        let shared_remote_projects = Arc::clone(&self.shared_remote_projects);
         let router_shutdown = stream_shutdown.child_token();
         let cleanup_manager = Arc::clone(self);
         let cleanup_key = key.clone();
@@ -2663,6 +2668,7 @@ impl RemoteSessionManager {
                     hosted_agents: Some(&agents),
                     pool_pressure,
                     shared_orchestration: Some(shared_orchestration),
+                    shared_remote_projects: Some(shared_remote_projects),
                     remote_control: None,
                     is_remote_client: true,
                 },
@@ -2756,6 +2762,10 @@ impl RemoteSessionManager {
         };
         self.chunks.lock().await.clear_all();
         self.legacy_streams.lock().await.clear();
+        self.shared_remote_projects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_session_roots();
         let _ = self.outbound_tx.send(OutboundCmd::ClearAll).await;
         for ((cid, sid), stream) in drained {
             self.graceful_stop_stream(&cid, &sid, stream).await;
