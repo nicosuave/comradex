@@ -63,8 +63,7 @@ impl LocalAcp {
         {
             return false;
         }
-        self.models()
-            .any(|pattern| matches_pattern(pattern, model))
+        self.models().any(|pattern| matches_pattern(pattern, model))
     }
 
     fn validate(&self, dedicated: bool) -> Result<()> {

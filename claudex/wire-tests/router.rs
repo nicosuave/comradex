@@ -3023,9 +3023,7 @@ async fn wildcard_local_acp_pattern_admits_matching_models_and_routes_turns() {
         completed["params"]["turn"]["status"], "completed",
         "{completed}"
     );
-    let read = desktop
-        .ok("thread/read", json!({"threadId": thread}))
-        .await;
+    let read = desktop.ok("thread/read", json!({"threadId": thread})).await;
     assert_eq!(read["thread"]["modelProvider"], "fake-provider");
     assert_eq!(read["thread"]["model"], "fake-c");
 }
