@@ -1962,6 +1962,65 @@ async fn interruption_crash_and_malformed_backend_are_terminal() {
 }
 
 #[tokio::test]
+async fn threads_are_listed_only_once_they_hold_a_turn_or_a_name() {
+    let state = tempfile::tempdir().unwrap();
+    let mut client = Client::spawn(state.path()).await;
+    client.initialize().await;
+    // The desktop starts a thread per composer and abandons it when the chat
+    // begins elsewhere; such a thread must never become a sidebar row.
+    let listed = |list: &Value| {
+        let mut ids = ids(list);
+        ids.sort();
+        ids
+    };
+    let abandoned = client.thread().await;
+    let used = client.thread().await;
+    let named = client.thread().await;
+    assert_eq!(client.ok("thread/list", json!({})).await["data"], json!([]));
+
+    let turn = client.start(&used, "hello").await;
+    client.completed(&turn).await;
+    client
+        .ok(
+            "thread/name/set",
+            json!({"threadId":named,"name":"Kept draft"}),
+        )
+        .await;
+    let mut expected = vec![used.clone(), named.clone()];
+    expected.sort();
+    assert_eq!(listed(&client.ok("thread/list", json!({})).await), expected);
+
+    // Archiving one must not surface it in the archive either.
+    client
+        .ok("thread/archive", json!({"threadId":abandoned}))
+        .await;
+    assert_eq!(
+        client.ok("thread/list", json!({"archived":true})).await["data"],
+        json!([])
+    );
+    client
+        .ok("thread/unarchive", json!({"threadId":abandoned}))
+        .await;
+    client.close().await;
+
+    // Still hidden after a restart, yet usable by id; its first turn lists it.
+    let mut client = Client::spawn(state.path()).await;
+    client.initialize().await;
+    assert_eq!(listed(&client.ok("thread/list", json!({})).await), expected);
+    let resumed = client
+        .ok("thread/resume", json!({"threadId":abandoned}))
+        .await;
+    assert_eq!(resumed["thread"]["id"], abandoned);
+    assert_eq!(listed(&client.ok("thread/list", json!({})).await), expected);
+    let turn = client.start(&abandoned, "now in use").await;
+    client.completed(&turn).await;
+    expected.push(abandoned.clone());
+    expected.sort();
+    assert_eq!(listed(&client.ok("thread/list", json!({})).await), expected);
+    client.close().await;
+}
+
+#[tokio::test]
 async fn persistence_pagination_archive_and_fork_metadata() {
     let state = tempfile::tempdir().unwrap();
     let mut client = Client::spawn(state.path()).await;
@@ -1976,6 +2035,13 @@ async fn persistence_pagination_archive_and_fork_metadata() {
         )
         .await;
     let second = client.thread().await;
+    // An unstarted, unnamed thread is not listed.
+    client
+        .ok(
+            "thread/name/set",
+            json!({"threadId":second,"name":"Saved second"}),
+        )
+        .await;
     let first_page = client
         .ok("thread/list", json!({"limit":1,"sortDirection":"asc"}))
         .await;
@@ -3693,6 +3759,15 @@ async fn section_moves_order_and_persist_claude_threads() {
     let first = client.thread().await;
     let second = client.thread().await;
     let other = client.thread().await;
+    // An unstarted, unnamed thread outside every section is not listed.
+    for thread in [&first, &second, &other] {
+        client
+            .ok(
+                "thread/name/set",
+                json!({"threadId":thread,"name":"Listed"}),
+            )
+            .await;
+    }
     let section =
         json!({"id":"01984de2-8f74-7c91-a3b2-5c5e937cf318","name":"Pinned","appearance":null});
     let section_id = section["id"].clone();
