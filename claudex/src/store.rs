@@ -1,8 +1,10 @@
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 
 use anyhow::{Context, Result, bail};
@@ -806,10 +808,67 @@ pub struct ModelDefaults {
     pub version: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutableFingerprint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_nanos: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inode: Option<u64>,
+}
+
+impl ExecutableFingerprint {
+    pub fn capture(executable: &Path, path_env: Option<&str>) -> Option<Self> {
+        let candidate = resolve_executable(executable, path_env)?;
+        let resolved = fs::canonicalize(&candidate).ok()?;
+        let metadata = fs::metadata(&resolved).ok()?;
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            Some(metadata.ino())
+        };
+        #[cfg(not(unix))]
+        let inode = None;
+        Some(Self {
+            resolved: Some(resolved),
+            modified_secs: modified.map(|d| d.as_secs()),
+            modified_nanos: modified.map(|d| d.subsec_nanos()),
+            size: Some(metadata.len()),
+            inode,
+        })
+    }
+}
+
+fn resolve_executable(executable: &Path, path_env: Option<&str>) -> Option<PathBuf> {
+    if executable.as_os_str().is_empty() {
+        return None;
+    }
+    if executable.components().count() > 1 {
+        return Some(executable.to_path_buf());
+    }
+    let paths: OsString = path_env
+        .map(OsString::from)
+        .or_else(|| std::env::var_os("PATH"))?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(executable))
+        .find(|candidate| fs::metadata(candidate).is_ok_and(|meta| meta.is_file()))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CachedModelCatalog {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executable: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_fingerprint: Option<ExecutableFingerprint>,
     pub models: Vec<Value>,
 }
 
@@ -1088,4 +1147,44 @@ fn private_open(path: &Path, exclusive: bool) -> Result<File> {
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     Ok(options.open(path)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn executable_fingerprint_detects_symlink_and_content_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let v1 = dir.path().join("claude-v1");
+        let v2 = dir.path().join("claude-v2");
+        fs::write(&v1, b"#!/bin/sh\necho v1\n").unwrap();
+        fs::write(&v2, b"#!/bin/sh\necho v2-longer\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("claude");
+            std::os::unix::fs::symlink(&v1, &link).unwrap();
+            let first = ExecutableFingerprint::capture(&link, None).expect("v1 fingerprint");
+            assert_eq!(first.resolved, Some(fs::canonicalize(&v1).unwrap()));
+
+            // Bare command name resolves through PATH to the same target.
+            let from_path =
+                ExecutableFingerprint::capture(Path::new("claude"), dir.path().to_str())
+                    .expect("PATH fingerprint");
+            assert_eq!(from_path, first);
+
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&v2, &link).unwrap();
+            let second = ExecutableFingerprint::capture(&link, None).expect("v2 fingerprint");
+            assert_ne!(first, second);
+            assert_eq!(second.resolved, Some(fs::canonicalize(&v2).unwrap()));
+        }
+
+        // In-place replacement changes the fingerprint even without a symlink flip.
+        let before = ExecutableFingerprint::capture(&v1, None).expect("before rewrite");
+        fs::write(&v1, b"#!/bin/sh\necho v1-updated-in-place\n").unwrap();
+        let after = ExecutableFingerprint::capture(&v1, None).expect("after rewrite");
+        assert_ne!(before, after);
+    }
 }

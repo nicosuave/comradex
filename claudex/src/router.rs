@@ -3339,35 +3339,49 @@ impl Router {
             {
                 self.agent_notification(side,&json!({"method":"turn/started","params":{"threadId":forwarded.params["threadId"],"turn":message["result"]["turn"]}}));
             }
-            if side != Side::Codex
-                && forwarded.method == "model/list"
-                && let Some(models) = message
+            if side != Side::Codex && forwarded.method == "model/list" {
+                let complete_catalog = forwarded.params["cursor"].is_null()
+                    && message
+                        .pointer("/result/nextCursor")
+                        .is_none_or(Value::is_null);
+                if let Some(models) = message
                     .pointer_mut("/result/data")
                     .and_then(Value::as_array_mut)
-            {
-                models.retain(|model| self.selectable_model(side, model));
-                if let Some(config) = self
-                    .acp_backend(side)
-                    .filter(|agent| !agent.uses_qualified_models())
                 {
-                    let exact_default = models
-                        .iter()
-                        .any(|model| model["id"] == config.agent.model.as_str());
-                    let mut marked_default = false;
-                    for model in models {
-                        let is_default = if exact_default {
-                            model["id"] == config.agent.model.as_str()
-                        } else if !marked_default
-                            && model["id"].as_str().is_some_and(|id| {
-                                crate::local_acp::matches_pattern(&config.agent.model, id)
-                            })
-                        {
-                            marked_default = true;
-                            true
-                        } else {
-                            false
-                        };
-                        model["isDefault"] = json!(is_default);
+                    models.retain(|model| self.selectable_model(side, model));
+                    if side == Side::Claude {
+                        if complete_catalog {
+                            self.known_claude_models.clear();
+                        }
+                        for model in models.iter() {
+                            if let Some(id) = model["id"].as_str() {
+                                self.known_claude_models.insert(id.to_owned());
+                            }
+                        }
+                    }
+                    if let Some(config) = self
+                        .acp_backend(side)
+                        .filter(|agent| !agent.uses_qualified_models())
+                    {
+                        let exact_default = models
+                            .iter()
+                            .any(|model| model["id"] == config.agent.model.as_str());
+                        let mut marked_default = false;
+                        for model in models {
+                            let is_default = if exact_default {
+                                model["id"] == config.agent.model.as_str()
+                            } else if !marked_default
+                                && model["id"].as_str().is_some_and(|id| {
+                                    crate::local_acp::matches_pattern(&config.agent.model, id)
+                                })
+                            {
+                                marked_default = true;
+                                true
+                            } else {
+                                false
+                            };
+                            model["isDefault"] = json!(is_default);
+                        }
                     }
                 }
             }

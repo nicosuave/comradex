@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -16,7 +16,7 @@ use crate::{
         self, ADOPT_THREAD_METHOD, RpcError, RpcResult, SECTION_CHANGED_METHOD, Schemas,
         notification, now_ms, required_str, response, supported_fields,
     },
-    store::{ModelDefaults, Record, Settings, Store},
+    store::{ExecutableFingerprint, ModelDefaults, Record, Settings, Store},
     translate::{self, Translator},
 };
 
@@ -30,6 +30,11 @@ const PERSIST_DELAY: Duration = Duration::from_millis(250);
 const PREDICTION_COLD_INPUT_LIMIT: u64 = 10_000;
 const PREDICTION_CACHE_AGE_MS: u64 = 5 * 60 * 1_000;
 const PREDICTION_PROMPT_BYTES: usize = 8 * 1_024;
+/// Re-probe the model catalog once a live probe is older than this, strictly
+/// below Codex Desktop's 5-minute model-list staleTime so periodic desktop
+/// refetches observe server-side model rollouts without restarting the daemon.
+const DEFAULT_CATALOG_REFRESH_TTL: Duration = Duration::from_secs(4 * 60);
+const CATALOG_REFRESH_TTL_ENV: &str = "CLAUDEX_MODEL_CATALOG_TTL_MS";
 
 #[derive(Clone)]
 pub struct ServerConfig {
@@ -122,7 +127,11 @@ pub enum Event {
     },
     WriteFailed(crate::store::WriteFailure),
     /// The model catalog probe finished with Claude's initialization response.
-    ModelCatalog(Result<Value, String>),
+    ModelCatalog {
+        generation: u64,
+        fingerprint: Option<ExecutableFingerprint>,
+        result: Result<Value, String>,
+    },
     Warning {
         thread_id: String,
         message: String,
@@ -291,9 +300,24 @@ pub struct Server {
     defaults: ModelDefaults,
     workspace_defaults: crate::sandbox::WorkspaceDefaults,
     model_catalog: Option<Vec<Value>>,
-    /// Whether a background or blocking model catalog probe is currently running.
-    catalog_probing: bool,
-    /// True until a live probe completes for this process lifetime.
+    /// Prior catalog retained only to preserve known context windows across a
+    /// binary upgrade without serving obsolete models to the picker.
+    previous_catalog: Option<Vec<Value>>,
+    /// Resolved executable fingerprint that produced `model_catalog`.
+    catalog_fingerprint: Option<ExecutableFingerprint>,
+    /// When `model_catalog` was last confirmed by a live probe in this process.
+    catalog_refreshed_at: Option<Instant>,
+    /// Monotonic generation counter so a probe for a newer binary supersedes an
+    /// older in-flight probe.
+    catalog_probe_generation: u64,
+    /// Active probe generation, if a catalog probe is currently running.
+    catalog_probing_generation: Option<u64>,
+    /// Executable fingerprint targeted by the currently running probe.
+    catalog_probe_fingerprint: Option<ExecutableFingerprint>,
+    /// Maximum age of a live catalog probe before `model/list` re-probes.
+    catalog_refresh_ttl: Duration,
+    /// True until a live probe completes for this process lifetime or after a
+    /// backend binary change invalidates the catalog.
     catalog_stale: bool,
     /// ACP agent info and capabilities from its most recent initialization.
     acp_agent: Option<Value>,
@@ -347,16 +371,27 @@ impl Server {
         );
         let defaults = store.load_defaults(config.default_model.clone())?;
         let workspace_defaults = crate::sandbox::WorkspaceDefaults::load(store.root())?;
-        // Only reuse a cached catalog saved for the same backend executable, and
-        // never treat persisted ACP capabilities as authoritative before a live probe.
-        let model_catalog = store
-            .load_model_catalog()
-            .filter(|cached| {
-                cached.executable.as_deref() == Some(config.backend.executable.as_path())
-                    && (config.backend.protocol == BackendProtocol::Acp
-                        || !cached.models.is_empty())
-            })
-            .map(|cached| cached.models);
+        // Only reuse a cached catalog saved for the exact same resolved backend
+        // binary; an upgraded binary must probe fresh before answering model/list.
+        let current_fingerprint =
+            ExecutableFingerprint::capture(&config.backend.executable, config.path.as_deref());
+        let cached_catalog = store.load_model_catalog().filter(|cached| {
+            cached.executable.as_deref() == Some(config.backend.executable.as_path())
+                && (config.backend.protocol == BackendProtocol::Acp || !cached.models.is_empty())
+        });
+        let fingerprint_matches = cached_catalog.as_ref().is_some_and(|cached| {
+            current_fingerprint.is_some() && cached.executable_fingerprint == current_fingerprint
+        });
+        let (model_catalog, previous_catalog, catalog_fingerprint) = match cached_catalog {
+            Some(cached) if fingerprint_matches => (Some(cached.models), None, current_fingerprint),
+            Some(cached) => (None, Some(cached.models), None),
+            None => (None, None, None),
+        };
+        let catalog_refresh_ttl = std::env::var(CATALOG_REFRESH_TTL_ENV)
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(DEFAULT_CATALOG_REFRESH_TTL);
         // Compile the supported wire contracts once, before accepting connections.
         Schemas::get();
         Ok(Self {
@@ -365,7 +400,13 @@ impl Server {
             defaults,
             workspace_defaults,
             model_catalog,
-            catalog_probing: false,
+            previous_catalog,
+            catalog_fingerprint,
+            catalog_refreshed_at: None,
+            catalog_probe_generation: 0,
+            catalog_probing_generation: None,
+            catalog_probe_fingerprint: None,
+            catalog_refresh_ttl,
             catalog_stale: true,
             acp_agent: None,
             store,
@@ -576,7 +617,11 @@ impl Server {
                 Event::WriteFailed(failure) => {
                     self.write_failed(&failure.thread_id, &failure.error)
                 }
-                Event::ModelCatalog(result) => self.catalog_ready(result),
+                Event::ModelCatalog {
+                    generation,
+                    fingerprint,
+                    result,
+                } => self.catalog_ready(generation, fingerprint, result),
                 Event::Warning { thread_id, message } => {
                     self.emit(
                         &thread_id,
@@ -837,9 +882,20 @@ impl Server {
         }
     }
 
+    fn current_executable_fingerprint(&self) -> Option<ExecutableFingerprint> {
+        ExecutableFingerprint::capture(&self.config.backend.executable, self.config.path.as_deref())
+    }
+
     /// Read the model catalog from a short-lived Claude process.
-    fn probe_models(&mut self) {
-        self.catalog_probing = true;
+    fn probe_models(&mut self, recheck_primary: bool, fingerprint: Option<ExecutableFingerprint>) {
+        self.catalog_probe_generation = self.catalog_probe_generation.wrapping_add(1);
+        let generation = self.catalog_probe_generation;
+        self.catalog_probing_generation = Some(generation);
+        self.catalog_probe_fingerprint = fingerprint.clone();
+        let previous = self
+            .model_catalog
+            .clone()
+            .or_else(|| self.previous_catalog.clone());
         let options = SessionOptions {
             state_dir: self.store.root().to_path_buf(),
             sandbox: Default::default(),
@@ -876,19 +932,40 @@ impl Server {
                 let (mut backend, _events) = Backend::spawn(&config, &options).await?;
                 let mut initialization = backend.initialization().clone();
                 if config.protocol == BackendProtocol::Claude {
-                    discover_context_windows(&backend, &mut initialization).await;
+                    discover_context_windows(
+                        &backend,
+                        &mut initialization,
+                        previous.as_deref(),
+                        recheck_primary,
+                    )
+                    .await;
                 }
                 backend.terminate().await?;
                 anyhow::Ok(initialization)
             }
             .await
             .map_err(|error| format!("{error:#}"));
-            let _ = events.send(Event::ModelCatalog(initialization)).await;
+            let _ = events
+                .send(Event::ModelCatalog {
+                    generation,
+                    fingerprint,
+                    result: initialization,
+                })
+                .await;
         });
     }
 
-    fn catalog_ready(&mut self, initialization: Result<Value, String>) {
-        self.catalog_probing = false;
+    fn catalog_ready(
+        &mut self,
+        generation: u64,
+        fingerprint: Option<ExecutableFingerprint>,
+        initialization: Result<Value, String>,
+    ) {
+        if generation != self.catalog_probe_generation {
+            return;
+        }
+        self.catalog_probing_generation = None;
+        self.catalog_probe_fingerprint = None;
         let catalog = initialization
             .map_err(RpcError::internal)
             .and_then(|initialization| {
@@ -903,22 +980,33 @@ impl Server {
                     .ok_or_else(|| RpcError::internal("Claude returned no model catalog"))
             });
         if let Ok(mut models) = catalog.clone() {
-            if let Some(previous) = &self.model_catalog {
+            if let Some(previous) = self
+                .model_catalog
+                .as_deref()
+                .or(self.previous_catalog.as_deref())
+            {
                 preserve_context_windows(&mut models, previous);
             }
             self.model_catalog = Some(models.clone());
+            self.previous_catalog = None;
+            self.catalog_fingerprint = fingerprint.clone();
+            self.catalog_refreshed_at = Some(Instant::now());
             self.catalog_stale = false;
             let _ = self
                 .store
                 .save_model_catalog(&crate::store::CachedModelCatalog {
                     executable: Some(self.config.backend.executable.clone()),
+                    executable_fingerprint: fingerprint,
                     models,
                 });
         }
-        // A failed probe answers its waiters; the next request probes again.
+        // If a refresh probe fails while a same-binary cached catalog is still
+        // loaded, answer waiters from the cache; the next request probes again.
+        let fallback = catalog.is_err() && self.model_catalog.is_some();
         for (client, rpc_id, params) in std::mem::take(&mut self.catalog_waiters) {
             let page = match &catalog {
                 Ok(_) => self.model_page(&params),
+                Err(_) if fallback => self.model_page(&params),
                 Err(error) => Err(error.clone()),
             };
             self.send(
@@ -982,6 +1070,7 @@ impl Server {
                 .store
                 .save_model_catalog(&crate::store::CachedModelCatalog {
                     executable: Some(self.config.backend.executable.clone()),
+                    executable_fingerprint: self.catalog_fingerprint.clone(),
                     models: catalog.clone(),
                 });
         }
@@ -1545,11 +1634,13 @@ impl Server {
                     }
                 };
                 if became_ready
-                    && self.model_catalog.is_some()
+                    && (self.model_catalog.is_some() || self.previous_catalog.is_some())
                     && self.catalog_stale
-                    && !self.catalog_probing
+                    && self.catalog_probing_generation.is_none()
                 {
-                    self.probe_models();
+                    let current_fingerprint = self.current_executable_fingerprint();
+                    let recheck_primary = self.model_catalog.is_none();
+                    self.probe_models(recheck_primary, current_fingerprint);
                 }
             }
             return;
@@ -3360,17 +3451,33 @@ impl Server {
                         ),
                     });
                 }
-                if self.model_catalog.is_some() {
-                    if self.catalog_stale && !self.catalog_probing {
-                        self.probe_models();
+                let current_fingerprint = self.current_executable_fingerprint();
+                let binary_changed = self.model_catalog.is_some()
+                    && (current_fingerprint.is_none()
+                        || self.catalog_fingerprint != current_fingerprint);
+                if binary_changed {
+                    if let Some(previous) = self.model_catalog.take() {
+                        self.previous_catalog = Some(previous);
                     }
+                    self.catalog_fingerprint = None;
+                    self.catalog_refreshed_at = None;
+                    self.catalog_stale = true;
+                }
+                let expired = self
+                    .catalog_refreshed_at
+                    .is_none_or(|refreshed| refreshed.elapsed() >= self.catalog_refresh_ttl);
+                let needs_refresh = self.model_catalog.is_none() || self.catalog_stale || expired;
+                if !needs_refresh {
                     return self.model_page(p).map(Some);
                 }
-                // Probing starts a Claude process; other threads must not wait for it.
+                // Probing starts a Claude/ACP process; other threads must not wait for it.
                 self.catalog_waiters
                     .push((client, rpc_id.clone(), p.clone()));
-                if !self.catalog_probing {
-                    self.probe_models();
+                let probe_matches_current = self.catalog_probing_generation.is_some()
+                    && self.catalog_probe_fingerprint == current_fingerprint;
+                if !probe_matches_current {
+                    let recheck_primary = binary_changed || self.model_catalog.is_none();
+                    self.probe_models(recheck_primary, current_fingerprint);
                 }
                 Ok(None)
             }
@@ -8310,16 +8417,49 @@ impl RunState {
 
 /// Probe per-model context windows on a freshly spawned Claude process without
 /// running any model turns. Bounded so an older or slow CLI never stalls login.
-async fn discover_context_windows(backend: &Backend, initialization: &mut Value) {
+async fn discover_context_windows(
+    backend: &Backend,
+    initialization: &mut Value,
+    previous: Option<&[Value]>,
+    recheck_primary: bool,
+) {
     let Some(models) = initialization["models"].as_array_mut() else {
         return;
     };
+    if let Some(previous) = previous {
+        preserve_context_windows(models, previous);
+        if recheck_primary {
+            for model in models.iter_mut() {
+                if model["overflow"] != true
+                    && let Some(object) = model.as_object_mut()
+                {
+                    object.remove("contextWindow");
+                }
+            }
+        }
+    }
+    if models
+        .iter()
+        .all(|model| model["contextWindow"].as_u64().is_some())
+    {
+        return;
+    }
+    let mut probed_resolved: HashMap<String, u64> = HashMap::new();
     let _ = tokio::time::timeout(Duration::from_secs(15), async {
         // Quick feature check: older CLIs reject `get_context_usage` immediately.
         if backend.context_window().await.is_err() {
             return;
         }
         for model in models.iter_mut() {
+            if model["contextWindow"].as_u64().is_some() {
+                continue;
+            }
+            if let Some(resolved) = model["resolvedModel"].as_str()
+                && let Some(&window) = probed_resolved.get(resolved)
+            {
+                model["contextWindow"] = json!(window);
+                continue;
+            }
             let Some(value) = model["value"].as_str().map(str::to_owned) else {
                 continue;
             };
@@ -8332,6 +8472,9 @@ async fn discover_context_windows(backend: &Backend, initialization: &mut Value)
             match backend.context_window().await {
                 Ok(Some(window)) => {
                     model["contextWindow"] = json!(window);
+                    if let Some(resolved) = model["resolvedModel"].as_str() {
+                        probed_resolved.insert(resolved.to_owned(), window);
+                    }
                 }
                 Ok(None) => {}
                 Err(_) if !backend.is_running() => break,
