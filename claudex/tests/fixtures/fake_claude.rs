@@ -165,22 +165,33 @@ fn main() {
                             continue;
                         }
                         println!("fake diagnostic before initialization");
-                        let mut models = vec![
-                            json!({"value":"fake-claude","displayName":"Fake Claude","description":"Deterministic test backend"}),
-                        ];
-                        for (value, display) in [
-                            ("opus", "Opus test"),
-                            ("fable", "Fable test"),
-                            ("sonnet", "Sonnet test"),
-                            ("haiku", "Haiku test"),
-                        ] {
-                            let mut model = json!({"value":value,"displayName":display,"description":"Fixture model",
-                                "supportedEffortLevels":["low","medium","high","xhigh","max"]});
-                            if value == "opus" {
-                                model["supportsFastMode"] = json!(true);
+                        let models = if let Some(path) = args
+                            .iter()
+                            .find_map(|arg| arg.strip_prefix("--fake-models-file="))
+                        {
+                            serde_json::from_str::<Vec<Value>>(
+                                &std::fs::read_to_string(path).expect("read --fake-models-file"),
+                            )
+                            .expect("parse --fake-models-file")
+                        } else {
+                            let mut models = vec![
+                                json!({"value":"fake-claude","displayName":"Fake Claude","description":"Deterministic test backend"}),
+                            ];
+                            for (value, display) in [
+                                ("opus", "Opus test"),
+                                ("fable", "Fable test"),
+                                ("sonnet", "Sonnet test"),
+                                ("haiku", "Haiku test"),
+                            ] {
+                                let mut model = json!({"value":value,"displayName":display,"description":"Fixture model",
+                                    "supportedEffortLevels":["low","medium","high","xhigh","max"]});
+                                if value == "opus" {
+                                    model["supportsFastMode"] = json!(true);
+                                }
+                                models.push(model);
                             }
-                            models.push(model);
-                        }
+                            models
+                        };
                         emit(
                             json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":{"commands":[],"models":models}}}),
                         );

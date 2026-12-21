@@ -299,14 +299,27 @@ impl Client {
     }
 
     async fn spawn_with_env(state: &Path, extra: &[&str], env: &[(&str, &Path)]) -> Self {
+        Self::spawn_with_claude(
+            state,
+            Path::new(env!("CARGO_BIN_EXE_fake-claude")),
+            extra,
+            env,
+        )
+        .await
+    }
+
+    async fn spawn_with_claude(
+        state: &Path,
+        claude: &Path,
+        extra: &[&str],
+        env: &[(&str, &Path)],
+    ) -> Self {
         schemas();
         let mut child = Command::new(env!("CARGO_BIN_EXE_comradex"))
             .arg("desktop")
+            .args(["app-server", "--stdio", "--claude"])
+            .arg(claude)
             .args([
-                "app-server",
-                "--stdio",
-                "--claude",
-                env!("CARGO_BIN_EXE_fake-claude"),
                 "--model",
                 "fake-claude",
                 "--initialize-timeout-seconds",
@@ -4699,4 +4712,192 @@ async fn codex_0179_protocol_deferred_images_revision_metadata_terminals_and_clo
     assert_eq!(closed["params"]["threadId"], thread);
 
     client.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn model_catalog_refreshes_immediately_when_claude_symlink_upgrades_live_or_across_restart() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let state = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let v1_models = bin.path().join("v1-models.json");
+    let v2_models = bin.path().join("v2-models.json");
+    std::fs::write(
+        &v1_models,
+        json!([
+            {"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5","description":"Old opus","supportedEffortLevels":["low","medium","high","xhigh","max"]},
+            {"value":"sonnet","resolvedModel":"claude-sonnet-5-5","displayName":"Sonnet 5.5","description":"Old sonnet","supportedEffortLevels":["low","medium","high","xhigh","max"]}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &v2_models,
+        json!([
+            {"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus 5.6","description":"New opus","supportedEffortLevels":["low","medium","high","xhigh","max"]},
+            {"value":"claude-opus-5-5","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5","description":"Previous opus","supportedEffortLevels":["low","medium","high","xhigh","max"]},
+            {"value":"sonnet","resolvedModel":"claude-sonnet-5-6","displayName":"Sonnet 5.6","description":"New sonnet","supportedEffortLevels":["low","medium","high","xhigh","max"]}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+
+    let fake = env!("CARGO_BIN_EXE_fake-claude");
+    let v1_bin = bin.path().join("claude-2.1.353");
+    let v2_bin = bin.path().join("claude-2.1.354");
+    for (script, models_file) in [(&v1_bin, &v1_models), (&v2_bin, &v2_models)] {
+        std::fs::write(
+            script,
+            format!(
+                "#!/bin/sh\nexec \"{fake}\" --fake-models-file=\"{}\" \"$@\"\n",
+                models_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let claude_link = bin.path().join("claude");
+    symlink(&v1_bin, &claude_link).unwrap();
+
+    // 1. Live daemon picks up a symlink upgrade on the very next model/list
+    // without waiting for TTL expiry or restarting the server.
+    let mut client = Client::spawn_with_claude(state.path(), &claude_link, &[], &[]).await;
+    client.initialize().await;
+    let first = client.ok("model/list", json!({})).await;
+    let opus_v1 = first["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "opus")
+        .expect("opus in v1 catalog");
+    assert_eq!(opus_v1["displayName"], "Opus 5.5", "{first}");
+
+    std::fs::remove_file(&claude_link).unwrap();
+    symlink(&v2_bin, &claude_link).unwrap();
+
+    let second = client.ok("model/list", json!({})).await;
+    let data = second["data"].as_array().unwrap();
+    let opus_v2 = data
+        .iter()
+        .find(|m| m["id"] == "opus")
+        .expect("opus in v2 catalog");
+    assert_eq!(opus_v2["displayName"], "Opus 5.6", "{second}");
+    assert!(
+        data.iter().any(|m| m["id"] == "claude-opus-5-5"),
+        "{second}"
+    );
+    client.close().await;
+
+    // 2. Restarting after a binary upgrade does not serve the previous binary's
+    // persisted model-catalog.json on the first model/list.
+    std::fs::remove_file(&claude_link).unwrap();
+    symlink(&v1_bin, &claude_link).unwrap();
+
+    let mut restarted = Client::spawn_with_claude(state.path(), &claude_link, &[], &[]).await;
+    restarted.initialize().await;
+    let after_restart = restarted.ok("model/list", json!({})).await;
+    let opus_after = after_restart["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "opus")
+        .expect("opus after restart");
+    assert_eq!(opus_after["displayName"], "Opus 5.5", "{after_restart}");
+    restarted.close().await;
+
+    // 3. A legacy model-catalog.json without executable_fingerprint is treated
+    // as untrusted on startup and probed fresh before answering model/list.
+    std::fs::remove_file(&claude_link).unwrap();
+    symlink(&v2_bin, &claude_link).unwrap();
+    std::fs::write(
+        state.path().join("model-catalog.json"),
+        json!({
+            "executable": claude_link,
+            "models": [
+                {"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5","description":"Legacy cache"}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut legacy = Client::spawn_with_claude(state.path(), &claude_link, &[], &[]).await;
+    legacy.initialize().await;
+    let after_legacy = legacy.ok("model/list", json!({})).await;
+    let opus_legacy = after_legacy["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "opus")
+        .expect("opus after legacy cache");
+    assert_eq!(opus_legacy["displayName"], "Opus 5.6", "{after_legacy}");
+    legacy.close().await;
+}
+
+#[tokio::test]
+async fn model_catalog_refreshes_same_binary_changes_after_ttl_and_on_restart() {
+    let opus_display = |listed: &Value| -> String {
+        listed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "opus")
+            .expect("opus in model/list")["displayName"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let state = tempfile::tempdir().unwrap();
+    let models_file = state.path().join("dynamic-models.json");
+    std::fs::write(
+        &models_file,
+        json!([
+            {"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5","description":"Initial","supportedEffortLevels":["low","medium","high","xhigh","max"]}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let models_arg = format!("--claude-arg=--fake-models-file={}", models_file.display());
+
+    let mut client = Client::spawn_with_env(
+        state.path(),
+        &[&models_arg],
+        &[("CLAUDEX_MODEL_CATALOG_TTL_MS", Path::new("100"))],
+    )
+    .await;
+    client.initialize().await;
+    let initial = client.ok("model/list", json!({})).await;
+    assert_eq!(opus_display(&initial), "Opus 5.5", "{initial}");
+
+    // Server-side catalog changes without a binary upgrade become visible once
+    // the refresh TTL elapses, without restarting the server.
+    std::fs::write(
+        &models_file,
+        json!([
+            {"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus 5.6","description":"Rolled out","supportedEffortLevels":["low","medium","high","xhigh","max"]}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let refreshed = client.ok("model/list", json!({})).await;
+    assert_eq!(opus_display(&refreshed), "Opus 5.6", "{refreshed}");
+    client.close().await;
+
+    // On restart, even with the same binary, the first model/list waits for
+    // the live refresh rather than serving stale disk data to the picker.
+    std::fs::write(
+        &models_file,
+        json!([
+            {"value":"opus","resolvedModel":"claude-opus-5-7","displayName":"Opus 5.7","description":"Next","supportedEffortLevels":["low","medium","high","xhigh","max"]}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let mut restarted = Client::spawn_with_args(state.path(), &[&models_arg]).await;
+    restarted.initialize().await;
+    let after_restart = restarted.ok("model/list", json!({})).await;
+    assert_eq!(opus_display(&after_restart), "Opus 5.7", "{after_restart}");
+    restarted.close().await;
 }
