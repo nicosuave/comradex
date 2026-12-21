@@ -3763,6 +3763,9 @@ impl Records {
                     && !excluded.contains(r.id())
                     && r.archived == p["archived"].as_bool().unwrap_or(false)
                     && !r.ephemeral()
+                    // An abandoned desktop prewarm would otherwise show as an
+                    // untitled row named after its working directory.
+                    && !r.is_unstarted()
                     && p.get("projectId")
                         .is_none_or(|v| *v == r.thread["projectId"])
                     // Present and null selects unsectioned threads.

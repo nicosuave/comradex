@@ -393,6 +393,17 @@ impl Desktop {
             .to_owned()
     }
 
+    /// A facade lists a thread only once it holds a turn, a name, or a section.
+    async fn named_thread(&mut self, params: Value) -> String {
+        let thread = self.thread(params).await;
+        self.ok(
+            "thread/name/set",
+            json!({"threadId": thread, "name": "Listed"}),
+        )
+        .await;
+        thread
+    }
+
     async fn turn(&mut self, thread: &str, model: &str, text: &str) -> Value {
         self.call(
             "turn/start",
@@ -2832,7 +2843,7 @@ async fn selected_local_acp_models_join_the_picker_and_adopt_only_their_own_chat
     assert_eq!(defaults.len(), 1);
     assert_eq!(defaults[0]["id"], "gpt-fake");
 
-    let claude = desktop.thread(json!({"model":"opus"})).await;
+    let claude = desktop.named_thread(json!({"model":"opus"})).await;
     let denied = desktop
         .call(
             "thread/start",
@@ -3387,7 +3398,7 @@ async fn excluded_threads_are_removed_before_paging_a_facade_only_result() {
     for model in ["opus", "opus", "fake-a"] {
         remaining.insert(
             desktop
-                .thread(json!({"model":model,"sandbox":"danger-full-access"}))
+                .named_thread(json!({"model":model,"sandbox":"danger-full-access"}))
                 .await,
         );
     }
@@ -3416,9 +3427,9 @@ async fn excluded_threads_are_removed_before_paging_a_facade_only_result() {
 async fn excluded_thread_pages_resume_inside_a_native_window_in_both_directions() {
     let facade = Facade::start(env!("CARGO_BIN_EXE_fake-claude")).await;
     let mut desktop = Desktop::connect(&facade.socket, 5).await;
-    let excluded = desktop.thread(json!({"model":"opus"})).await;
+    let excluded = desktop.named_thread(json!({"model":"opus"})).await;
     let native = desktop.thread(json!({"model":"gpt-fake"})).await;
-    let claude = desktop.thread(json!({"model":"opus"})).await;
+    let claude = desktop.named_thread(json!({"model":"opus"})).await;
     let mut expected = vec![native, claude];
     expected.extend((0..5).rev().map(|n| format!("codex-seed-{n:03}")));
     for direction in ["desc", "asc"] {
@@ -3448,9 +3459,9 @@ async fn mixed_thread_lists_apply_id_filters_to_every_backend() {
     let facade = Facade::start_with_local_acp().await;
     let mut desktop = Desktop::connect(&facade.socket, 0).await;
     let native = desktop.thread(json!({"model":"gpt-fake"})).await;
-    let claude = desktop.thread(json!({"model":"opus"})).await;
+    let claude = desktop.named_thread(json!({"model":"opus"})).await;
     let acp = desktop
-        .thread(json!({"model":"fake-a","sandbox":"danger-full-access"}))
+        .named_thread(json!({"model":"fake-a","sandbox":"danger-full-access"}))
         .await;
     let both = desktop
         .ok(
@@ -3664,8 +3675,8 @@ async fn claude_threads_share_codex_sections_through_the_router() {
     let facade = Facade::start(env!("CARGO_BIN_EXE_fake-claude")).await;
     let mut desktop = Desktop::connect(&facade.socket, 0).await;
     let codex = desktop.thread(json!({"model": "gpt-fake"})).await;
-    let claude = desktop.thread(json!({"model": "opus"})).await;
-    let second = desktop.thread(json!({"model": "opus"})).await;
+    let claude = desktop.named_thread(json!({"model": "opus"})).await;
+    let second = desktop.named_thread(json!({"model": "opus"})).await;
     desktop
         .ok(
             "thread/section/move",

@@ -674,6 +674,21 @@ impl Record {
         self.thread["threadSource"] == "subagent" || crate::subagents::is_child(self)
     }
 
+    /// A user thread that was started but never given a turn, a queued
+    /// message, a name, or a section. The desktop starts one per composer
+    /// before the user sends anything and abandons it when the chat begins on
+    /// another thread. Codex never lists these; the record stays readable and
+    /// resumable by id.
+    pub fn is_unstarted(&self) -> bool {
+        let blank = |field: &str| self.thread[field].as_str().is_none_or(str::is_empty);
+        self.turns.is_empty()
+            && self.queued_submissions.is_empty()
+            && blank("preview")
+            && blank("name")
+            && self.thread["section"].is_null()
+            && !self.is_subagent()
+    }
+
     /// As in Codex, only durable user threads have read state; subagent and
     /// other-source threads have no notification policy to apply.
     pub fn read_state(&self) -> Option<Value> {
