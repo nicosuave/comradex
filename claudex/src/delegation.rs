@@ -28,6 +28,11 @@ pub const LEGACY_NAMESPACE: &str = "claudex_agents";
 pub(crate) const SERVER_SCOPE: &str = "app-server";
 /// Parents outside the router (Claude Code, Antigravity) are not native threads.
 pub const EXTERNAL_PREFIX: &str = "external:";
+/// How the host of outside sessions names itself to the services it uses.
+pub const EXTERNAL_CLIENT: &str = "comradex_agents";
+/// Marks an answer that the host gave because nobody could be asked.
+pub const REFUSED: &str = "comradexRefused";
+pub const MAX_REFUSALS: usize = 20;
 pub const MAX_DEPTH: u64 = 8;
 pub const MAX_RUNNING: usize = 10;
 
@@ -707,9 +712,30 @@ pub struct Agent {
     pub spawn_accepted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<WorktreeRecord>,
+    /// What the current turn was refused because nobody could be asked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refusals: Vec<String>,
 }
 
 impl Agent {
+    pub fn begin_turn(&mut self, turn: &str) {
+        if self.turn_id.as_deref() != Some(turn) {
+            self.refusals.clear();
+            self.turn_id = Some(turn.to_owned());
+        }
+    }
+
+    /// Returns false when `turn` is over and another has begun, or when enough
+    /// refusals are recorded.
+    pub fn refuse(&mut self, turn: Option<&str>, request: &str) -> bool {
+        let current = turn.is_some() && self.turn_id.as_deref() == turn;
+        if !current || self.refusals.len() >= MAX_REFUSALS {
+            return false;
+        }
+        self.refusals.push(request.to_owned());
+        true
+    }
+
     pub fn check_acp_report(&mut self) {
         if self.harness != Harness::Acp || self.status != "completed" {
             return;
@@ -759,6 +785,9 @@ impl Agent {
                 value["worktree_cwd"] = json!(worktree.cwd());
             }
         }
+        if !self.refusals.is_empty() {
+            value["declined_requests"] = json!(self.refusals);
+        }
         if let Some(first) = pending.first() {
             value["pending_request"] = first.to_json();
             value["pending_requests"] =
@@ -776,6 +805,11 @@ impl Agent {
     /// parent chat to show it under, so it stays an ordinary visible chat.
     pub fn is_external(&self) -> bool {
         self.parent.starts_with(EXTERNAL_PREFIX)
+    }
+    /// Whether an outside session can address this agent: its own agents, and
+    /// all that those started.
+    pub fn serves_external(&self) -> bool {
+        self.root.starts_with(EXTERNAL_PREFIX)
     }
     pub fn decorate(&self, thread: &mut Value) {
         if self.is_external() {

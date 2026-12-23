@@ -387,6 +387,99 @@ async fn outside_sessions_run_agents_as_tasks() {
 }
 
 #[tokio::test]
+async fn follow_ups_to_nested_agents_have_their_own_tasks() {
+    let daemon = Daemon::start().await;
+    let mut claude = daemon.session("session-a", "cli", &[]);
+    let script = json!([
+        {"tool":"spawn_agent","arguments":{"harness":"codex","model":"gpt-fake","message":"hello"}},
+        {"tool":"wait_agent","arguments":{"agent_id":"$agent"}}
+    ]);
+    let lead = claude
+        .task(
+            "spawn_agent",
+            spawn("lead", &format!("delegate-script:{script}")),
+        )
+        .await;
+    claude.until(&lead, "completed").await;
+    let lead_id = lead.split('.').nth(1).unwrap();
+    let listed = result(&claude.call("list_agents", json!({})).await);
+    let nested = listed["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["parent_thread_id"] == lead_id)
+        .unwrap()["agent_id"]
+        .clone();
+
+    // The agent that started it is done, so its question needs its own task.
+    let ask = json!({"agent_id":nested,"message":"permission"});
+    let first = claude.task("followup_task", ask).await;
+    let waiting = claude.until(&first, "input_required").await;
+    let requests = waiting["inputRequests"].as_object().unwrap();
+    let key = requests.keys().next().unwrap();
+    let answer = json!({"taskId":first,"inputResponses":{key.as_str():{
+        "action":"accept","content":{"decision":"Allow once"}}}});
+    claude.request("tasks/update", answer).await;
+    let done = claude.until(&first, "completed").await;
+    assert_eq!(text(&done["result"]), "Native Codex approved");
+
+    let again = json!({"agent_id":nested,"message":"again"});
+    let second = claude.task("followup_task", again).await;
+    assert_ne!(first, second);
+    let done = claude.until(&second, "completed").await;
+    assert_eq!(text(&done["result"]), "Codex: again");
+    let kept = claude.until(&first, "completed").await;
+    assert_eq!(text(&kept["result"]), "Native Codex approved");
+}
+
+#[tokio::test]
+async fn refusals_stay_with_the_work_that_asked() {
+    let mut daemon = Daemon::start().await;
+    let mut claude = daemon.session("session-a", "cli", &[]);
+    let task = claude
+        .task("spawn_agent", spawn("scout", "permission"))
+        .await;
+    claude.until(&task, "input_required").await;
+
+    // The session moves to an app that cannot show the pending question.
+    let mut desktop = daemon.session("session-a", "claude-desktop", &[]);
+    let resumed = desktop.request("tasks/get", json!({"taskId":task})).await;
+    assert_ne!(resumed["result"]["status"], "input_required", "{resumed}");
+    let done = desktop.until(&task, "completed").await;
+    let refused = text(&done["result"]).to_owned();
+    assert!(
+        refused.starts_with("Native Codex denied") && refused.contains("run printf fixture"),
+        "{refused}"
+    );
+
+    // The refusal outlives a restart.
+    daemon.restart().await;
+    let done = desktop.until(&task, "completed").await;
+    assert_eq!(text(&done["result"]), refused);
+
+    // Without tasks, it is reported once and not with later work.
+    let mut plain = daemon.session("session-b", "cli", &[]);
+    plain.meta["io.modelcontextprotocol/clientCapabilities"]["extensions"] = json!({});
+    plain
+        .call("spawn_agent", spawn("scout", "permission"))
+        .await;
+    let wait = json!({"agent_id":"scout"});
+    let waited = result(&plain.call("wait_agent", wait.clone()).await);
+    assert_eq!(waited["report"], "Native Codex denied", "{waited}");
+    assert!(
+        waited["declined_requests"]
+            .to_string()
+            .contains("run printf fixture"),
+        "{waited}"
+    );
+    let again = json!({"agent_id":"scout","message":"again"});
+    plain.call("followup_task", again).await;
+    let waited = plain.call("wait_agent", wait).await;
+    assert!(text(&waited).contains("Codex: again"), "{waited}");
+    assert!(!text(&waited).contains("printf fixture"), "{waited}");
+}
+
+#[tokio::test]
 async fn blocking_sessions_hold_calls_and_ask_during_them() {
     let daemon = Daemon::start().await;
     // Claude Code's own variables must not apply when it launched the client.

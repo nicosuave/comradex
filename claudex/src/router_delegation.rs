@@ -77,6 +77,9 @@ struct Call {
     child: Option<String>,
     queued_count: usize,
     collab_started_ms: Option<u64>,
+    /// An outside caller's own workspace and permissions. Connections of one
+    /// session may differ, so no other call may change these meanwhile.
+    snapshot: Option<Value>,
     phase: CallPhase,
 }
 
@@ -472,25 +475,31 @@ impl Router {
             arguments["agent_id"] = json!(agent.id);
         }
         self.agents
-            .snapshots
-            .insert(call.parent.clone(), call.snapshot);
-        self.agents.stale_snapshots.remove(&call.parent);
-        self.agents
             .active
             .entry(call.parent.clone())
             .or_insert_with(|| "external".into());
-        self.agent_call(Side::Codex, call.parent, call.name, arguments, reply);
+        self.agent_call_with(
+            Side::Codex,
+            call.parent,
+            call.name,
+            arguments,
+            reply,
+            Some(call.snapshot),
+        );
     }
 
-    /// The outside session and top-level agent behind a request from `thread`,
-    /// which may be a nested agent or a harness's own subagent.
+    /// The outside session behind a request from `thread`, and the agents it
+    /// concerns: the one asking, then each one's parent up to that session.
+    /// `thread` may also be a harness's own subagent.
     pub(super) fn external_owner(&self, thread: &str) -> Option<Value> {
         let mut current = thread;
+        let mut agents = Vec::new();
         for _ in 0..=2 * delegation::MAX_DEPTH {
             if let Some(agent) = self.agents.registry.agents.get(current) {
+                agents.push(json!({"agent_id":agent.id,"name":agent.name,
+                    "turn_id":agent.turn_id}));
                 if agent.is_external() {
-                    return Some(json!({"session":agent.parent,"agent_id":agent.id,
-                        "name":agent.name}));
+                    return Some(json!({"session":agent.parent,"agents":agents}));
                 }
                 current = &agent.parent;
             } else {
@@ -498,6 +507,36 @@ impl Router {
             }
         }
         None
+    }
+
+    /// Keep what an agent was refused with the turn that asked for it.
+    pub(super) fn agent_refused(&mut self, refused: &Value) {
+        let request = refused["request"].as_str().unwrap_or("a request");
+        for owner in refused["agents"].as_array().into_iter().flatten() {
+            let agent = owner["agent_id"]
+                .as_str()
+                .and_then(|id| self.agents.registry.agents.get_mut(id));
+            if let Some(agent) = agent
+                && agent.refuse(owner["turn_id"].as_str(), request)
+            {
+                let updated = agent.clone();
+                if let Err(error) = self.agents.registry.save(&updated) {
+                    note!("Cannot persist delegation state: {error:#}");
+                }
+                self.publish_agent_update(updated, false);
+            }
+        }
+    }
+
+    /// The caller's confirmed workspace and permissions.
+    fn caller_snapshot(&self, call: &str) -> Option<&Value> {
+        let call = self.agents.pending.get(call)?;
+        call.snapshot.as_ref().or_else(|| {
+            self.agents
+                .snapshots
+                .get(&call.parent)
+                .filter(|_| !self.agents.stale_snapshots.contains(&call.parent))
+        })
     }
 
     fn dispatch_mcp(&mut self, parent: String, call: McpCall) {
@@ -660,7 +699,7 @@ impl Router {
         {
             state["activity"] = json!(activity);
         }
-        if agent.is_external() {
+        if agent.serves_external() {
             // The agent host tells one task's result from the next by turn.
             state["turn_id"] = json!(agent.turn_id);
         }
@@ -898,6 +937,18 @@ impl Router {
         arguments: Value,
         reply: Reply,
     ) {
+        self.agent_call_with(side, parent, name, arguments, reply, None);
+    }
+
+    fn agent_call_with(
+        &mut self,
+        side: Side,
+        parent: String,
+        name: String,
+        arguments: Value,
+        reply: Reply,
+        snapshot: Option<Value>,
+    ) {
         let validation = delegation::validate(&name, &arguments).and_then(|_| {
             if self
                 .threads
@@ -965,6 +1016,7 @@ impl Router {
                 child: None,
                 queued_count: 0,
                 collab_started_ms,
+                snapshot,
                 phase: CallPhase::Simple,
             },
         );
@@ -1298,9 +1350,7 @@ impl Router {
                 child: agent.id.clone(),
                 launch_guard: Some(launch_guard),
             };
-            let parent_confirmed = self.agents.snapshots.contains_key(&parent)
-                && !self.agents.stale_snapshots.contains(&parent);
-            if !parent_confirmed {
+            if self.caller_snapshot(&id).is_none() {
                 if side != Side::Codex {
                     self.agent_request(
                         side,
@@ -1473,13 +1523,7 @@ impl Router {
                             call: call.clone(),
                             harness,
                         };
-                        if let Some(snapshot) = self
-                            .agents
-                            .snapshots
-                            .get(&parent)
-                            .filter(|_| !self.agents.stale_snapshots.contains(&parent))
-                            .cloned()
-                        {
+                        if let Some(snapshot) = self.caller_snapshot(&call).cloned() {
                             self.agent_continue(source, step, Ok(snapshot));
                         } else if source != Side::Codex {
                             self.agent_request(
@@ -1760,7 +1804,7 @@ impl Router {
                             agent.spawn_accepted = true;
                         }
                         if let Some(turn) = result["turn"]["id"].as_str() {
-                            agent.turn_id = Some(turn.into());
+                            agent.begin_turn(turn);
                             if agent.running() {
                                 agent.status = "running".into();
                                 sync_spawn_item_state(agent);
@@ -1856,17 +1900,12 @@ impl Router {
                 }
             }
             Step::Resumed { call, child, scope } => {
-                let Some(parent) = self
-                    .agents
-                    .pending
-                    .get(&call)
-                    .map(|pending| pending.parent.clone())
-                else {
+                if !self.agents.pending.contains_key(&call) {
                     if let Some(scope) = scope {
                         self.agents.bridges.remove(&scope);
                     }
                     return;
-                };
+                }
                 let snapshot = match result {
                     Ok(snapshot) => snapshot,
                     Err(error) => {
@@ -1877,11 +1916,7 @@ impl Router {
                         return;
                     }
                 };
-                let parent_snapshot = self
-                    .agents
-                    .snapshots
-                    .get(&parent)
-                    .filter(|_| !self.agents.stale_snapshots.contains(&parent));
+                let parent_snapshot = self.caller_snapshot(&call);
                 let worktree_cwd = self
                     .agents
                     .registry
@@ -1897,11 +1932,12 @@ impl Router {
                     (Ok(child_perms), Some(Ok(parent_perms)))
                         if delegation::permissions_within(&child_perms, &parent_perms, worktree_cwd)
                 );
+                let unconfirmed = parent_snapshot.is_none();
                 if !matched {
                     if let Some(scope) = scope {
                         self.agents.bridges.remove(&scope);
                     }
-                    let message = if parent_snapshot.is_none() {
+                    let message = if unconfirmed {
                         "The native server has not confirmed the parent's current permissions; refresh its settings between turns before delegating"
                     } else {
                         "Native child settings differ from the parent's effective permissions; follow-up was not submitted"
@@ -1930,6 +1966,7 @@ impl Router {
                 agent.status = "starting".into();
                 agent.report = None;
                 agent.turn_id = None;
+                agent.refusals.clear();
                 agent.owner_pid = self.owner_pid;
                 sync_spawn_item_state(agent);
                 let updated = agent.clone();
@@ -1981,7 +2018,10 @@ impl Router {
                             && snapshot["thread"]["status"]["type"] == "active"
                         {
                             if let Some(agent) = self.agents.registry.agents.get_mut(&child) {
-                                agent.turn_id = turn["id"].as_str().map(str::to_owned);
+                                match turn["id"].as_str() {
+                                    Some(turn) => agent.begin_turn(turn),
+                                    None => agent.turn_id = None,
+                                }
                             }
                             self.interrupt_agent_native(&child);
                         } else {
@@ -2163,6 +2203,7 @@ impl Router {
             idempotency_key: spawn.idempotency_key,
             spawn_accepted: false,
             worktree,
+            refusals: vec![],
         };
         let mut message = json!({"method":"thread/start","params":params});
         let scope = match self.prepare_agent_tools(spawn.target, &mut message) {
@@ -2205,7 +2246,6 @@ impl Router {
         let Some(pending) = self.agents.pending.get(call) else {
             return;
         };
-        let parent = pending.parent.clone();
         let query = pending.arguments["query"]
             .as_str()
             .map(str::to_ascii_lowercase);
@@ -2311,23 +2351,18 @@ impl Router {
                 "models": models,
             }));
         }
-        let caller_ceiling = self
-            .agents
-            .snapshots
-            .get(&parent)
-            .filter(|_| !self.agents.stale_snapshots.contains(&parent))
-            .map(|snap| {
-                let sandbox = match snap["sandbox"]["type"].as_str() {
-                    Some("readOnly") => json!("read-only"),
-                    Some("workspaceWrite") => json!("workspace-write"),
-                    Some("dangerFullAccess") => json!("danger-full-access"),
-                    other => json!(other),
-                };
-                json!({
-                    "sandbox": sandbox,
-                    "approval_policy": snap["approvalPolicy"],
-                })
-            });
+        let caller_ceiling = self.caller_snapshot(call).map(|snap| {
+            let sandbox = match snap["sandbox"]["type"].as_str() {
+                Some("readOnly") => json!("read-only"),
+                Some("workspaceWrite") => json!("workspace-write"),
+                Some("dangerFullAccess") => json!("danger-full-access"),
+                other => json!(other),
+            };
+            json!({
+                "sandbox": sandbox,
+                "approval_policy": snap["approvalPolicy"],
+            })
+        });
         // Surface any self-hosted local provider (e.g. MLX) models explicitly
         // as non-delegatable picker models so discovery matches the UI cleanly.
         let non_delegatable_local_models: Vec<Value> = self
@@ -2563,7 +2598,7 @@ impl Router {
                     }
                     if self.agents.owned.contains(thread) {
                         if let Some(agent) = self.agents.registry.agents.get_mut(thread) {
-                            agent.turn_id = Some(turn.into());
+                            agent.begin_turn(turn);
                             agent.status = "running".into();
                             agent.spawn_accepted = true;
                             sync_spawn_item_state(agent);
@@ -4156,6 +4191,7 @@ mod tests {
                 idempotency_key: None,
                 spawn_accepted: true,
                 worktree: None,
+                refusals: vec![],
             };
             router.agents.registry.save(&agent).unwrap();
             router.agents.registry.agents.insert(id.clone(), agent);
@@ -4276,6 +4312,54 @@ mod tests {
             started_events[0]["params"]["thread"]["source"]["subAgent"]["thread_spawn"]["parent_thread_id"],
             parent
         );
+    }
+
+    #[test]
+    fn an_outside_call_keeps_its_own_workspace_and_permissions() {
+        let (client, _client_rx) = mpsc::channel(64);
+        let (codex, mut codex_rx) = mpsc::channel(64);
+        let mut router = Router::new(client, codex, HashMap::new(), Vec::new());
+        let (reply, _replies) = mpsc::channel(8);
+        let folders = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let [new, old] = folders
+            .each_ref()
+            .map(|folder| folder.path().to_str().unwrap());
+        let call = |router: &mut Router, name: &str, cwd: &str, sandbox: &str, arguments| {
+            let mut snapshot = full_access_snapshot("unused", cwd);
+            snapshot["sandbox"] = json!({"type":sandbox,"networkAccess":false});
+            router.external_agent_call(ExternalCall {
+                parent: "external:session".into(),
+                snapshot,
+                name: name.into(),
+                arguments,
+                reply: reply.clone(),
+            });
+        };
+        call(
+            &mut router,
+            "spawn_agent",
+            new,
+            "readOnly",
+            json!({"harness":"codex","model":"gpt-test","name":"worker","message":"work"}),
+        );
+        let models = codex_rx.try_recv().unwrap();
+        assert_eq!(models["method"], "model/list");
+        // Another connection of the same session calls before the models arrive.
+        call(
+            &mut router,
+            "list_agents",
+            old,
+            "dangerFullAccess",
+            json!({}),
+        );
+        router.backend_message(
+            Side::Codex,
+            json!({"id":models["id"],"result":{"data":[{"id":"gpt-test"}]}}),
+        );
+        let start = codex_rx.try_recv().unwrap();
+        assert_eq!(start["method"], "thread/start");
+        assert_eq!(start["params"]["cwd"], new);
+        assert_eq!(start["params"]["sandbox"], "read-only");
     }
 
     #[test]
@@ -4498,6 +4582,7 @@ mod tests {
             idempotency_key: None,
             spawn_accepted: true,
             worktree: None,
+            refusals: vec![],
         };
         shared.publish_agent(peer_agent, Some(99));
         drop(guard);
@@ -4778,6 +4863,7 @@ mod tests {
             idempotency_key: None,
             spawn_accepted: true,
             worktree: None,
+            refusals: vec![],
         };
         owner
             .agents
@@ -4891,6 +4977,7 @@ mod tests {
             idempotency_key: None,
             spawn_accepted: true,
             worktree: None,
+            refusals: vec![],
         };
         shared.publish_agent(acp_agent, Some(999));
 
@@ -5066,6 +5153,7 @@ mod tests {
                 "status": {"type": "active", "activeFlags": []},
             }),
             worktree: None,
+            refusals: vec![],
             notify_parent: true,
             idempotency_key: None,
             spawn_accepted: true,

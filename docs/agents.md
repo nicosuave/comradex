@@ -56,7 +56,8 @@ In Claude Code, each piece of work is a background task: it shows in `/tasks`,
 and Claude picks up the report when it finishes, even if it was idle. Work
 continues if you close the session. Resume the session to get the report. If an
 agent has a question by then, it waits 30 minutes for you to come back before
-Comradex declines it.
+Comradex declines it. Resume in the terminal to answer it; the desktop app cannot
+show it, so Comradex declines it there.
 
 In Antigravity, the call runs in the background and returns the report.
 
@@ -68,8 +69,8 @@ for. ACP agents run tools in their own process, so they need
 
 When an agent needs to go beyond its access:
 
-- **`ask`** shows you the command, files or tool call and waits. Claude Code can show this
-  in the terminal only. In its desktop app and in scripts, Comradex declines the
+- **`ask`** shows you the command, files or tool call and waits. Claude Code can
+  show this in the terminal only. In its desktop app and in scripts, Comradex declines the
   request, the agent continues, and the report lists what was declined.
 - **`auto`** uses the agent's own automatic reviewer.
 - **`never`** declines everything outside the access setting.

@@ -2040,6 +2040,13 @@ impl Router {
     }
 
     fn client_response(&mut self, mut message: Value) {
+        if self.serves_external
+            && let Some(refused) = message
+                .as_object_mut()
+                .and_then(|message| message.remove(crate::delegation::REFUSED))
+        {
+            self.agent_refused(&refused);
+        }
         self.agent_server_request_resolved(&id_key(&message["id"]));
         let decoded = message["id"].as_str().and_then(|id| {
             self.facade_requests.remove(id);

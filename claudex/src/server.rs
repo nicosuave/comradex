@@ -735,9 +735,14 @@ impl Server {
         if !self.connected(owner) {
             return;
         }
+        // Its sessions may be closed and resumed, so that host decides how long
+        // a question waits.
+        let sets_deadline =
+            self.connections[&owner].originator == crate::delegation::EXTERNAL_CLIENT;
         let pending = self.pending.get_mut(request_id).unwrap();
         let request = pending.request.clone();
-        if let Some(timeout) = &mut pending.timeout
+        if !sets_deadline
+            && let Some(timeout) = &mut pending.timeout
             && timeout.running.is_none()
         {
             let cancel = CancellationToken::new();

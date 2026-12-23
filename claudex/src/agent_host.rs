@@ -48,6 +48,7 @@ const MAX_LINE: usize = 4 * 1024 * 1024;
 const MAX_CLIENTS: usize = 256;
 /// Clients ignore further questions on the same task.
 const MAX_QUESTIONS: usize = 16;
+const CANNOT_ASK: &str = "this app cannot show the question";
 const POLL_INTERVAL_MS: u64 = 2_000;
 const FINISHED_RETENTION: Duration = Duration::from_secs(6 * 3600);
 /// How long a request may wait for its agent's task to be registered.
@@ -136,10 +137,25 @@ enum Status {
     Cancelled,
 }
 
-struct Question {
+/// An agent a request concerns, and the turn it was in.
+struct Owner {
+    agent: String,
+    name: String,
+    turn: Value,
+}
+
+/// A native request, and the agents it concerns: the one asking, then each
+/// one's parent.
+struct Pending {
     request: Request,
-    form: Value,
+    session: String,
+    owners: Vec<Owner>,
     since: Instant,
+}
+
+struct Question {
+    pending: Pending,
+    form: Value,
 }
 
 struct Task {
@@ -154,19 +170,11 @@ struct Task {
     can_ask: bool,
     questions: BTreeMap<String, Question>,
     asked: usize,
+    refusals: Vec<String>,
     changed: Arc<Notify>,
     /// Counts follow-ups that joined this task, so that a result read before
     /// one of them is not taken for the final result.
     joined: u64,
-}
-
-/// A native request whose agent has no registered task yet.
-struct Unrouted {
-    request: Request,
-    session: String,
-    agent: String,
-    name: String,
-    since: Instant,
 }
 
 #[derive(Default)]
@@ -174,9 +182,8 @@ struct State {
     link: Option<Link>,
     initialized: Option<oneshot::Sender<Value>>,
     tasks: HashMap<String, Task>,
-    unrouted: Vec<Unrouted>,
-    /// What each agent was refused because nobody could be asked.
-    declined: HashMap<String, Vec<String>>,
+    /// Requests whose agents have no registered task yet.
+    unrouted: Vec<Pending>,
     /// Files of each file change in progress; approvals do not name them.
     files: HashMap<String, Vec<String>>,
     running: HashSet<String>,
@@ -359,7 +366,6 @@ impl Task {
         self.status = status;
         self.message = message;
         self.text = text;
-        self.questions.clear();
         self.finished = Some(Instant::now());
         self.touch();
     }
@@ -400,70 +406,82 @@ impl Task {
 }
 
 impl State {
-    fn respond(&self, request: &Request, result: Value) {
+    fn send(&self, message: Value) {
         if let Some(link) = &self.link
-            && link
-                .input
-                .send(json!({"id":request.id,"result":result}))
-                .is_err()
+            && link.input.send(message).is_err()
         {
             eprintln!("Agent host could not answer a native request");
         }
     }
 
-    fn decline(&mut self, agent: &str, request: &Request, why: &str) {
-        self.respond(request, request.decline());
-        let refused = self.declined.entry(agent.to_owned()).or_default();
-        if refused.len() < 20 {
-            refused.push(format!("{} ({why})", request.summary()));
-        }
+    fn respond(&self, request: &Request, result: Value) {
+        self.send(json!({"id":request.id,"result":result}));
     }
 
-    /// Ask through the agent's open task. Without one, the request waits
+    /// Refuse a request that nobody could be asked about. The router keeps the
+    /// refusal with the turn that asked and with the one whose task was to ask,
+    /// so it is part of their results and of no others.
+    fn decline(&mut self, task: Option<&str>, pending: &Pending, why: &str) {
+        let refused = format!("{} ({why})", pending.request.summary());
+        let mut owners: Vec<&Owner> = pending.owners.first().into_iter().collect();
+        if let Some(task) = task.and_then(|id| self.tasks.get_mut(id)) {
+            owners.extend(
+                pending
+                    .owners
+                    .iter()
+                    .skip(1)
+                    .find(|owner| owner.agent == task.agent),
+            );
+            if task.refusals.len() < delegation::MAX_REFUSALS {
+                task.refusals.push(refused.clone());
+            }
+        }
+        let agents: Vec<Value> = owners
+            .iter()
+            .map(|owner| json!({"agent_id":owner.agent,"turn_id":owner.turn}))
+            .collect();
+        self.send(
+            json!({"id":pending.request.id,"result":pending.request.decline(),
+            delegation::REFUSED:{"request":refused,"agents":agents}}),
+        );
+    }
+
+    /// The open task nearest to the agent asking: its own, or else that of the
+    /// closest agent above it. Also returns that agent's name.
+    fn nearest_task(&self, pending: &Pending) -> Option<(String, String)> {
+        pending.owners.iter().find_map(|owner| {
+            let (id, _) = self.tasks.iter().find(|(_, task)| {
+                task.open() && task.agent == owner.agent && task.session == pending.session
+            })?;
+            Some((id.clone(), owner.name.clone()))
+        })
+    }
+
+    /// Ask through the nearest open task. Without one, the request waits
     /// briefly: an agent may ask before its caller has recorded the task.
-    fn route(&mut self, waiting: Unrouted) {
-        let Unrouted {
-            request,
-            session,
-            agent,
-            name,
-            since,
-        } = waiting;
-        let Some(task) = self
-            .tasks
-            .values_mut()
-            .find(|task| task.open() && task.agent == agent && task.session == session)
-        else {
-            self.unrouted.push(Unrouted {
-                request,
-                session,
-                agent,
-                name,
-                since,
-            });
+    fn route(&mut self, pending: Pending) {
+        let Some((id, name)) = self.nearest_task(&pending) else {
+            self.unrouted.push(pending);
             return;
         };
+        let task = self.tasks.get_mut(&id).expect("the task was just found");
         let why = if !task.can_ask {
-            "this app cannot show the question"
+            CANNOT_ASK
         } else if task.asked >= MAX_QUESTIONS {
             "too many questions in one task"
-        } else if let Some(form) = request.form(&name) {
+        } else if let Some(form) = pending.request.form(&name) {
             task.asked += 1;
-            task.message = format!("Waiting for you: wants to {}", request.summary());
+            task.message = format!("Waiting for you: wants to {}", pending.request.summary());
             task.questions.insert(
                 format!("question-{}", task.asked),
-                Question {
-                    request,
-                    form,
-                    since: Instant::now(),
-                },
+                Question { pending, form },
             );
             task.touch();
             return;
         } else {
             "this question cannot be shown here"
         };
-        self.decline(&agent, &request, why);
+        self.decline(Some(&id), &pending, why);
     }
 
     fn drop_questions(&mut self, id: &str, why: &str, matches: impl Fn(&Question) -> bool) {
@@ -483,26 +501,37 @@ impl State {
             .iter()
             .filter_map(|key| task.questions.remove(key))
             .collect();
-        let agent = task.agent.clone();
         task.message = "Working".into();
         task.touch();
         for question in dropped {
-            self.decline(&agent, &question.request, why);
+            self.decline(Some(id), &question.pending, why);
+        }
+    }
+
+    /// The client that last asked about a task is the one that answers its
+    /// questions. A session can move to an app that cannot show them.
+    fn adopt(&mut self, id: &str, can_ask: bool) {
+        let Some(task) = self.tasks.get_mut(id).filter(|task| task.open()) else {
+            return;
+        };
+        task.can_ask = can_ask;
+        if !can_ask {
+            self.drop_questions(id, CANNOT_ASK, |_| true);
         }
     }
 
     fn reroute(&mut self) {
-        for waiting in std::mem::take(&mut self.unrouted) {
-            self.route(waiting);
+        for pending in std::mem::take(&mut self.unrouted) {
+            self.route(pending);
         }
     }
 
     fn forget_request(&mut self, id: &Value) {
-        self.unrouted.retain(|waiting| waiting.request.id != *id);
+        self.unrouted.retain(|pending| pending.request.id != *id);
         for task in self.tasks.values_mut() {
             let before = task.questions.len();
             task.questions
-                .retain(|_, question| question.request.id != *id);
+                .retain(|_, question| question.pending.request.id != *id);
             if task.questions.len() != before {
                 task.touch();
             }
@@ -518,17 +547,8 @@ impl State {
         };
         open.message = "Working".into();
         open.touch();
-        self.respond(&question.request, question.request.answer(response));
-    }
-
-    fn declined_note(&self, agent: &str) -> String {
-        match self.declined.get(agent) {
-            Some(refused) if !refused.is_empty() => format!(
-                "\n\nComradex declined these requests from the agent:\n- {}",
-                refused.join("\n- ")
-            ),
-            _ => String::new(),
-        }
+        let request = &question.pending.request;
+        self.respond(request, request.answer(response));
     }
 
     fn record(
@@ -554,6 +574,7 @@ impl State {
                 can_ask,
                 questions: BTreeMap::new(),
                 asked: 0,
+                refusals: Vec::new(),
                 changed: Arc::new(Notify::new()),
                 joined: 0,
             },
@@ -566,18 +587,50 @@ impl State {
 
     /// Record the outcome of a finished agent on its task.
     fn settle(&mut self, id: &str, agent: &Value) {
-        // Agents it started may still be waiting on these.
-        self.drop_questions(id, "its parent agent finished", |_| true);
-        let agent_id = agent["agent_id"].as_str().unwrap_or("").to_owned();
-        let mut note = self.declined_note(&agent_id);
-        self.declined.remove(&agent_id);
+        let Some(task) = self.tasks.get_mut(id) else {
+            return;
+        };
+        // Closed first, so that a question moves on to another task. One from
+        // an agent this one started may still have a task to be asked in.
+        task.finished = Some(Instant::now());
+        let asked_by_itself = |pending: &Pending| {
+            pending
+                .owners
+                .first()
+                .is_some_and(|owner| agent["agent_id"] == owner.agent)
+        };
+        for question in std::mem::take(&mut task.questions).into_values() {
+            let pending = question.pending;
+            if !asked_by_itself(&pending) && self.nearest_task(&pending).is_some() {
+                self.route(pending);
+            } else {
+                self.decline(Some(id), &pending, "its parent agent finished");
+            }
+        }
+        let task = self.tasks.get_mut(id).expect("the task was just found");
+        // The router may not have recorded the latest of this task's own yet.
+        let mut refusals: Vec<String> = agent["declined_requests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|request| request.as_str().map(str::to_owned))
+            .collect();
+        for refused in std::mem::take(&mut task.refusals) {
+            if !refusals.contains(&refused) {
+                refusals.push(refused);
+            }
+        }
+        let mut note = String::new();
+        if !refusals.is_empty() {
+            note = format!(
+                "\n\nComradex declined these requests from the agent:\n- {}",
+                refusals.join("\n- ")
+            );
+        }
         if let Some(path) = agent["worktree_path"].as_str() {
             note.push_str(&format!("\n\nIts changes are in the worktree {path}"));
         }
         let report = agent["report"].as_str().unwrap_or("").trim();
-        let Some(task) = self.tasks.get_mut(id) else {
-            return;
-        };
         match agent["status"].as_str() {
             Some("completed") => {
                 let report = if report.is_empty() {
@@ -729,7 +782,7 @@ impl Host {
         let start = async {
             link.input
                 .send(json!({"id":INITIALIZE_ID,"method":"initialize","params":{
-                    "clientInfo":{"name":"comradex_agents","title":"Comradex Agents",
+                    "clientInfo":{"name":delegation::EXTERNAL_CLIENT,"title":"Comradex Agents",
                         "version":env!("CARGO_PKG_VERSION")},
                     "capabilities":{"experimentalApi":true}}}))?;
             let response = initialized.await?;
@@ -784,19 +837,26 @@ impl Host {
                     .unwrap_or_default(),
             };
             let owner = &params["comradexAgent"];
-            let (Some(session), Some(agent), Some(name)) = (
-                owner["session"].as_str(),
-                owner["agent_id"].as_str(),
-                owner["name"].as_str(),
-            ) else {
+            let Some(session) = owner["session"].as_str() else {
                 state.respond(&request, request.decline());
                 return;
             };
-            state.route(Unrouted {
+            let owners = owner["agents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|owner| {
+                    Some(Owner {
+                        agent: owner["agent_id"].as_str()?.into(),
+                        name: owner["name"].as_str()?.into(),
+                        turn: owner["turn_id"].clone(),
+                    })
+                })
+                .collect();
+            state.route(Pending {
                 request,
                 session: session.into(),
-                agent: agent.into(),
-                name: name.into(),
+                owners,
                 since: Instant::now(),
             });
             return;
@@ -865,12 +925,16 @@ impl Host {
         let agent_id = agent["agent_id"].as_str().unwrap_or("").to_owned();
         {
             let mut state = self.state();
-            if let Some(open) = state
+            let open = state
                 .tasks
-                .values_mut()
-                .find(|task| task.open() && task.agent == agent_id)
-            {
-                open.joined += 1;
+                .iter_mut()
+                .find(|(_, task)| task.open() && task.agent == agent_id)
+                .map(|(open, task)| {
+                    task.joined += 1;
+                    open.clone()
+                });
+            if let Some(open) = open {
+                state.adopt(&open, can_ask);
                 return false;
             }
             let finished = (!is_running(agent)).then_some(agent);
@@ -995,14 +1059,10 @@ impl Host {
         }
         let (expired, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut state.unrouted)
             .into_iter()
-            .partition(|waiting| waiting.since.elapsed() >= REQUEST_GRACE);
+            .partition(|pending| pending.since.elapsed() >= REQUEST_GRACE);
         state.unrouted = waiting;
-        for waiting in expired {
-            state.decline(
-                &waiting.agent,
-                &waiting.request,
-                "no session was waiting on it",
-            );
+        for pending in expired {
+            state.decline(None, &pending, "no session was waiting on it");
         }
         let abandoned: Vec<String> = state
             .tasks
@@ -1020,7 +1080,7 @@ impl Host {
             .collect();
         for id in abandoned {
             state.drop_questions(&id, "the session was closed", |question| {
-                question.since.elapsed() >= ABANDONED_QUESTION
+                question.pending.since.elapsed() >= ABANDONED_QUESTION
             });
         }
         state
@@ -1143,6 +1203,9 @@ struct Mode {
     modern: bool,
     tasks: bool,
     can_ask: bool,
+    /// Whether the request settles `can_ask`; one may leave its capabilities
+    /// out.
+    known: bool,
 }
 
 type Answer = Result<Value, (i64, String)>;
@@ -1208,6 +1271,7 @@ impl Client {
             modern,
             tasks: !self.hello.blocking && capabilities["extensions"][TASKS].is_object(),
             can_ask: self.hello.can_ask && elicits,
+            known: !self.hello.can_ask || !modern || capabilities.is_object(),
         }
     }
 
@@ -1334,21 +1398,24 @@ impl Client {
         if !self.host.find_task(&caller, id, mode.can_ask).await {
             return Err((INVALID_PARAMS, "Unknown task".into()));
         }
+        if method == "tasks/cancel" {
+            self.host.cancel_task(&caller, id).await;
+            return Ok(json!({}));
+        }
+        // Under one lock with the answer below, so that a client that cannot
+        // ask is never told that its task waits for an answer.
+        let mut state = self.host.state();
+        if mode.known {
+            state.adopt(id, mode.can_ask);
+        }
         Ok(match method {
             "tasks/update" => {
-                let mut state = self.host.state();
                 for (key, response) in params["inputResponses"].as_object().into_iter().flatten() {
                     state.answer(id, key, response);
                 }
                 json!({})
             }
-            "tasks/cancel" => {
-                self.host.cancel_task(&caller, id).await;
-                json!({})
-            }
-            _ => self
-                .host
-                .state()
+            _ => state
                 .tasks
                 .get(id)
                 .map(|task| task.view(id))
@@ -1377,14 +1444,7 @@ impl Client {
             Err(error) => return tool_text(error, true),
         };
         if !matches!(name, "spawn_agent" | "followup_task") {
-            let mut text = result.to_string();
-            if name == "wait_agent"
-                && !is_running(&result)
-                && let Some(agent) = result["agent_id"].as_str()
-            {
-                text.push_str(&self.host.state().declined_note(agent));
-            }
-            return tool_text(text, false);
+            return tool_text(result.to_string(), false);
         }
         let agent_name = result["name"].as_str().unwrap_or("agent");
         if !mode.tasks && !self.hello.blocking {
@@ -1708,6 +1768,67 @@ mod tests {
         let started = Instant::now();
         wait_for_services(&missing, Duration::from_millis(100)).await;
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_question_moves_on_when_the_task_above_it_ends() {
+        let mut state = State::default();
+        let (input, mut answers) = mpsc::unbounded_channel();
+        state.link = Some(Link {
+            calls: mpsc::channel(1).0,
+            input,
+            closed: CancellationToken::new(),
+        });
+        let caller = Caller {
+            session: "external:s".into(),
+            snapshot: json!({}),
+        };
+        let ask = |id: u64| Pending {
+            request: Request {
+                id: json!(id),
+                thread: "nested".into(),
+                method: "item/commandExecution/requestApproval".into(),
+                params: json!({"command":format!("command {id}")}),
+                files: vec![],
+            },
+            session: "external:s".into(),
+            owners: ["nested", "lead"]
+                .map(|agent| Owner {
+                    agent: agent.into(),
+                    name: agent.into(),
+                    turn: json!(format!("{agent}-turn")),
+                })
+                .into(),
+            since: Instant::now(),
+        };
+        let done = |agent: &str| json!({"agent_id":agent,"status":"completed","report":"ok"});
+
+        // Only the agent above has a task at first, then the asker has one too.
+        state.record(&caller, "lead-task", "lead", true, None);
+        state.route(ask(1));
+        assert_eq!(state.tasks["lead-task"].questions.len(), 1);
+        state.record(&caller, "nested-task", "nested", true, None);
+        state.route(ask(2));
+        assert_eq!(state.tasks["nested-task"].questions.len(), 1);
+        state.settle("lead-task", &done("lead"));
+        assert_eq!(state.tasks["lead-task"].text, "ok");
+        assert_eq!(state.tasks["nested-task"].questions.len(), 2);
+        assert!(answers.try_recv().is_err());
+
+        // With no task left to ask in, the refusal belongs to the asker's turn
+        // and to the task that was to ask.
+        state.record(&caller, "later-task", "lead", true, None);
+        state.tasks.remove("nested-task");
+        state.route(ask(3));
+        state.settle("later-task", &done("lead"));
+        assert!(state.tasks["later-task"].text.contains("run command 3"));
+        let refused = answers.try_recv().unwrap();
+        assert_eq!(refused["result"]["decision"], "decline");
+        assert_eq!(
+            refused[delegation::REFUSED]["agents"],
+            json!([{"agent_id":"nested","turn_id":"nested-turn"},
+                {"agent_id":"lead","turn_id":"lead-turn"}])
+        );
     }
 
     #[test]
