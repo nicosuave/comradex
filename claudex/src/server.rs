@@ -486,7 +486,7 @@ impl Server {
                     session,
                     reverted,
                 } => {
-                    let (key, pre_turn_settings) = self
+                    let (parking, pre_turn_settings) = self
                         .active
                         .get_mut(&thread_id)
                         .filter(|active| active.id == turn_id)
@@ -498,7 +498,7 @@ impl Server {
                             let key = active.launch_key.clone().or_else(|| {
                                 (!session.background.is_empty()).then_some(Value::Null)
                             });
-                            (key, prev)
+                            (key.map(|key| (key, active.cancel.clone())), prev)
                         })
                         .unwrap_or((None, None));
                     if let Some((settings, context_window)) = pre_turn_settings
@@ -508,8 +508,9 @@ impl Server {
                         record.token_usage["modelContextWindow"] = context_window;
                         record.touch();
                     }
-                    match key {
-                        Some(key) => self.park(thread_id, key, session),
+                    match parking {
+                        // Finishing the turn cancels its token.
+                        Some((key, turn_ended)) => self.park(thread_id, key, session, turn_ended),
                         None => self.close_in_background(&thread_id, session.close()),
                     }
                 }
@@ -792,7 +793,13 @@ impl Server {
         }
         Ok(())
     }
-    fn park(&mut self, id: String, key: Value, session: crate::warm::WarmSession) {
+    fn park(
+        &mut self,
+        id: String,
+        key: Value,
+        session: crate::warm::WarmSession,
+        turn_ended: CancellationToken,
+    ) {
         self.idle_sessions.retain(|_, parked| parked.is_open());
         let record = &self.records[&id];
         let ephemeral = record.ephemeral();
@@ -858,6 +865,7 @@ impl Server {
             session,
             (!ephemeral).then_some(idle_timeout),
             wake,
+            turn_ended,
         );
         self.idle_sessions.insert(id, parked);
     }
