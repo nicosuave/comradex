@@ -40,7 +40,15 @@ pub struct Credential {
     pub account_uuid: String,
     pub organization_uuid: String,
     pub device_id: String,
+    /// When the sign-in itself ends. Anthropic sets this when the user signs in, and
+    /// refreshing the access token does not extend it. Unknown until a sign-in or a refresh
+    /// response reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_ends_at: Option<u64>,
 }
+
+/// How long before a sign-in ends to start asking for a new one.
+const LOGIN_ENDING_NOTICE: u64 = 5 * 24 * 3600;
 
 pub fn now() -> u64 {
     std::time::SystemTime::now()
@@ -73,6 +81,11 @@ impl Credential {
         );
         ensure!(self.expires_at > 0, "Claude token expiry required");
         Ok(())
+    }
+    /// The sign-in's end, once it is close enough that the user should renew it.
+    pub fn login_ending_at(&self, now: u64) -> Option<u64> {
+        self.login_ends_at
+            .filter(|ends| *ends <= now.saturating_add(LOGIN_ENDING_NOTICE))
     }
     pub(crate) fn owner(&self) -> crate::auth::QuotaOwner {
         crate::auth::QuotaOwner::claude(&self.organization_uuid, &self.account_uuid)
@@ -247,6 +260,12 @@ impl Resolver {
         current.expires_at = now()
             .checked_add(lifetime)
             .context("invalid refresh expiry")?;
+        if let Some(remaining) = value["refresh_token_expires_in"]
+            .as_u64()
+            .filter(|n| *n > 0)
+        {
+            current.login_ends_at = now().checked_add(remaining);
+        }
         current.persist(home)?;
         self.failures.lock().await.remove(home);
         Ok(current)
@@ -396,6 +415,7 @@ fn import_native(home: &Path, credentials: &[u8], settings: &[u8]) -> Result<()>
             .as_str()
             .context("native device identity unavailable")?
             .to_owned(),
+        login_ends_at: token["refreshTokenExpiresAt"].as_u64().map(|ms| ms / 1000),
     }
     .persist(home)
 }
@@ -418,6 +438,7 @@ mod tests {
             account_uuid: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
             organization_uuid: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into(),
             device_id: "a".repeat(64),
+            login_ends_at: None,
         }
     }
 
@@ -425,7 +446,7 @@ mod tests {
     fn native_import_requires_identity_and_writes_private_credentials() {
         let dir = tempfile::tempdir().unwrap();
         let c = credential();
-        let tokens = serde_json::to_vec(&json!({"claudeAiOauth":{"accessToken":c.access_token,"refreshToken":c.refresh_token,"expiresAt":(now()+3600)*1000}})).unwrap();
+        let tokens = serde_json::to_vec(&json!({"claudeAiOauth":{"accessToken":c.access_token,"refreshToken":c.refresh_token,"expiresAt":(now()+3600)*1000,"refreshTokenExpiresAt":4_102_444_800_000_u64}})).unwrap();
         assert!(import_native(dir.path(), &tokens, b"{}").is_err());
         assert!(!dir.path().join("claude-auth.json").exists());
         let metadata = serde_json::to_vec(&json!({"oauthAccount":{"accountUuid":c.account_uuid,"organizationUuid":c.organization_uuid},"userID":c.device_id})).unwrap();
@@ -433,6 +454,7 @@ mod tests {
         let stored = read(dir.path()).unwrap();
         assert_eq!(stored.account_uuid, c.account_uuid);
         assert_eq!(stored.device_id, c.device_id);
+        assert_eq!(stored.login_ends_at, Some(4_102_444_800));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -479,7 +501,7 @@ mod tests {
                             );
                             seen.fetch_add(1, Ordering::SeqCst);
                             tokio::time::sleep(delay).await;
-                            let response=Response::builder().status(status).header("retry-after","3600").body(Full::new(Bytes::from_static(br#"{"access_token":"sk-ant-oat01-new","refresh_token":"synthetic-rotated","expires_in":3600}"#))).unwrap();
+                            let response=Response::builder().status(status).header("retry-after","3600").body(Full::new(Bytes::from_static(br#"{"access_token":"sk-ant-oat01-new","refresh_token":"synthetic-rotated","expires_in":3600,"refresh_token_expires_in":604800}"#))).unwrap();
                             Ok::<_, Infallible>(response)
                         }
                     });
@@ -522,6 +544,10 @@ mod tests {
         assert_eq!(after.account_uuid, before.account_uuid);
         assert_eq!(after.device_id, before.device_id);
         assert_eq!(after.organization_uuid, before.organization_uuid);
+        let ends = after.login_ends_at.unwrap();
+        assert!((1..=604_800).contains(&(ends - now())));
+        assert_eq!(after.login_ending_at(now()), None);
+        assert_eq!(after.login_ending_at(ends - 60), Some(ends));
         task.abort();
     }
 

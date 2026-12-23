@@ -65,10 +65,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     func start() {
-        let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = statusItem
         statusItem.button?.image = StatusIcon.image
-        statusItem.button?.toolTip = "Comradex"
+        statusItem.button?.imagePosition = .imageLeading
         menu.delegate = self
         statusItem.menu = menu
         if defaults.bool(forKey: UsageShareServer.enabledDefaultsKey) { startUsageSharing() }
@@ -121,7 +121,16 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         refreshAgyUsage(minInterval: ComradexStore.agyMenuOpenMinInterval)
     }
 
+    /// Accounts that are signed out or soon will be, named for the menu bar icon's tooltip.
+    var attentionSummary: String? {
+        let names = store.snapshot?.accounts.filter(\.needsAttention).map(\.name) ?? []
+        return names.isEmpty ? nil : "Sign in again: \(names.joined(separator: ", "))"
+    }
+
     func rebuildMenu() {
+        let attention = attentionSummary
+        statusItem?.button?.title = attention == nil ? "" : "!"
+        statusItem?.button?.toolTip = attention ?? "Comradex"
         menu.removeAllItems()
 
         let header = NSMenuItem(title: "Comradex", action: nil, keyEquivalent: "")
@@ -320,7 +329,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let isPreserved = pool?.preserved == account.name
         let isLastUsed = pool?.wired == account.name
         let hasRunningLogin = store.isLoginRunning && store.login?.account == account.name
-        let loginAction = account.needsLoginAction || account.isLoginInProgress || hasRunningLogin
+        let loginAction = account.needsAttention || account.isLoginInProgress || hasRunningLogin
         let detail = hasRunningLogin ? "Login in progress…" : accountDetail(account)
         let item = NSMenuItem(
             title: [account.name, detail.isEmpty ? nil : detail].compactMap { $0 }.joined(separator: " · "),
@@ -742,11 +751,22 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             || account.authState?.lowercased() == "login_in_progress"
             || account.authState?.lowercased() == "signed_out"
         {
-            return accountState(account)
+            return [accountState(account), loginEndingDescription(account)]
+                .compactMap { $0 }.joined(separator: " · ")
         }
         if account.isInbound { return "Requesting client’s login" }
         let usage = usageDescription(account) ?? "Usage pending"
-        return account.usingCredits ? "\(usage) · using credits" : usage
+        return [
+            usage,
+            account.usingCredits ? "using credits" : nil,
+            loginEndingDescription(account),
+        ].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private func loginEndingDescription(_ account: AccountSnapshot) -> String? {
+        account.loginEndingAtUnix.map { ends in
+            retryDescription(ends).map { "sign-in ends in \($0)" } ?? "sign-in ending"
+        }
     }
 
     private func usageDescription(_ account: AccountSnapshot) -> String? {
