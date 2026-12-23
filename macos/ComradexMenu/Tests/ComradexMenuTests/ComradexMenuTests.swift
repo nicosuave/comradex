@@ -109,6 +109,38 @@ final class ComradexMenuTests: XCTestCase {
     }
 
     @MainActor
+    func testSignInThatIsAboutToEndCanBeRenewedFromTheMenu() throws {
+        let ends = Int64(Date().timeIntervalSince1970) + 3 * 86_400 + 1_800
+        let store = ComradexStore(client: StubClient())
+        let controller = MenuBarController(store: store)
+        let pool = PoolSnapshot(name: "claude", members: ["ada", "grace"], preferred: nil, active: nil)
+        let base = #""kind":"claude_home","signed_in":true,"auth_state":"signed_in","usage_percent":40"#
+
+        store.apply(status: UIStatusSnapshot(accounts: [
+            try decodeAccount(#"{"name":"ada",\#(base)}"#),
+            try decodeAccount(#"{"name":"grace",\#(base),"login_ending_at_unix":\#(ends)}"#),
+        ], pools: [pool]))
+        controller.rebuildMenu()
+
+        let items = controller.renderedMenu.items
+        let ada = try XCTUnwrap(items.first { $0.title == "ada · 60% left" })
+        XCTAssertFalse(ada.submenu?.items.contains { $0.title == "Sign In…" } == true)
+        let grace = try XCTUnwrap(items.first { $0.title == "grace · 60% left · sign-in ends in 3d 0h" })
+        XCTAssertTrue(grace.submenu?.items.contains { $0.title == "Sign In…" && $0.isEnabled } == true)
+        XCTAssertEqual(controller.attentionSummary, "Sign in again: grace")
+
+        // A usage limit does not hide that the sign-in is about to end.
+        store.apply(status: UIStatusSnapshot(accounts: [
+            try decodeAccount(#"{"name":"grace",\#(base),"available":false,"unavailable_reason":"quota","login_ending_at_unix":\#(ends)}"#),
+        ], pools: [pool]))
+        controller.rebuildMenu()
+        XCTAssertTrue(controller.renderedMenu.items.contains { $0.title == "grace · 60% left · rate limited · sign-in ends in 3d 0h" })
+
+        store.apply(status: UIStatusSnapshot(accounts: [try decodeAccount(#"{"name":"ada",\#(base)}"#)], pools: [pool]))
+        XCTAssertNil(controller.attentionSummary)
+    }
+
+    @MainActor
     @available(macOS 14.4, *)
     func testAccountRowsStayCompactAcrossUsageAndAvailabilityStates() throws {
         let cases: [(String, String)] = [

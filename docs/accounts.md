@@ -46,6 +46,12 @@ Browser cookies and CLI OAuth grants remain separate; Comradex does not read coo
 automate passwords, security keys, email verification, or purchases. Providers can still
 require those checks when a browser session expires.
 
+Claude ends each sign-in about four weeks after it was made, however often the account is
+used. `account list`, `status`, and the menubar ask for a new sign-in from five days before
+that date, and the menubar icon shows `!` while any account is signed out or about to be.
+Renew early with **Sign In…** in the menubar. Other accounts keep serving, and conversations
+already on that account get a retryable error until you finish.
+
 To create a new provider account and then connect it to Comradex:
 
 ```sh

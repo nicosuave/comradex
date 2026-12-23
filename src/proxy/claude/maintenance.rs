@@ -424,6 +424,7 @@ mod tests {
             account_uuid: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
             organization_uuid: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into(),
             device_id: "a".repeat(64),
+            login_ends_at: None,
         };
         let mut command = std::process::Command::new("/bin/sh");
         command.args([

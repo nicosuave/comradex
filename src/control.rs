@@ -174,6 +174,9 @@ pub struct UiAccountStatus {
     pub available: bool,
     pub unavailable_reason: Option<String>,
     pub retry_at_unix: Option<i64>,
+    /// When the current sign-in ends. Present only once it is time to sign in again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_ending_at_unix: Option<u64>,
     pub usage_percent: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_updated_at_unix: Option<i64>,
@@ -1316,6 +1319,14 @@ async fn build_ui_status(
                     .account_states
                     .get(name)
                     .and_then(|state| state.retry_at_unix),
+                login_ending_at_unix: match account {
+                    crate::config::AccountConfig::ClaudeHome { path } if signed_in => {
+                        crate::claude::auth::read(path)
+                            .ok()
+                            .and_then(|login| login.login_ending_at(crate::claude::auth::now()))
+                    }
+                    _ => None,
+                },
                 usage_percent: routing
                     .account_states
                     .get(name)

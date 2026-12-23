@@ -1232,15 +1232,17 @@ impl Router {
         self.affinity.put(key, account.to_owned(), generation).await
     }
 
-    /// Whether the account's included 5-hour or 7-day quota is spent, as opposed to an
-    /// authentication or transient failure.
-    pub async fn quota_exhausted(&self, account: &str) -> bool {
+    /// Whether waiting a moment will not bring the account back: its included 5-hour or 7-day
+    /// quota is spent, or its sign-in has ended, even while a new one is in progress. Transient
+    /// failures, short authentication retries, and renewing a working sign-in do not count.
+    pub async fn out_of_service(&self, account: &str) -> bool {
         let now = Instant::now();
         let wall_now = Utc::now();
         let mut accounts = self.account_runtimes().await;
         accounts.get_mut(account).is_some_and(|runtime| {
-            reconcile_expired_quota(runtime, now, wall_now);
-            runtime.quota_blocked(now, wall_now)
+            reconcile_runtime(runtime, now, wall_now);
+            (runtime.needs_login && runtime.needs_login_retry_at.is_none())
+                || runtime.quota_blocked(now, wall_now)
         })
     }
 

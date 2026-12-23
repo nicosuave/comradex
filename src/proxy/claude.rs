@@ -300,8 +300,9 @@ impl App {
             ));
         }
         // Thinking, compaction, and overlapping generations stay with their owner until it
-        // exhausts its included quota, then move instead of stopping. The new account becomes
-        // the owner, so the conversation does not return when the old window resets.
+        // exhausts its included quota or its sign-in ends, then move instead of stopping. The
+        // new account becomes the owner, so the conversation does not return when the old
+        // window resets or the old account signs in again.
         let movable = native.rewritable
             && !account_bound
             && pinned.is_none()
@@ -317,7 +318,7 @@ impl App {
         for _ in 0..pool.members.len() {
             if movable
                 && let Some(account) = exact.clone()
-                && self.router.quota_exhausted(&account).await
+                && self.router.out_of_service(&account).await
             {
                 remaining.members.retain(|name| name != &account);
                 exact = None;
@@ -337,7 +338,7 @@ impl App {
                             .await;
                         if selected.is_none()
                             && movable
-                            && self.router.quota_exhausted(&binding.account_id).await
+                            && self.router.out_of_service(&binding.account_id).await
                         {
                             moved_from = Some(binding.account_id.clone());
                         }
@@ -362,13 +363,16 @@ impl App {
                     match self.claude.auth.resolve(path, None).await {
                         Ok(credentials) => Some(credentials),
                         Err(_) => {
+                            // Movable work leaves an account whose sign-in has ended. An
+                            // exact account is no longer a candidate, so other work stops.
                             if self.claude.auth.needs_login(path).await {
                                 self.router.reauth_required(&account).await;
+                                self.router.forget_session(&key, &account).await;
+                                if binding.as_ref().is_some_and(|b| b.account_id == account) {
+                                    moved_from = Some(account);
+                                }
                             } else {
                                 self.router.soft_failure(&account).await;
-                            }
-                            if exact.is_some() {
-                                break;
                             }
                             continue;
                         }
@@ -474,6 +478,18 @@ impl App {
                 } else if self.claude.auth.needs_login(home).await {
                     self.router.reauth_required(&account).await;
                 }
+                if response.status() == StatusCode::UNAUTHORIZED
+                    && self.claude.auth.needs_login(home).await
+                {
+                    // Another sign-in to the same subscription can still serve this.
+                    attempted_identities.remove(quota_identity);
+                    self.router.forget_session(&key, &account).await;
+                    if binding.as_ref().is_some_and(|b| b.account_id == account) {
+                        moved_from = Some(account);
+                    }
+                    drop(lease);
+                    continue;
+                }
             }
             let now = auth::now();
             let owner = credentials
@@ -503,7 +519,7 @@ impl App {
                     continue;
                 }
             }
-            // Helpers on another account leave the session home alone. Quota migration from
+            // Helpers on another account leave the session home alone. Migration from
             // that home updates it even when compaction replaced the first message, otherwise
             // the next compaction would inherit the old account again after its quota resets.
             let leads = binding.as_ref().is_none_or(|b| {
@@ -534,7 +550,7 @@ impl App {
                 tracing::info!(
                     from = from.as_str(),
                     to = account.as_str(),
-                    "moved Claude conversation off an account with exhausted quota"
+                    "moved Claude conversation off an account that is out of quota or signed out"
                 );
             }
             let (mut parts, incoming) = response.into_parts();
@@ -560,11 +576,45 @@ impl App {
             let request = Request::from_parts(parts, bytes_body(body));
             return self.claude_passthrough(request, admission).await;
         }
+        // Work still tied to one account failed because of that account, not the whole pool.
+        let candidates = exact.map_or_else(|| pool.members.clone(), |account| vec![account]);
         Ok(error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "claude_account_unavailable",
-            "no eligible Claude account; check login or wait for quota reset",
+            &self.claude_unavailable(&candidates).await,
         ))
+    }
+
+    /// Says why each account that could have served a request cannot. Only a usage limit
+    /// mentions limits: clients and people both read this text to tell the two apart.
+    async fn claude_unavailable(&self, accounts: &[String]) -> String {
+        let states = self.router.routing_snapshot().await.account_states;
+        let now = auth::now() as i64;
+        let reasons = accounts.iter().map(|account| {
+            let state = states.get(account);
+            let reason = match state.and_then(|state| state.unavailable_reason.as_deref()) {
+                Some("needs_login") => "is signed out and needs a new sign-in".into(),
+                Some("login_in_progress") => "is being signed in".into(),
+                Some("quota") => {
+                    match state
+                        .and_then(|state| state.retry_at_unix)
+                        .filter(|at| *at > now)
+                    {
+                        Some(at) => format!(
+                            "has reached its usage limit, which resets in {} min",
+                            (at - now + 59) / 60
+                        ),
+                        None => "has reached its usage limit".into(),
+                    }
+                }
+                _ => "is temporarily unavailable".to_owned(),
+            };
+            format!("{account} {reason}")
+        });
+        format!(
+            "Comradex has no Claude account for this request: {}",
+            reasons.collect::<Vec<_>>().join("; ")
+        )
     }
 
     /// Model listing pinned to one account. The caller's own credential is replaced only
@@ -815,6 +865,7 @@ mod tests {
     const SESSION: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
     const ACCOUNT: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     const OTHER: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const ENDED_GRANT: &str = "ended-grant";
     const STREAM:&[u8]=b": keepalive\r\nevent: ping\r\ndata: {}\r\n\r\nevent: future_event\ndata: {\"unknown\":true}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
     fn request_body() -> Vec<u8> {
         serde_json::to_vec(&json!({"model":"claude-sonnet-5","max_tokens":32,"stream":true,"metadata":{"user_id":json!({"account_uuid":ACCOUNT,"device_id":"a".repeat(64),"session_id":SESSION}).to_string()},"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.281.127; cc_entrypoint=sdk-cli;"}],"messages":[{"role":"user","content":"Ada Lovelace says hello."}],"future_field":[1,2,3]})).unwrap()
@@ -881,12 +932,32 @@ mod tests {
                                 let ambiguous = parts.headers.contains_key("x-test-ambiguous");
                                 let usage = parts.uri.path() == "/api/oauth/usage";
                                 let token = parts.uri.path() == "/token";
+                                let ended_grant = body
+                                    .windows(ENDED_GRANT.len())
+                                    .any(|w| w == ENDED_GRANT.as_bytes());
+                                let unauthorized =
+                                    parts.headers.contains_key("x-test-unauthorized");
                                 seen.lock().await.push((
                                     parts.headers,
                                     body,
                                     parts.uri.to_string(),
                                 ));
-                                let response = if token {
+                                let response = if token && ended_grant {
+                                    Response::builder()
+                                        .status(StatusCode::BAD_REQUEST)
+                                        .body(
+                                            Full::new(Bytes::from_static(
+                                                br#"{"error":"invalid_grant"}"#,
+                                            ))
+                                            .boxed(),
+                                        )
+                                        .unwrap()
+                                } else if unauthorized && first {
+                                    Response::builder()
+                                        .status(StatusCode::UNAUTHORIZED)
+                                        .body(Full::new(Bytes::from_static(b"{}")).boxed())
+                                        .unwrap()
+                                } else if token {
                                     Response::builder().body(Full::new(Bytes::from_static(br#"{"access_token":"sk-ant-oat01-refreshed","refresh_token":"synthetic-rotated","expires_in":3600}"#)).boxed()).unwrap()
                                 } else if usage {
                                     let reset = chrono::DateTime::from_timestamp(
@@ -1733,6 +1804,155 @@ kind="claude_inbound"
                 .account_id,
             "ada"
         );
+        harness.close().await;
+    }
+    /// Replaces an account's saved login with one the token endpoint refuses to renew.
+    fn end_login(harness: &Harness, account: &str, access_expires_at: u64) {
+        let AccountConfig::ClaudeHome { path } = &harness.app.config.accounts[account] else {
+            panic!("managed account")
+        };
+        let mut login = auth::read(path).unwrap();
+        login.refresh_token = ENDED_GRANT.into();
+        login.expires_at = access_expires_at;
+        std::fs::write(
+            path.join("claude-auth.json"),
+            serde_json::to_vec(&login).unwrap(),
+        )
+        .unwrap();
+    }
+    fn signed_body() -> Vec<u8> {
+        let mut body: serde_json::Value = serde_json::from_slice(&request_body()).unwrap();
+        body["messages"] = json!([{"role":"user","content":"Ada Lovelace says hello."},{"role":"assistant","content":[{"type":"thinking","thinking":"synthetic","signature":"opaque"}]},{"role":"user","content":"continue"}]);
+        serde_json::to_vec(&body).unwrap()
+    }
+    #[tokio::test]
+    async fn conversation_moves_when_its_owners_sign_in_ends() {
+        #[derive(Debug)]
+        enum Found {
+            Maintenance,
+            Request,
+            RejectedToken,
+        }
+        for found in [Found::Maintenance, Found::Request, Found::RejectedToken] {
+            for body in [signed_body(), request_body()] {
+                let harness = Harness::new(true, StatusCode::OK).await;
+                let response = harness.send(body.clone(), native_headers()).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let _ = response.bytes().await.unwrap();
+                let mut headers = native_headers();
+                match found {
+                    Found::Maintenance => {
+                        end_login(&harness, "grace", 1);
+                        harness.app.refresh_claude_credentials_at(auth::now()).await;
+                    }
+                    Found::Request => end_login(&harness, "grace", 1),
+                    Found::RejectedToken => {
+                        end_login(&harness, "grace", auth::now() + 3600);
+                        headers.insert("x-test-unauthorized", "1".parse().unwrap());
+                    }
+                }
+                let response = harness.send(body.clone(), headers).await;
+                assert_eq!(response.status(), StatusCode::OK, "{found:?}");
+                let _ = response.bytes().await.unwrap();
+                // Signing the old account back in does not pull the conversation back.
+                harness.app.router.finish_login("grace", true).await;
+                let AccountConfig::ClaudeHome { path } = &harness.app.config.accounts["grace"]
+                else {
+                    panic!("managed account")
+                };
+                let mut login = auth::read(path).unwrap();
+                login.refresh_token = "renewed".into();
+                login.expires_at = auth::now() + 3600;
+                std::fs::write(
+                    path.join("claude-auth.json"),
+                    serde_json::to_vec(&login).unwrap(),
+                )
+                .unwrap();
+                let response = harness.send(body, native_headers()).await;
+                assert_eq!(response.status(), StatusCode::OK, "{found:?}");
+                let _ = response.bytes().await.unwrap();
+                let accounts = inference_accounts(&harness).await;
+                assert_eq!(accounts.last().unwrap(), "ada", "{found:?}");
+                assert_eq!(
+                    accounts.iter().filter(|a| *a == "ada").count(),
+                    2,
+                    "{found:?}: {accounts:?}"
+                );
+                harness.close().await;
+            }
+        }
+    }
+    #[tokio::test]
+    async fn another_sign_in_to_the_same_subscription_serves_after_one_is_rejected() {
+        let harness = Harness::new(true, StatusCode::OK).await;
+        let AccountConfig::ClaudeHome { path } = &harness.app.config.accounts["ada"] else {
+            panic!("managed account")
+        };
+        let mut login = auth::read(path).unwrap();
+        login.account_uuid = ACCOUNT.into();
+        std::fs::write(
+            path.join("claude-auth.json"),
+            serde_json::to_vec(&login).unwrap(),
+        )
+        .unwrap();
+        end_login(&harness, "grace", auth::now() + 3600);
+        let mut headers = native_headers();
+        headers.insert("x-test-unauthorized", "1".parse().unwrap());
+        let response = harness.send(signed_body(), headers).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = response.bytes().await.unwrap();
+        assert_eq!(inference_accounts(&harness).await, ["grace", "ada"]);
+        harness.close().await;
+    }
+    #[tokio::test]
+    async fn signed_out_accounts_are_named_without_mentioning_limits() {
+        async fn message(response: reqwest::Response) -> String {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let error: serde_json::Value = response.json().await.unwrap();
+            error["error"]["message"].as_str().unwrap().to_owned()
+        }
+        let harness = Harness::new(true, StatusCode::OK).await;
+        let response = harness.send(request_body(), native_headers()).await;
+        let _ = response.bytes().await.unwrap();
+        // Renewing a healthy sign-in keeps the conversation, and does not blame ada.
+        assert!(harness.app.router.begin_login("grace").await);
+        assert_eq!(
+            message(harness.send(signed_body(), native_headers()).await).await,
+            "Comradex has no Claude account for this request: grace is being signed in"
+        );
+        harness.app.router.finish_login("grace", false).await;
+        end_login(&harness, "grace", 1);
+        // Files exist only on grace, so ada cannot help and is not blamed.
+        let mut body: serde_json::Value = serde_json::from_slice(&request_body()).unwrap();
+        body["messages"] = json!([{"role":"user","content":[{"type":"document","source":{"type":"file","file_id":"file_1"}}]}]);
+        let response = harness
+            .send(serde_json::to_vec(&body).unwrap(), native_headers())
+            .await;
+        assert_eq!(
+            message(response).await,
+            "Comradex has no Claude account for this request: grace is signed out and needs a new sign-in"
+        );
+        // Movable work has nowhere to go once every account is signed out or limited.
+        harness
+            .app
+            .router
+            .claude_quota_until(
+                "ada",
+                auth::now() + 3600,
+                &auth::read(match &harness.app.config.accounts["ada"] {
+                    AccountConfig::ClaudeHome { path } => path,
+                    _ => panic!("managed account"),
+                })
+                .unwrap()
+                .owner(),
+            )
+            .await;
+        let message = message(harness.send(signed_body(), native_headers()).await).await;
+        assert!(
+            message.contains("grace is signed out and needs a new sign-in; ada has reached its usage limit, which resets in "),
+            "{message}"
+        );
+        assert_eq!(inference_accounts(&harness).await, ["grace"]);
         harness.close().await;
     }
     #[tokio::test]
