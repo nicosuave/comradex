@@ -20,7 +20,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Test menu app
-        run: swift test --package-path macos/ComradexMenu
+        run: macos/ComradexMenu/Scripts/swiftpm.sh test
       - name: Package universal menu app
         working-directory: macos/ComradexMenu
         env:
