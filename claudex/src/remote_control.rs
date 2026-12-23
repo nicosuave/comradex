@@ -2671,6 +2671,7 @@ impl RemoteSessionManager {
                     shared_remote_projects: Some(shared_remote_projects),
                     remote_control: None,
                     is_remote_client: true,
+                    external_calls: None,
                 },
                 router_input,
                 router_output,

@@ -1,6 +1,7 @@
 //! Router-owned control plane for both native agent adapters.
 use super::*;
 use crate::{
+    agent_log::{self, AgentLog},
     delegation::{self, Agent, Bridge, Harness, McpCall, Registry, SpawnOptions},
     orchestrator::{
         ChildSummary, IdempotencyConflict, IdempotencyGuard, InFlightStartGuard, LaunchGuard,
@@ -16,6 +17,8 @@ const MAX_IDEMPOTENT_WAITERS: usize = 32;
 const CAPABILITIES_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_HELD_NOTIFICATIONS: usize = 512;
 const MAX_HELD_QUERIES: usize = 64;
+/// Output logs kept in memory. Older idle agents are read from their transcript.
+const MAX_LOGS: usize = 64;
 const AGENT_LIST_CURSOR_PREFIX: &str = "claudex-agents-list:";
 
 #[derive(Clone)]
@@ -136,6 +139,10 @@ pub(super) enum Step {
         child: String,
         initial_spawn: bool,
     },
+    Read {
+        call: String,
+        child: String,
+    },
     Resumed {
         call: String,
         child: String,
@@ -219,7 +226,21 @@ pub(super) struct State {
     /// Raw backend item IDs observed as router-generated parent wake messages,
     /// so `thread/searchOccurrences` can exclude them without substring heuristics.
     wake_item_ids: HashSet<String>,
+    /// What each watched agent has done, for `read_agent`.
+    logs: HashMap<String, AgentLog>,
+    /// Parents of the harnesses' own subagents, to attribute their approvals.
+    native_parents: HashMap<String, String>,
     recovered: bool,
+}
+
+/// A tool call from a session outside the router, such as Claude Code. The
+/// daemon supplies `snapshot` from the user's settings; the caller cannot.
+pub(crate) struct ExternalCall {
+    pub parent: String,
+    pub snapshot: Value,
+    pub name: String,
+    pub arguments: Value,
+    pub reply: mpsc::Sender<Value>,
 }
 
 impl State {
@@ -404,6 +425,81 @@ impl Router {
         self.dispatch_mcp(parent, call);
     }
 
+    /// An outside session has no native turn, so it counts as always active and
+    /// is never woken here. Its host collects results through the same calls.
+    pub(super) fn external_agent_call(&mut self, call: ExternalCall) {
+        self.refresh_local_provider_routing();
+        self.sync_shared_agents();
+        let mut arguments = call.arguments;
+        let reply = Reply::Mcp {
+            id: Value::Null,
+            sender: call.reply,
+        };
+        if !call.parent.starts_with(delegation::EXTERNAL_PREFIX) {
+            self.agent_reply(reply, Err("Invalid external delegation identity".into()));
+            return;
+        }
+        // Outside sessions address agents by name, so a name means one agent.
+        if call.name == "spawn_agent" {
+            let Some(name) = arguments["name"].as_str() else {
+                self.agent_reply(reply, Err("spawn_agent requires a name".into()));
+                return;
+            };
+            let starting = self.agents.pending.values().any(|pending| {
+                pending.parent == call.parent
+                    && pending.name == "spawn_agent"
+                    && pending.arguments["name"] == name
+            });
+            if starting
+                || self.agents.registry.agents.contains_key(name)
+                || self.agents.registry.named(&call.parent, name).is_some()
+            {
+                let error = format!(
+                    "This session already has an agent named \"{name}\". Use followup_task to give it more work, or choose another name."
+                );
+                self.agent_reply(reply, Err(error));
+                return;
+            }
+            arguments["notify_parent"] = json!(false);
+        } else if let Some(target) = arguments["agent_id"].as_str()
+            && !self.agents.registry.agents.contains_key(target)
+        {
+            let Some(agent) = self.agents.registry.named(&call.parent, target) else {
+                let error = format!("This session has no agent called \"{target}\"");
+                self.agent_reply(reply, Err(error));
+                return;
+            };
+            arguments["agent_id"] = json!(agent.id);
+        }
+        self.agents
+            .snapshots
+            .insert(call.parent.clone(), call.snapshot);
+        self.agents.stale_snapshots.remove(&call.parent);
+        self.agents
+            .active
+            .entry(call.parent.clone())
+            .or_insert_with(|| "external".into());
+        self.agent_call(Side::Codex, call.parent, call.name, arguments, reply);
+    }
+
+    /// The outside session and top-level agent behind a request from `thread`,
+    /// which may be a nested agent or a harness's own subagent.
+    pub(super) fn external_owner(&self, thread: &str) -> Option<Value> {
+        let mut current = thread;
+        for _ in 0..=2 * delegation::MAX_DEPTH {
+            if let Some(agent) = self.agents.registry.agents.get(current) {
+                if agent.is_external() {
+                    return Some(json!({"session":agent.parent,"agent_id":agent.id,
+                        "name":agent.name}));
+                }
+                current = &agent.parent;
+            } else {
+                current = self.agents.native_parents.get(current)?;
+            }
+        }
+        None
+    }
+
     fn dispatch_mcp(&mut self, parent: String, call: McpCall) {
         let params = &call.message["params"];
         self.agent_call(
@@ -558,7 +654,30 @@ impl Router {
 
     fn agent_state(&self, agent: &Agent) -> Value {
         let pending = self.agents.mailbox.pending_requests_for(&agent.id);
-        agent.state_with_pending(&pending)
+        let mut state = agent.state_with_pending(&pending);
+        if agent.running()
+            && let Some(activity) = self.agents.logs.get(&agent.id).and_then(AgentLog::activity)
+        {
+            state["activity"] = json!(activity);
+        }
+        if agent.is_external() {
+            // The agent host tells one task's result from the next by turn.
+            state["turn_id"] = json!(agent.turn_id);
+        }
+        state
+    }
+
+    fn agent_output(&self, agent: &Agent, log: &AgentLog, arguments: &Value) -> Value {
+        let mut output = log.read(
+            arguments["after"].as_u64(),
+            arguments["limit"]
+                .as_u64()
+                .map_or(agent_log::DEFAULT_LIMIT, |limit| limit as usize),
+        );
+        output["agent_id"] = json!(agent.id);
+        output["name"] = json!(agent.name);
+        output["status"] = json!(agent.status);
+        output
     }
 
     fn has_parent_waiter(&self, agent_id: &str, parent_id: &str) -> bool {
@@ -1070,6 +1189,28 @@ impl Router {
             }
             return;
         }
+        if name == "read_agent" {
+            if let Some(log) = self.agents.logs.get(&agent.id).filter(|log| log.complete) {
+                let output = self.agent_output(&agent, log, &arguments);
+                self.finish_agent_call(&id, Ok(output));
+            } else if let Some(agent_side) = self.recorded_agent_side(&agent) {
+                self.agent_request(
+                    agent_side,
+                    "thread/read",
+                    json!({"threadId":agent.id,"includeTurns":true}),
+                    Step::Read {
+                        call: id,
+                        child: agent.id,
+                    },
+                );
+            } else {
+                self.finish_agent_call(
+                    &id,
+                    Err("This agent's ACP provider is not configured".into()),
+                );
+            }
+            return;
+        }
         if name == "interrupt_agent" {
             self.interrupt_descendants(&agent.id);
             self.interrupt_agent_native(&agent.id);
@@ -1575,6 +1716,7 @@ impl Router {
                     .agents
                     .insert(child.clone(), agent.clone());
                 self.agents.owned.insert(child.clone());
+                self.start_agent_log(&child);
                 self.publish_agent_update(agent, true);
                 self.emit_agent_spawn(&child);
                 if let Some(pending) = self.agents.pending.get_mut(&call)
@@ -1685,6 +1827,18 @@ impl Router {
                     self.finish_agent_call(&call, Err(error));
                 }
             },
+            Step::Read { call, child } => {
+                let output = result.and_then(|result| {
+                    let pending = self.agents.pending.get(&call);
+                    let agent = self.agents.registry.agents.get(&child);
+                    let (Some(pending), Some(agent)) = (pending, agent) else {
+                        return Err("Delegated agent was removed".to_owned());
+                    };
+                    let log = AgentLog::from_thread(&result["thread"]);
+                    Ok(self.agent_output(agent, &log, &pending.arguments))
+                });
+                self.finish_agent_call(&call, output);
+            }
             Step::FollowupSnapshot {
                 call,
                 child,
@@ -1962,6 +2116,10 @@ impl Router {
                 return;
             }
         };
+        if pending.parent.starts_with(delegation::EXTERNAL_PREFIX) {
+            // No chat list can show this agent under a parent, so list it.
+            params["threadSource"] = json!("user");
+        }
         if let Some(acp) = self.acp_backend(spawn.target) {
             params["modelProvider"] = json!(acp.agent.provider_id);
         }
@@ -2238,6 +2396,29 @@ impl Router {
         );
     }
 
+    fn start_agent_log(&mut self, child: &str) {
+        if self.agents.logs.len() >= MAX_LOGS
+            && let Some(idle) = self
+                .agents
+                .logs
+                .keys()
+                .find(|id| {
+                    !self
+                        .agents
+                        .registry
+                        .agents
+                        .get(*id)
+                        .is_some_and(Agent::running)
+                })
+                .cloned()
+        {
+            self.agents.logs.remove(&idle);
+        }
+        self.agents
+            .logs
+            .insert(child.to_owned(), AgentLog::watched());
+    }
+
     fn mark_agent(&mut self, id: &str, status: &str, report: Option<String>) {
         let Some(agent) = self.agents.registry.agents.get_mut(id) else {
             return;
@@ -2311,6 +2492,24 @@ impl Router {
         let Some(thread) = thread else {
             return;
         };
+        if message["method"] == "thread/started"
+            && !self.agents.registry.agents.contains_key(thread)
+        {
+            let started = &p["thread"];
+            let parent = started["parentThreadId"].as_str().or_else(|| {
+                started["source"]["subAgent"]["thread_spawn"]["parent_thread_id"].as_str()
+            });
+            if let Some(parent) = parent {
+                self.agents
+                    .native_parents
+                    .insert(thread.to_owned(), parent.to_owned());
+            }
+        }
+        if let Some(log) = self.agents.logs.get_mut(thread)
+            && let Some(method) = message["method"].as_str()
+        {
+            log.observe(method, p);
+        }
         match message["method"].as_str() {
             Some("thread/settings/updated") => {
                 let settings = &p["threadSettings"];
@@ -3137,7 +3336,13 @@ impl Router {
             if self.agents.shared.is_rejected_agent_thread(id) {
                 return false;
             }
-            !self.agents.registry.agents.contains_key(id) || include_children
+            include_children
+                || self
+                    .agents
+                    .registry
+                    .agents
+                    .get(id)
+                    .is_none_or(Agent::is_external)
         });
         if !include_children {
             return;
@@ -3153,7 +3358,9 @@ impl Router {
             .unwrap_or_default();
         for agent in self.agents.registry.agents.values() {
             // Delegated children are ordinary threads, never attached ones.
-            if !params["attachedToThreadId"].is_null()
+            // Native indexes already list agents that no routed chat owns.
+            if agent.is_external()
+                || !params["attachedToThreadId"].is_null()
                 || included
                     .as_ref()
                     .is_some_and(|ids| !ids.contains(&agent.id))
@@ -3473,6 +3680,8 @@ impl Router {
         self.agents.snapshots.remove(thread);
         self.agents.stale_snapshots.remove(thread);
         self.agents.collab_items.remove(thread);
+        self.agents.logs.remove(thread);
+        self.agents.native_parents.remove(thread);
         // Shared listings would otherwise keep showing a deleted delegate.
         if let Some(agent) = self.agents.registry.agents.get(thread).cloned()
             && !agent.running()
@@ -3640,6 +3849,11 @@ impl Router {
         let agents: Vec<Agent> = self.agents.registry.agents.values().cloned().collect();
         for agent in agents {
             let Some(side) = self.recorded_agent_side(&agent) else {
+                if agent.running() && !process_alive(agent.owner_pid) {
+                    let report =
+                        "Comradex restarted, and this agent's ACP provider is no longer configured";
+                    self.mark_agent(&agent.id, "errored", Some(report.into()));
+                }
                 continue;
             };
             self.threads.insert(agent.id.clone(), side);
@@ -3664,6 +3878,9 @@ impl Call {
     /// A child task is work started on behalf of the calling turn in another
     /// thread, which the native turn lineage records.
     fn child_turn(&self, child: &str, text: &str) -> Value {
+        if self.parent.starts_with(delegation::EXTERNAL_PREFIX) {
+            return json!({"threadId":child,"input":text_input(text)});
+        }
         json!({"threadId":child,"input":text_input(text),
             "parentTurnId":self.parent_turn,"rootTurnId":self.parent_root})
     }

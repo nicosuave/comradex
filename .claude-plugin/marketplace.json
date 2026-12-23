@@ -1,0 +1,14 @@
+{
+  "name": "comradex",
+  "description": "Comradex plugins for Claude Code",
+  "owner": {
+    "name": "Nico Ritschel"
+  },
+  "plugins": [
+    {
+      "name": "comradex-agents",
+      "source": "./plugins/claude-code",
+      "description": "Run Codex, Claude and Antigravity agents from Claude Code"
+    }
+  ]
+}

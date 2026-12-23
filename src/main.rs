@@ -46,6 +46,22 @@ enum CommandName {
     Serve,
     /// Run the Codex-compatible app-server over stdio or a socket.
     AppServer,
+    /// Serve Codex, Claude and ACP agents to another coding agent over MCP stdio.
+    /// The Claude Code and Antigravity plugins run this.
+    #[cfg(unix)]
+    AgentsMcp {
+        /// The most agents may do. ACP agents need danger-full-access.
+        #[arg(long, value_enum, default_value = "workspace-write")]
+        max_sandbox: claude_codex_server::agent_host::Sandbox,
+        /// Who approves work outside the sandbox: ask you where the app can
+        /// show a question, the agent's automatic reviewer, or nobody.
+        #[arg(long, value_enum, default_value = "ask")]
+        approvals: claude_codex_server::agent_host::Approvals,
+        /// Hold each call until its agent finishes, for clients that run MCP
+        /// calls in the background themselves.
+        #[arg(long)]
+        blocking: bool,
+    },
     /// Point Codex or Claude Code at a configured account relay listener.
     Install {
         /// Claude settings.json to update (only for a Claude listener)
@@ -400,13 +416,19 @@ async fn legacy_desktop_management(
 
 #[tokio::main]
 async fn relay_main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("comradex=info".parse()?),
-        )
-        .init();
     let cli = Cli::parse();
+    #[cfg(unix)]
+    let stdout_is_protocol = matches!(cli.command, CommandName::AgentsMcp { .. });
+    #[cfg(not(unix))]
+    let stdout_is_protocol = false;
+    if !stdout_is_protocol {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::from_default_env()
+                    .add_directive("comradex=info".parse()?),
+            )
+            .init();
+    }
     let config_path = match cli.config {
         Some(path) => path,
         None => {
@@ -414,6 +436,7 @@ async fn relay_main() -> Result<()> {
             let installed = match cli.command {
                 CommandName::EnableModelPicker { .. }
                 | CommandName::DisableModelPicker
+                | CommandName::AgentsMcp { .. }
                 | CommandName::Install {
                     model_picker: true, ..
                 }
@@ -454,6 +477,12 @@ async fn relay_main() -> Result<()> {
         }
         CommandName::Serve => serve(&config_path).await,
         CommandName::AppServer => bail!("Pass app-server before its options"),
+        #[cfg(unix)]
+        CommandName::AgentsMcp {
+            max_sandbox,
+            approvals,
+            blocking,
+        } => agents_mcp(&config_path, max_sandbox, approvals, blocking).await,
         #[cfg(unix)]
         CommandName::EnableModelPicker {
             ssh,
@@ -701,6 +730,45 @@ fn default_codex_config_path(
         .filter(|value| !value.is_empty())
         .context("neither CODEX_HOME nor HOME is set; pass --codex-config")?;
     Ok(PathBuf::from(home).join(".codex/config.toml"))
+}
+
+#[cfg(unix)]
+async fn agents_mcp(
+    config_path: &Path,
+    sandbox: claude_codex_server::agent_host::Sandbox,
+    approvals: claude_codex_server::agent_host::Approvals,
+    blocking: bool,
+) -> Result<()> {
+    use claude_codex_server::agent_host;
+    let config = load_config(config_path)?;
+    let host = config
+        .proxy
+        .codex_app_server
+        .context("Run `comradex enable-model-picker` first; it sets up the agents this serves")?;
+    // A client that holds calls is not Claude Code, even if started from it.
+    let present = |name| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !blocking && !value.is_empty())
+    };
+    // Only Claude Code's terminal interface can show a question from a task.
+    // Elsewhere it cancels the task, so those questions are declined instead.
+    let can_ask = present("CLAUDE_CODE_ENTRYPOINT").is_none_or(|entrypoint| entrypoint == "cli");
+    let hello = agent_host::Hello {
+        cwd: present("CLAUDE_PROJECT_DIR")
+            .map_or_else(std::env::current_dir, |path| Ok(path.into()))?,
+        session: present("CLAUDE_CODE_SESSION_ID"),
+        sandbox,
+        approvals,
+        blocking,
+        can_ask,
+    };
+    if let Err(error) = agent_host::relay(&agent_host::socket(&host.root), &hello).await {
+        eprintln!("Error: {error:#}");
+        // A pending read of stdin would otherwise keep this process alive.
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 fn load_config(path: &Path) -> Result<Config> {

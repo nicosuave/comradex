@@ -19,6 +19,7 @@ Codex, Claude, and ACP models.
 | `spawn_agent` | `harness`, `model`, `message`; optional `name`, `effort`, `sandbox`, `approval_policy`, `isolation`, `idempotency_key`, `notify_parent` | Starts a native child session and returns its `agent_id` (plus `worktree_path` when isolated). Deduplicates retries when `idempotency_key` matches an existing or in-flight spawn for the same parent. |
 | `list_agents` | None | Returns this task tree's delegated agents, statuses, pending approval/input requests, worktree paths, and final reports. |
 | `wait_agent` | `agent_id`; optional `timeout_ms` | Waits for completion, interruption or error; a timeout returns current state (including any `pending_request`) without stopping the child. Maximum 60 seconds. |
+| `read_agent` | `agent_id`; optional `after`, `limit` | Returns what the child has done so far, also while it runs: messages, commands with output, file changes and tool calls. Defaults to the latest 20 entries; `after: 0` pages from the start and `next_after` continues. |
 | `send_message` | `agent_id`, `message` | Steers an active turn; queues input for an idle child's next follow-up. |
 | `followup_task` | `agent_id`, `message` | Continues the same native child session; steers it if already active. |
 | `interrupt_agent` | `agent_id` | Interrupts the child and its running descendants through native turn controls. Does not delete its thread or edits. |
@@ -176,14 +177,40 @@ preserves completed reports and interrupts still-active orphaned turns.
 Another live router's children are not stopped during recovery.
 
 These tools are provided by the local router, not by a standalone remote facade
-connection. New Desktop chats receive the model-facing declarations at creation;
+connection. Claude Code and Antigravity sessions reach them through
+[`comradex agents-mcp`](../../docs/agents.md). New Desktop chats receive the model-facing declarations at creation;
 previously enabled chats retain their saved declarations. Older Claude and ACP
 chats receive the merged catalog on idle resume without losing their existing
 tools.
 
+## Sessions outside Codex Desktop
+
+`comradex agents-mcp` relays an MCP client's stdio to the daemon, which serves
+the same tools to every such session over one router connection. The relay's
+command-line options set the permission ceiling and who approves requests;
+nothing the model sends can change them. The connection stops after five
+minutes without sessions or running agents.
+
+These parents have no native thread, so their agents differ in a few ways:
+
+- Agents are addressed by name or ID, and a name is required and unique within
+  the session.
+- They appear in ordinary chat lists, because there is no parent chat to show
+  them under.
+- `spawn_agent` and `followup_task` return an MCP task to clients that support
+  the tasks extension. With `--blocking` the call stays open until the agent
+  finishes. Otherwise the client uses `wait_agent`.
+- Approval requests and questions become MCP elicitations, including those from
+  nested agents. A request that cannot be shown is declined and named in the
+  agent's report.
+
+Cancelling a task interrupts the work and keeps the agent. Task IDs contain the
+agent's ID, so a client can still collect a result after the daemon restarts.
+
 ## Verification
 
-`tests/router.rs` exercises both transports and directions, native approval
+`wire-tests/agents.rs` covers sessions outside Codex Desktop through the real
+daemon. `wire-tests/router.rs` exercises both transports and directions, native approval
 round trips, tree isolation, nested delegation, steering, queued input,
 follow-up, interruption, pagination, reload and disconnect/crash recovery.
 Deterministic native peers validate routing and settings; they do not enforce
