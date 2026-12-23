@@ -75,9 +75,11 @@ The snapshot holds account names, quota percentages, and reset times, and anyone
 
 ```sh
 cd macos/ComradexMenu
-swift build
-swift test
+Scripts/swiftpm.sh build
+Scripts/swiftpm.sh test
 ```
+
+`swiftpm.sh` passes its options to SwiftPM and keeps build output out of the checkout, in a directory per checkout under `~/Library/Caches/mdnb/swiftpm-scratch` when that shared Swift build cache exists, otherwise under `~/Library/Caches/comradex-build`. Set `COMRADEX_BUILD_CACHE_ROOT` to an absolute path to move it. The packaged app stays at `ComradexMenu.app`.
 
 ## Package and run
 

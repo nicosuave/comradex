@@ -40,11 +40,12 @@ if [[ $ADHOC -eq 0 ]]; then
   APP_GROUP="${TEAM_ID}.com.nicosuave.comradex"
 fi
 
+BUILD_OUTPUT=$("$ROOT/Scripts/swiftpm.sh" --print-output)
 ARCH_LIST=( ${ARCHES:-$(uname -m)} )
 BINARIES=()
 WIDGET_BINARIES=()
 for ARCH in "${ARCH_LIST[@]}"; do
-  SCRATCH_PATH="$ROOT/.build/architectures/$ARCH"
+  SCRATCH_PATH="$BUILD_OUTPUT/architectures/$ARCH"
   swift build -c "$CONF" --arch "$ARCH" --scratch-path "$SCRATCH_PATH"
   BIN_DIR=$(swift build -c "$CONF" --arch "$ARCH" \
     --scratch-path "$SCRATCH_PATH" --show-bin-path)
@@ -136,7 +137,7 @@ cat > "$WIDGET/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 
-ENTITLEMENTS_DIR="$ROOT/.build/entitlements"
+ENTITLEMENTS_DIR="$BUILD_OUTPUT/entitlements"
 mkdir -p "$ENTITLEMENTS_DIR"
 APP_GROUP_ENTITLEMENT=""
 if [[ -n "$APP_GROUP" ]]; then

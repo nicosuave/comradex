@@ -10,7 +10,7 @@ APP="$ROOT/${APP_NAME}.app"
 pkill -f "$APP/Contents/MacOS/${APP_NAME}" 2>/dev/null || true
 pkill -f "$APP/Contents/PlugIns/ComradexWidgets.appex/Contents/MacOS/ComradexWidgets" 2>/dev/null || true
 if [[ "${1:-}" == "--test" ]]; then
-  (cd "$ROOT" && swift test)
+  "$ROOT/Scripts/swiftpm.sh" test
 fi
 # Ad-hoc unless APP_IDENTITY is set; the widget needs a team signature for its data.
 # macOS caches widget descriptions per bundle version, so every development build gets a
