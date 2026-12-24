@@ -61,6 +61,51 @@ show it, so Comradex declines it there.
 
 In Antigravity, the call runs in the background and returns the report.
 
+## Use from cloud chats
+
+Comradex can also serve agents to chats that do not run on this computer, such
+as Claude cloud sessions and claude.ai. The chat calls a remote MCP server in
+the Comradex service, through a tunnel or HTTPS proxy that you run.
+
+This puts something that can run commands on your computer on the internet, behind
+a login. It is off unless you add this to `comradex.toml`:
+
+```toml
+[proxy.remote_agents]
+address = "127.0.0.1:8790"
+public_url = "https://agents.example.com"
+max_sandbox = "workspace-write"
+approvals = "ask"
+
+[proxy.remote_agents.projects]
+website = "/Users/me/Code/website"
+```
+
+`projects` names the folders that agents may be started in. `max_sandbox` and
+`approvals` work as in the plugin and default to the values above. ACP agents
+need `max_sandbox = "danger-full-access"`, which lets a connected chat run
+anything on this computer.
+
+1. Run `comradex service restart`, which also stops running agents.
+2. Forward your public address to `http://127.0.0.1:8790`, at the root and
+   not only for `/mcp`.
+3. In Claude, add a custom connector with the URL
+   `https://agents.example.com/mcp` and no client ID.
+4. The connector opens an approval page. Enter the owner key from the file that
+   `comradex remote-agents` names. Approve only a connection you just started.
+
+Each piece of work is an MCP task there too. When an agent has a question, the
+chat shows it as a form. Cowork and scheduled runs cannot show one, and an app
+that cannot may stop the task instead; use `auto` or `never` for those.
+
+All connected chats share each project's agents. Your local sessions have their
+own. `comradex remote-agents` lists the connected apps, and
+`comradex remote-agents --revoke-all` disconnects them; agents that are already
+running continue.
+
+Only Claude and apps on the computer you approve from may ask to connect. To let
+another app ask, add its callback URL to `allowed_redirects`.
+
 ## Access and approvals
 
 An agent never gets more access than the plugin setting, whatever the model asks
@@ -79,7 +124,7 @@ The model cannot answer these questions itself.
 
 ## Limits
 
-- A session sees only its own agents.
-- At most 10 agents run at once in one session.
+- A session sees only its own agents. Cloud chats share theirs.
+- At most 10 agents run at once in one session, or in one project from cloud chats.
 - Restarting the Comradex service stops running agents. Their chats and edits
   remain, and a follow-up continues them.

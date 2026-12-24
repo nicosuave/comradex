@@ -1,0 +1,509 @@
+//! A remote MCP server that lets chats outside this computer, such as cloud
+//! sessions, run agents through the daemon.
+//!
+//! It adds a login and HTTP to the same agent host that `comradex agents-mcp`
+//! relays to over stdio. Every request carries what it needs, so each one gets
+//! its own short connection to the host, and agents and their questions live in
+//! the host between requests.
+use std::{
+    convert::Infallible,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+use claude_codex_server::agent_host::{Hello, Sandbox};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    HeaderMap, Method, Request, Response, StatusCode,
+    body::Incoming,
+    header::{self, HeaderValue},
+    service::service_fn,
+};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, UnixStream},
+    sync::Semaphore,
+    task::JoinSet,
+};
+use tracing::{info, warn};
+use url::Url;
+
+use crate::config::RemoteAgentsConfig;
+
+mod oauth;
+mod store;
+pub use store::Store;
+
+const PROTOCOL: &str = "2026-07-28";
+const PROTOCOL_FIELD: &str = "io.modelcontextprotocol/protocolVersion";
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+const UNAVAILABLE: i64 = -32000;
+const HEADER_MISMATCH: i64 = -32020;
+const UNSUPPORTED_PROTOCOL: i64 = -32022;
+const MAX_MESSAGE: usize = 1024 * 1024;
+const MAX_FORM: usize = 32 * 1024;
+const MAX_CONNECTIONS: usize = 128;
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+type Reply = Response<Full<Bytes>>;
+
+/// The origin of a public URL: HTTPS, or HTTP on this computer for testing.
+pub fn origin(value: &str) -> Result<String> {
+    let url = Url::parse(value).context("It must be an absolute URL")?;
+    ensure!(
+        url.scheme() == "https" || (url.scheme() == "http" && is_loopback(&url)),
+        "It must use HTTPS"
+    );
+    ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "It must have only a scheme and host, without a path"
+    );
+    Ok(url.origin().ascii_serialization())
+}
+
+fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        Some(url::Host::Domain(domain)) => domain == "localhost",
+        None => false,
+    }
+}
+
+struct Server {
+    config: RemoteAgentsConfig,
+    origin: String,
+    socket: PathBuf,
+    oauth: oauth::OAuth,
+}
+
+/// Serve until the task is dropped. Requests in progress end with it, but
+/// agents keep running.
+pub async fn serve(config: RemoteAgentsConfig, state: &Path, socket: PathBuf) -> Result<()> {
+    let origin = origin(&config.public_url)?;
+    let store = Store::open(state)?;
+    let listener = TcpListener::bind(config.address)
+        .await
+        .with_context(|| format!("bind {}", config.address))?;
+    info!(address = %config.address, url = %format!("{origin}/mcp"), "remote agents listening");
+    let server = Arc::new(Server {
+        oauth: oauth::OAuth::new(&config, origin.clone(), store),
+        origin,
+        socket,
+        config,
+    });
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut connections = JoinSet::new();
+    loop {
+        let (stream, _) = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    warn!(%error, "remote agents cannot accept a connection");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            },
+            Some(_) = connections.join_next() => continue,
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let server = server.clone();
+        connections.spawn(async move {
+            let _slot = slot;
+            let service = service_fn(move |request| {
+                let server = server.clone();
+                async move { Ok::<_, Infallible>(secured(server.route(request).await)) }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(READ_TIMEOUT)
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+    }
+}
+
+fn secured(mut reply: Reply) -> Reply {
+    let headers = reply.headers_mut();
+    for (name, value) in [
+        (header::CACHE_CONTROL, "no-store"),
+        // The approval form is checked by its Origin, which "no-referrer" hides.
+        (header::REFERRER_POLICY, "same-origin"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static(
+            "default-src 'none'; frame-ancestors 'none'",
+        ));
+    reply
+}
+
+fn plain(status: StatusCode, text: &'static str) -> Reply {
+    let mut reply = Response::new(Full::from(text));
+    *reply.status_mut() = status;
+    reply
+}
+
+fn reply_json(status: StatusCode, value: &Value) -> Reply {
+    let mut reply = Response::new(Full::from(value.to_string()));
+    *reply.status_mut() = status;
+    reply.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    reply
+}
+
+fn rpc_error(status: StatusCode, id: &Value, code: i64, message: impl Into<String>) -> Reply {
+    reply_json(
+        status,
+        &json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message.into()}}),
+    )
+}
+
+async fn body(request: Request<Incoming>, limit: usize) -> Result<Bytes, Reply> {
+    match tokio::time::timeout(
+        READ_TIMEOUT,
+        Limited::new(request.into_body(), limit).collect(),
+    )
+    .await
+    {
+        Ok(Ok(body)) => Ok(body.to_bytes()),
+        Ok(Err(error)) if error.is::<http_body_util::LengthLimitError>() => Err(plain(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "The request is too large",
+        )),
+        _ => Err(plain(
+            StatusCode::BAD_REQUEST,
+            "The request was not received in full",
+        )),
+    }
+}
+
+/// The value of a header sent exactly once.
+fn single(headers: &HeaderMap, name: impl header::AsHeaderName) -> Option<&str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+/// Why the headers do not describe the message, if they do not. A proxy may act
+/// on the headers, so they must agree with what is run.
+fn header_mismatch(headers: &HeaderMap, message: &Value) -> Option<String> {
+    let params = &message["params"];
+    let method = message["method"].as_str().unwrap_or("");
+    let name = match method {
+        "tools/call" => Some(&params["name"]),
+        "tasks/get" | "tasks/update" | "tasks/cancel" => Some(&params["taskId"]),
+        _ => None,
+    };
+    let named = |header: &'static str, expected: &Value| {
+        let value = single(headers, header).map(|value| {
+            value
+                .strip_prefix("=?base64?")
+                .and_then(|value| value.strip_suffix("?="))
+                .map_or_else(
+                    || Some(value.to_owned()),
+                    |encoded| String::from_utf8(STANDARD.decode(encoded).ok()?).ok(),
+                )
+        });
+        (value.flatten().as_deref() != expected.as_str())
+            .then(|| format!("The {header} header does not match the request"))
+    };
+    named("mcp-protocol-version", &params["_meta"][PROTOCOL_FIELD])
+        .or_else(|| named("mcp-method", &message["method"]))
+        .or_else(|| name.and_then(|name| named("mcp-name", name)))
+}
+
+impl Server {
+    async fn route(&self, request: Request<Incoming>) -> Reply {
+        // The public host, or this computer's when a tunnel rewrites it.
+        let host = single(request.headers(), header::HOST).unwrap_or("");
+        let public = self
+            .origin
+            .split_once("://")
+            .is_some_and(|(_, public)| public.eq_ignore_ascii_case(host));
+        if !public && !Url::parse(&format!("http://{host}")).is_ok_and(|url| is_loopback(&url)) {
+            return plain(StatusCode::BAD_REQUEST, "Unknown host");
+        }
+        // Only the approval page is used from a browser.
+        if request.headers().contains_key(header::ORIGIN)
+            && single(request.headers(), header::ORIGIN) != Some(self.origin.as_str())
+        {
+            return plain(StatusCode::FORBIDDEN, "Origin not allowed");
+        }
+        if request.uri().path() == "/mcp" {
+            self.mcp(request).await
+        } else {
+            self.oauth.route(request).await
+        }
+    }
+
+    async fn mcp(&self, request: Request<Incoming>) -> Reply {
+        let token = single(request.headers(), header::AUTHORIZATION)
+            .and_then(|value| value.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, token)| token.to_owned());
+        let allowed = match token {
+            Some(token) => self.oauth.allows(token).await,
+            None => Ok(false),
+        };
+        match allowed {
+            Ok(true) => {}
+            Ok(false) => {
+                let mut reply = plain(StatusCode::UNAUTHORIZED, "Sign in first");
+                reply
+                    .headers_mut()
+                    .insert(header::WWW_AUTHENTICATE, self.oauth.challenge());
+                return reply;
+            }
+            Err(error) => {
+                warn!(error = %format!("{error:#}"), "remote agents cannot check a login");
+                return plain(StatusCode::SERVICE_UNAVAILABLE, "Cannot check the login");
+            }
+        }
+        if request.method() != Method::POST {
+            let mut reply = plain(StatusCode::METHOD_NOT_ALLOWED, "Use POST");
+            reply
+                .headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static("POST"));
+            return reply;
+        }
+        let headers = request.headers().clone();
+        let body = match body(request, MAX_MESSAGE).await {
+            Ok(body) => body,
+            Err(reply) => return reply,
+        };
+        let Ok(message) = serde_json::from_slice::<Value>(&body) else {
+            return rpc_error(
+                StatusCode::BAD_REQUEST,
+                &Value::Null,
+                PARSE_ERROR,
+                "The request is not JSON",
+            );
+        };
+        let id = message["id"].clone();
+        if !message["method"].is_string() || !(id.is_null() || id.is_string() || id.is_number()) {
+            return rpc_error(
+                StatusCode::BAD_REQUEST,
+                &Value::Null,
+                INVALID_REQUEST,
+                "Send one JSON-RPC request",
+            );
+        }
+        if id.is_null() {
+            return plain(StatusCode::ACCEPTED, "");
+        }
+        // Older clients send neither the field nor these headers.
+        let modern = message["params"]["_meta"][PROTOCOL_FIELD].is_string()
+            || single(&headers, "mcp-protocol-version") == Some(PROTOCOL);
+        if modern && let Some(mismatch) = header_mismatch(&headers, &message) {
+            return rpc_error(StatusCode::BAD_REQUEST, &id, HEADER_MISMATCH, mismatch);
+        }
+        let answer = match self.answer(message).await {
+            Ok(answer) => answer,
+            Err((code, text)) => return rpc_error(StatusCode::OK, &id, code, text),
+        };
+        let status = match answer["error"]["code"].as_i64() {
+            Some(UNSUPPORTED_PROTOCOL) => StatusCode::BAD_REQUEST,
+            Some(METHOD_NOT_FOUND) if modern => StatusCode::NOT_FOUND,
+            _ => StatusCode::OK,
+        };
+        reply_json(status, &answer)
+    }
+
+    /// Pass a request to the agent host for the project it names. Tools take
+    /// the project as an argument, and task IDs end with it.
+    async fn answer(&self, mut message: Value) -> Result<Value, (i64, String)> {
+        let method = message["method"].as_str().unwrap_or("").to_owned();
+        let project = match method.as_str() {
+            "tools/call" => {
+                let tool = message["params"]["name"].clone();
+                let named = message["params"]["arguments"]
+                    .as_object_mut()
+                    .and_then(|arguments| arguments.remove("project"));
+                match named {
+                    Some(Value::String(name)) => name,
+                    Some(_) => return Err((INVALID_PARAMS, "project must be a string".into())),
+                    // What can run is the same everywhere.
+                    None if tool == "list_capabilities" || self.config.projects.len() == 1 => {
+                        self.any_project()
+                    }
+                    None => {
+                        let text = format!("Name a project: {}", self.names());
+                        return Err((INVALID_PARAMS, text));
+                    }
+                }
+            }
+            "tasks/get" | "tasks/update" | "tasks/cancel" => {
+                let task = message["params"]["taskId"].as_str().unwrap_or("");
+                let Some((task, project)) = task.rsplit_once('@') else {
+                    return Err((INVALID_PARAMS, "Unknown task".into()));
+                };
+                let (task, project) = (json!(task), project.to_owned());
+                message["params"]["taskId"] = task;
+                project
+            }
+            _ => self.any_project(),
+        };
+        let Some(folder) = self.config.projects.get(&project) else {
+            let text = format!("Unknown project. Choose from: {}", self.names());
+            return Err((INVALID_PARAMS, text));
+        };
+        if !folder.is_dir() {
+            let text = format!("The folder of project {project} is missing on this computer");
+            return Err((UNAVAILABLE, text));
+        }
+        let hello = Hello {
+            cwd: folder.clone(),
+            // One owner, so every connected chat shares the project's agents,
+            // and they survive signing in again.
+            session: Some(format!("remote-{project}")),
+            sandbox: self.config.max_sandbox,
+            approvals: self.config.approvals,
+            blocking: false,
+            // Each request says whether its client can show a question.
+            can_ask: true,
+        };
+        let mut answer = exchange(&self.socket, &hello, &message)
+            .await
+            .map_err(|error| {
+                warn!(error = %format!("{error:#}"), "remote agents cannot reach the agent host");
+                let text = if method == "tools/call" {
+                    "Comradex stopped during this call. Use list_agents to see what is running before trying again."
+                } else {
+                    "Comradex is not ready; try again shortly"
+                };
+                (UNAVAILABLE, text.to_owned())
+            })?;
+        let result = &mut answer["result"];
+        if let Some(task) = result["taskId"].as_str() {
+            result["taskId"] = json!(format!("{task}@{project}"));
+        }
+        if method == "tools/list" {
+            for tool in result["tools"].as_array_mut().into_iter().flatten() {
+                self.add_project(tool);
+            }
+        }
+        Ok(answer)
+    }
+
+    fn any_project(&self) -> String {
+        let first = self.config.projects.keys().next();
+        first.cloned().unwrap_or_default()
+    }
+
+    fn names(&self) -> String {
+        let names: Vec<&str> = self.config.projects.keys().map(String::as_str).collect();
+        names.join(", ")
+    }
+
+    fn add_project(&self, tool: &mut Value) {
+        if tool["name"] == "list_capabilities" {
+            return;
+        }
+        let schema = &mut tool["inputSchema"];
+        let names: Vec<&String> = self.config.projects.keys().collect();
+        schema["properties"]["project"] = json!({"type":"string","enum":names,
+            "description":"The project folder the agent works in. Each project has its own agents."});
+        match schema["required"].as_array_mut() {
+            Some(required) => required.push(json!("project")),
+            None => schema["required"] = json!(["project"]),
+        }
+    }
+}
+
+/// Send one request to the agent host and wait for its answer.
+async fn exchange(socket: &Path, hello: &Hello, message: &Value) -> Result<Value> {
+    let stream = UnixStream::connect(socket)
+        .await
+        .with_context(|| format!("connect to {}", socket.display()))?;
+    // Closing the write half would end the session before it answers.
+    let (read, mut write) = stream.into_split();
+    let hello = serde_json::to_string(hello)?;
+    write
+        .write_all(format!("{hello}\n{message}\n").as_bytes())
+        .await?;
+    let mut lines = BufReader::new(read).lines();
+    while let Some(line) = lines.next_line().await? {
+        let answer: Value = serde_json::from_str(&line)?;
+        if answer["method"].is_null() && answer["id"] == message["id"] {
+            return Ok(answer);
+        }
+    }
+    bail!("the agent host closed the session")
+}
+
+/// What approving a chat app lets it do, for the approval page.
+fn access(sandbox: Sandbox) -> &'static str {
+    match sandbox {
+        Sandbox::ReadOnly => "run agents that can read files on this computer",
+        Sandbox::WorkspaceWrite => {
+            "run agents that can read files on this computer, and run commands and change files in these projects"
+        }
+        Sandbox::DangerFullAccess => {
+            "run agents with full access to this computer: any command, any file, and the network"
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_public_https_origin_is_accepted() {
+        assert_eq!(
+            origin("https://Agents.example.com/").unwrap(),
+            "https://agents.example.com"
+        );
+        assert!(origin("http://127.0.0.1:8790").is_ok());
+        for refused in [
+            "http://agents.example.com",
+            "https://agents.example.com/mcp",
+            "https://me@agents.example.com",
+            "agents.example.com",
+        ] {
+            assert!(origin(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn headers_must_describe_the_message() {
+        let message = json!({"id":1,"method":"tools/call","params":{"name":"spawn_agent",
+            "_meta":{PROTOCOL_FIELD:PROTOCOL}}});
+        let headers = |name: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("mcp-protocol-version", PROTOCOL.parse().unwrap());
+            headers.insert("mcp-method", "tools/call".parse().unwrap());
+            headers.insert("mcp-name", name.parse().unwrap());
+            headers
+        };
+        assert_eq!(header_mismatch(&headers("spawn_agent"), &message), None);
+        let encoded = format!("=?base64?{}?=", STANDARD.encode("spawn_agent"));
+        assert_eq!(header_mismatch(&headers(&encoded), &message), None);
+        assert!(header_mismatch(&headers("list_agents"), &message).is_some());
+        assert!(header_mismatch(&HeaderMap::new(), &message).is_some());
+        let mut twice = headers("spawn_agent");
+        twice.append("mcp-name", "spawn_agent".parse().unwrap());
+        assert!(header_mismatch(&twice, &message).is_some());
+    }
+}

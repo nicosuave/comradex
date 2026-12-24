@@ -11,6 +11,11 @@ struct Daemon {
 
 impl Daemon {
     async fn start() -> Self {
+        Self::start_with(|_| String::new()).await
+    }
+
+    /// Start with more configuration, given the daemon's directory.
+    async fn start_with(more: impl FnOnce(&Path) -> String) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir_in("/tmp").unwrap();
         let path = root.path();
@@ -37,11 +42,13 @@ impl Daemon {
                 members = ["caller"]
                 [accounts.caller]
                 kind = "inbound"
+                {}
                 "#,
                 json!(path),
                 json!(env!("CARGO_BIN_EXE_fake-claude")),
                 json!(env!("CARGO_BIN_EXE_fake-codex")),
-                json!(path.join("codex-home"))
+                json!(path.join("codex-home")),
+                more(path)
             ),
         )
         .unwrap();
@@ -542,4 +549,322 @@ async fn blocking_sessions_hold_calls_and_ask_during_them() {
     };
     assert_eq!(reply["result"]["isError"], true, "{reply}");
     assert!(text(&reply["result"]).contains("followup_task"), "{reply}");
+}
+
+/// A chat app that connects over the network, as a cloud session does.
+struct Remote {
+    http: reqwest::Client,
+    url: String,
+    client: String,
+    token: String,
+    refresh: String,
+    meta: Value,
+}
+
+const CALLBACK: &str = "https://claude.ai/api/mcp/auth_callback";
+const VERIFIER: &str = "a-verifier-that-is-long-enough-for-the-login-0000";
+/// The S256 challenge of `VERIFIER`.
+const CHALLENGE: &str = "Qp75kI3i6qowWP7H94nsrAFE9WMCZmRJjHT-z35shc8";
+
+impl Remote {
+    async fn connect(url: &str, key: &str) -> Self {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let mut remote = Self {
+            http,
+            url: url.into(),
+            client: String::new(),
+            token: String::new(),
+            refresh: String::new(),
+            meta: json!({
+                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities":{
+                    "elicitation":{"form":{}},"extensions":{TASKS:{}}}
+            }),
+        };
+        // Finding the login starts from being turned away.
+        let refused = remote.post("server/discover", json!({})).await;
+        assert_eq!(refused.status(), 401);
+        let challenge = refused.headers()["www-authenticate"].to_str().unwrap();
+        let metadata = challenge.split('"').nth(1).unwrap().to_owned();
+        let metadata = remote.get(&metadata).await;
+        assert_eq!(metadata["resource"], format!("{url}/mcp"));
+        let server = remote
+            .get(&format!("{url}/.well-known/oauth-authorization-server"))
+            .await;
+
+        let register = |callback: &str| {
+            remote
+                .http
+                .post(server["registration_endpoint"].as_str().unwrap())
+                .json(&json!({"client_name":"<b>Claude</b>","redirect_uris":[callback]}))
+                .send()
+        };
+        let stranger = register("https://evil.example/callback").await.unwrap();
+        assert_eq!(stranger.status(), 400);
+        let registered: Value = register(CALLBACK).await.unwrap().json().await.unwrap();
+        let client = registered["client_id"].as_str().unwrap().to_owned();
+
+        let resource = format!("{url}/mcp");
+        let page = remote
+            .http
+            .get(server["authorization_endpoint"].as_str().unwrap())
+            .query(&[
+                ("response_type", "code"),
+                ("client_id", &client),
+                ("redirect_uri", CALLBACK),
+                ("code_challenge", CHALLENGE),
+                ("code_challenge_method", "S256"),
+                ("resource", &resource),
+                ("state", "kept"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(page.status(), 200);
+        let page = page.text().await.unwrap();
+        assert!(page.contains("&lt;b&gt;Claude") && page.contains("<strong>claude.ai</strong>"));
+        let id = page.split("name=\"request\" value=\"").nth(1).unwrap();
+        let id = id.split('"').next().unwrap();
+        let decide = |key: &str| {
+            remote
+                .http
+                .post(format!("{url}/oauth/authorize"))
+                .form(&[("request", id), ("key", key), ("decision", "approve")])
+                .send()
+        };
+        assert_eq!(decide("a guess").await.unwrap().status(), 403);
+        let approved = decide(key).await.unwrap();
+        assert_eq!(approved.status(), 303);
+        let location = approved.headers()["location"].to_str().unwrap();
+        assert!(location.starts_with(CALLBACK) && location.contains("state=kept"));
+        let code = location.split("code=").nth(1).unwrap().to_owned();
+
+        let exchange = [
+            ("grant_type", "authorization_code"),
+            ("client_id", &client),
+            ("code", &code),
+            ("redirect_uri", CALLBACK),
+            ("code_verifier", VERIFIER),
+        ];
+        let tokens = remote.tokens(&exchange).await.unwrap();
+        assert!(remote.tokens(&exchange).await.is_none(), "one use per code");
+        remote.client = client.clone();
+        remote.keep(&tokens);
+        remote
+    }
+
+    fn keep(&mut self, tokens: &Value) {
+        self.token = tokens["access_token"].as_str().unwrap().into();
+        self.refresh = tokens["refresh_token"].as_str().unwrap().into();
+    }
+
+    async fn tokens(&self, form: &[(&str, &str)]) -> Option<Value> {
+        let reply = self
+            .http
+            .post(format!("{}/oauth/token", self.url))
+            .form(form)
+            .send()
+            .await
+            .unwrap();
+        reply.status().is_success().then_some(())?;
+        Some(reply.json().await.unwrap())
+    }
+
+    async fn get(&self, url: &str) -> Value {
+        let reply = self.http.get(url).send().await.unwrap();
+        reply.json().await.unwrap()
+    }
+
+    fn message(&self, method: &str, mut params: Value) -> reqwest::RequestBuilder {
+        let name = params["name"]
+            .as_str()
+            .or_else(|| params["taskId"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        params["_meta"] = self.meta.clone();
+        self.http
+            .post(format!("{}/mcp", self.url))
+            .bearer_auth(&self.token)
+            .header("MCP-Protocol-Version", "2026-07-28")
+            .header("Mcp-Method", method)
+            .header("Mcp-Name", name)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+    }
+
+    async fn post(&self, method: &str, params: Value) -> reqwest::Response {
+        self.message(method, params).send().await.unwrap()
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Value {
+        let reply = self.post(method, params).await;
+        assert_eq!(reply.status(), 200);
+        reply.json().await.unwrap()
+    }
+
+    async fn call(&self, name: &str, arguments: Value) -> Value {
+        let params = json!({"name":name,"arguments":arguments});
+        self.request("tools/call", params).await
+    }
+
+    async fn until(&self, task: &str, status: &str) -> Value {
+        let deadline = tokio::time::Instant::now() + DEADLINE;
+        loop {
+            let reply = self.request("tasks/get", json!({"taskId":task})).await;
+            let view = &reply["result"];
+            assert_eq!(view["taskId"], task, "{reply}");
+            if view["status"] == status {
+                return view.clone();
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{status}: {reply}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = port.local_addr().unwrap();
+    drop(port);
+    let url = format!("http://{address}");
+    let mut daemon = Daemon::start_with(|path| {
+        let other = path.join("other");
+        std::fs::create_dir(&other).unwrap();
+        format!(
+            "[proxy.remote_agents]\naddress = \"{address}\"\npublic_url = \"{url}\"\n\
+             [proxy.remote_agents.projects]\nmain = {}\nother = {}\n",
+            json!(path.join("project")),
+            json!(other)
+        )
+    })
+    .await;
+    let ready = async || {
+        tokio::time::timeout(DEADLINE, async {
+            while tokio::net::TcpStream::connect(address).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("remote agents should listen");
+    };
+    ready().await;
+    let key = daemon.root.path().join("state/remote-agents-owner-key");
+    let key = std::fs::read_to_string(key).unwrap();
+    let mut cloud = Remote::connect(&url, key.trim()).await;
+
+    let found = cloud.request("server/discover", json!({})).await;
+    assert!(found["result"]["capabilities"]["extensions"][TASKS].is_object());
+    let listed = cloud.request("tools/list", json!({})).await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let spawn_tool = tools.iter().find(|tool| tool["name"] == "spawn_agent");
+    let schema = &spawn_tool.unwrap()["inputSchema"];
+    assert_eq!(
+        schema["properties"]["project"]["enum"],
+        json!(["main", "other"])
+    );
+    let missing = cloud.call("spawn_agent", spawn("scout", "hello")).await;
+    assert_eq!(missing["error"]["code"], -32602, "{missing}");
+
+    // The run is a task, and its question is answered through the task.
+    let within = |mut arguments: Value, project: &str| {
+        arguments["project"] = json!(project);
+        arguments
+    };
+    let started = cloud
+        .call("spawn_agent", within(spawn("scout", "permission"), "main"))
+        .await;
+    assert_eq!(started["result"]["resultType"], "task", "{started}");
+    let task = started["result"]["taskId"].as_str().unwrap().to_owned();
+    assert!(
+        task.starts_with("scout.") && task.ends_with("@main"),
+        "{task}"
+    );
+    let waiting = cloud.until(&task, "input_required").await;
+    let (question, request) = waiting["inputRequests"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .next()
+        .unwrap();
+    assert_eq!(request["method"], "elicitation/create");
+    let answer = json!({"taskId":task,"inputResponses":{question.as_str():{
+        "action":"accept","content":{"decision":"Allow once"}}}});
+    cloud.request("tasks/update", answer).await;
+    let done = cloud.until(&task, "completed").await;
+    assert_eq!(text(&done["result"]), "Native Codex approved");
+
+    // Each project has its own agents, and local sessions do not see them.
+    let listed = cloud.call("list_agents", json!({"project":"other"})).await;
+    assert_eq!(result(&listed["result"])["agents"], json!([]));
+    let elsewhere = task.replace("@main", "@other");
+    let foreign = cloud
+        .request("tasks/get", json!({"taskId":elsewhere}))
+        .await;
+    assert_eq!(foreign["error"]["code"], -32602, "{foreign}");
+    let mut local = daemon.session("session-a", "cli", &[]);
+    let listed = result(&local.call("list_agents", json!({})).await);
+    assert_eq!(listed["agents"], json!([]));
+    let mut wide = within(spawn("wide", "hello"), "main");
+    wide["sandbox"] = json!("danger-full-access");
+    let refused = cloud.call("spawn_agent", wide).await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+
+    // A chat that cannot show a question has it declined, not left hanging.
+    let asking = cloud.meta.clone();
+    cloud.meta["io.modelcontextprotocol/clientCapabilities"] = json!({"extensions":{TASKS:{}}});
+    let again = json!({"agent_id":"scout","message":"permission","project":"main"});
+    let started = cloud.call("followup_task", again).await;
+    let mute = started["result"]["taskId"].as_str().unwrap().to_owned();
+    let done = cloud.until(&mute, "completed").await;
+    assert!(text(&done["result"]).starts_with("Native Codex denied"));
+    cloud.meta = asking;
+
+    // Stopping the task stops the agent.
+    let hang = json!({"agent_id":"scout","message":"hang","project":"main"});
+    let started = cloud.call("followup_task", hang).await;
+    let hanging = started["result"]["taskId"].as_str().unwrap().to_owned();
+    cloud
+        .request("tasks/cancel", json!({"taskId":hanging}))
+        .await;
+    cloud.until(&hanging, "cancelled").await;
+
+    // What the protocol and a browser may not do.
+    let odd = cloud.message("tools/list", json!({}));
+    let odd = odd.header("Mcp-Method", "tools/call").send().await.unwrap();
+    assert_eq!(odd.status(), 400);
+    let odd: Value = odd.json().await.unwrap();
+    assert_eq!(odd["error"]["code"], -32020, "{odd}");
+    assert_eq!(cloud.post("nothing/here", json!({})).await.status(), 404);
+    let page = cloud.message("tools/list", json!({}));
+    let page = page.header("Origin", "https://evil.example").send().await;
+    assert_eq!(page.unwrap().status(), 403);
+    let rebound = cloud.message("tools/list", json!({}));
+    let rebound = rebound.header("Host", "evil.example").send().await;
+    assert_eq!(rebound.unwrap().status(), 400);
+
+    // The login and the tasks outlive a restart of the service.
+    daemon.restart().await;
+    ready().await;
+    let form = [
+        ("grant_type", "refresh_token"),
+        ("client_id", &cloud.client),
+        ("refresh_token", &cloud.refresh),
+    ];
+    let tokens = cloud.tokens(&form).await.unwrap();
+    cloud.keep(&tokens);
+    let kept = cloud.until(&hanging, "cancelled").await;
+    assert_eq!(kept["taskId"], hanging);
+
+    let revoked = Command::new(env!("CARGO_BIN_EXE_comradex"))
+        .arg("--config")
+        .arg(daemon.root.path().join("comradex.toml"))
+        .args(["remote-agents", "--revoke-all"])
+        .output()
+        .await
+        .unwrap();
+    assert!(revoked.status.success(), "{revoked:?}");
+    assert_eq!(cloud.post("tools/list", json!({})).await.status(), 401);
 }

@@ -207,6 +207,11 @@ These parents have no native thread, so their agents differ in a few ways:
 Cancelling a task interrupts the work and keeps the agent. Task IDs contain the
 agent's ID, so a client can still collect a result after the daemon restarts.
 
+`src/remote_agents.rs` serves the same host to chats over the network. It adds
+an OAuth login and Streamable HTTP, and opens one relay connection per request.
+The project that a tool call names selects the folder and the session; the task
+ID ends with `@project` so that later requests find it again.
+
 ## Verification
 
 `wire-tests/agents.rs` covers sessions outside Codex Desktop through the real

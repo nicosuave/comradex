@@ -62,6 +62,13 @@ enum CommandName {
         #[arg(long)]
         blocking: bool,
     },
+    /// Show the remote agent server that cloud chats connect to, or disconnect them.
+    #[cfg(unix)]
+    RemoteAgents {
+        /// Disconnect every chat app. Each must be approved again to return.
+        #[arg(long)]
+        revoke_all: bool,
+    },
     /// Point Codex or Claude Code at a configured account relay listener.
     Install {
         /// Claude settings.json to update (only for a Claude listener)
@@ -437,6 +444,7 @@ async fn relay_main() -> Result<()> {
                 CommandName::EnableModelPicker { .. }
                 | CommandName::DisableModelPicker
                 | CommandName::AgentsMcp { .. }
+                | CommandName::RemoteAgents { .. }
                 | CommandName::Install {
                     model_picker: true, ..
                 }
@@ -483,6 +491,8 @@ async fn relay_main() -> Result<()> {
             approvals,
             blocking,
         } => agents_mcp(&config_path, max_sandbox, approvals, blocking).await,
+        #[cfg(unix)]
+        CommandName::RemoteAgents { revoke_all } => remote_agents(&config_path, revoke_all),
         #[cfg(unix)]
         CommandName::EnableModelPicker {
             ssh,
@@ -767,6 +777,34 @@ async fn agents_mcp(
         eprintln!("Error: {error:#}");
         // A pending read of stdin would otherwise keep this process alive.
         std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remote_agents(config_path: &Path, revoke_all: bool) -> Result<()> {
+    use comradex::remote_agents::Store;
+    let config = load_config(config_path)?;
+    let store = Store::open(&state_dir(&config))?;
+    if revoke_all {
+        println!("Disconnected {} chat app(s)", store.revoke_all()?);
+        return Ok(());
+    }
+    let remote = config
+        .proxy
+        .remote_agents
+        .context("Add [proxy.remote_agents] to the configuration first; see docs/agents.md")?;
+    println!(
+        "connector URL: {}/mcp",
+        comradex::remote_agents::origin(&remote.public_url)?
+    );
+    println!("forward it to: http://{}", remote.address);
+    println!("owner key: {}", store.key_path().display());
+    for (name, path) in &remote.projects {
+        println!("project {name}: {}", path.display());
+    }
+    for name in store.connected()? {
+        println!("connected: {name}");
     }
     Ok(())
 }
@@ -1080,6 +1118,31 @@ async fn serve_once(
     if let Some(listener) = config.proxy.desktop.clone() {
         tasks.spawn(app.clone().run_desktop_listener(listener));
     }
+    // Separate from the listeners, which stop the daemon when they fail:
+    // inference must not depend on the remote server.
+    #[cfg(unix)]
+    let remote_agents = config.proxy.remote_agents.clone().map(|remote| {
+        let socket = config
+            .proxy
+            .codex_app_server
+            .as_ref()
+            .map(|host| claude_codex_server::agent_host::socket(&host.root));
+        let state = state.clone();
+        tokio::spawn(async move {
+            let Some(socket) = socket else {
+                warn!("remote agents need the model picker; run `comradex enable-model-picker`");
+                return;
+            };
+            loop {
+                if let Err(error) =
+                    comradex::remote_agents::serve(remote.clone(), &state, socket.clone()).await
+                {
+                    warn!(error = %format!("{error:#}"), "remote agent server stopped; retrying");
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        })
+    });
     let background_config = config.clone();
     let background_router = router.clone();
     let background_stats = stats.clone();
@@ -1164,6 +1227,11 @@ async fn serve_once(
         }
     };
     info!("shutting down");
+    #[cfg(unix)]
+    if let Some(task) = remote_agents {
+        task.abort();
+        let _ = task.await;
+    }
     background.abort();
     let _ = background.await;
     if !control_task.is_finished() {

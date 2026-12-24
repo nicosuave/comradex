@@ -77,6 +77,10 @@ pub struct ProxyConfig {
     pub desktop: Option<ListenerConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_app_server: Option<CodexAppServerConfig>,
+    /// Remote MCP server that lets cloud chats run agents here. Omitted by default.
+    #[cfg(unix)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_agents: Option<RemoteAgentsConfig>,
     #[serde(default = "default_upstream")]
     pub upstream: String,
     #[serde(default = "default_switch")]
@@ -136,6 +140,8 @@ impl Default for ProxyConfig {
         Self {
             desktop: None,
             codex_app_server: None,
+            #[cfg(unix)]
+            remote_agents: None,
             upstream: default_upstream(),
             switch_at: default_switch(),
             max_inflight: default_inflight(),
@@ -185,6 +191,69 @@ pub struct CodexAppServerConfig {
     pub paused: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dedicated_acp: Vec<claude_codex_server::local_acp::HostedAcp>,
+}
+
+#[cfg(unix)]
+fn default_remote_sandbox() -> claude_codex_server::agent_host::Sandbox {
+    claude_codex_server::agent_host::Sandbox::WorkspaceWrite
+}
+
+#[cfg(unix)]
+fn default_remote_approvals() -> claude_codex_server::agent_host::Approvals {
+    claude_codex_server::agent_host::Approvals::Ask
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteAgentsConfig {
+    /// Loopback address that a tunnel or HTTPS proxy forwards to.
+    pub address: SocketAddr,
+    /// Public HTTPS origin that chats connect to, without a path.
+    pub public_url: String,
+    /// Folders agents may be started in, by the name chats use for them.
+    pub projects: BTreeMap<String, PathBuf>,
+    /// The most agents may do. ACP agents need danger-full-access.
+    #[serde(default = "default_remote_sandbox")]
+    pub max_sandbox: claude_codex_server::agent_host::Sandbox,
+    #[serde(default = "default_remote_approvals")]
+    pub approvals: claude_codex_server::agent_host::Approvals,
+    /// Callbacks of other MCP clients that may ask to connect. Claude's own
+    /// and those on this computer always may.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_redirects: Vec<String>,
+}
+
+#[cfg(unix)]
+impl RemoteAgentsConfig {
+    fn validate(&self) -> Result<()> {
+        if !self.address.ip().is_loopback() {
+            bail!(
+                "proxy.remote_agents.address must be a loopback address; put a tunnel or HTTPS proxy in front of it"
+            )
+        }
+        crate::remote_agents::origin(&self.public_url)
+            .context("proxy.remote_agents.public_url is not usable")?;
+        if self.projects.is_empty() {
+            bail!("proxy.remote_agents.projects must name at least one folder")
+        }
+        for (name, path) in &self.projects {
+            if name.is_empty()
+                || name.len() > 40
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            {
+                bail!(
+                    "proxy.remote_agents.projects: {name:?} must be 1 to 40 letters, digits, - or _"
+                )
+            }
+            if !path.is_absolute() {
+                bail!("proxy.remote_agents.projects.{name} must be an absolute path")
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -312,6 +381,10 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        #[cfg(unix)]
+        if let Some(remote) = &self.proxy.remote_agents {
+            remote.validate()?;
+        }
         if let Some(host) = &self.proxy.codex_app_server {
             if !cfg!(unix) {
                 bail!("The hosted Codex app-server requires Unix sockets");
