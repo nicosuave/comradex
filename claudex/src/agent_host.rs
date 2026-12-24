@@ -1,0 +1,1871 @@
+//! Lets coding agents outside Codex Desktop, such as Claude Code and
+//! Antigravity, run Codex, Claude and ACP agents through the daemon.
+//!
+//! Each session starts `comradex agents-mcp`, a stdio relay to this host. The
+//! host is an MCP server: work runs as MCP tasks where the client supports
+//! them. All sessions share one router connection, so agents keep running when
+//! a session or its relay ends.
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
+};
+
+use anyhow::{Context, Result, bail};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    sync::{Notify, mpsc, oneshot},
+    task::JoinSet,
+};
+use tokio_util::{
+    codec::{FramedRead, LinesCodec},
+    sync::CancellationToken,
+};
+
+use crate::{
+    agent_approvals::{self, Request},
+    delegation,
+    local_acp::{HostedAcp, LocalAcp},
+    router::{self, Connection, ExternalCall, NativeEnvironment},
+};
+
+const PROTOCOL: &str = "2026-07-28";
+const TASKS: &str = "io.modelcontextprotocol/tasks";
+const UNSUPPORTED_PROTOCOL: i64 = -32022;
+const INVALID_PARAMS: i64 = -32602;
+const METHOD_NOT_FOUND: i64 = -32601;
+const UNAVAILABLE: i64 = -32000;
+const INITIALIZE_ID: &str = "comradex-agent-host-initialize";
+const MAX_LINE: usize = 4 * 1024 * 1024;
+const MAX_CLIENTS: usize = 256;
+/// Clients ignore further questions on the same task.
+const MAX_QUESTIONS: usize = 16;
+const CANNOT_ASK: &str = "this app cannot show the question";
+const POLL_INTERVAL_MS: u64 = 2_000;
+const FINISHED_RETENTION: Duration = Duration::from_secs(6 * 3600);
+/// How long a request may wait for its agent's task to be registered.
+const REQUEST_GRACE: Duration = Duration::from_secs(5);
+/// How long a question waits for a closed session to be resumed.
+const ABANDONED_QUESTION: Duration = Duration::from_secs(30 * 60);
+const IDLE_SHUTDOWN: Duration = Duration::from_secs(300);
+const ROOTS_TIMEOUT: Duration = Duration::from_secs(10);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the first call after a daemon start waits for its other services.
+const SERVICES_TIMEOUT: Duration = Duration::from_secs(5);
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub fn socket(root: &Path) -> PathBuf {
+    root.join("sockets/agents.sock")
+}
+
+/// The most an outside session's agents may do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Sandbox {
+    ReadOnly,
+    WorkspaceWrite,
+    DangerFullAccess,
+}
+
+/// Who answers when an agent needs approval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Approvals {
+    /// Ask in the session where it can show a question; otherwise decline.
+    Ask,
+    /// The agent's own automatic reviewer decides.
+    Auto,
+    /// Never ask; work outside the sandbox fails.
+    Never,
+}
+
+/// The relay's first line. These settings come from the person's plugin
+/// configuration; the model cannot change them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Hello {
+    pub cwd: PathBuf,
+    pub session: Option<String>,
+    pub sandbox: Sandbox,
+    pub approvals: Approvals,
+    /// Hold each call until the agent finishes, for clients that run calls in
+    /// the background themselves.
+    pub blocking: bool,
+    /// Whether the client can show the person a question from a task.
+    pub can_ask: bool,
+}
+
+pub(crate) struct Config {
+    pub codex: PathBuf,
+    pub facade: PathBuf,
+    pub cwd: PathBuf,
+    pub path: Option<String>,
+    pub agents: Arc<[HostedAcp]>,
+    pub pool_pressure:
+        Option<tokio::sync::watch::Receiver<crate::orchestrator::PoolPressureSnapshot>>,
+    pub shared_orchestration: crate::orchestrator::SharedOrchestration,
+}
+
+/// The session a call acts for and the most its agents may do.
+#[derive(Clone)]
+struct Caller {
+    session: String,
+    snapshot: Value,
+}
+
+#[derive(Clone)]
+struct Link {
+    calls: mpsc::Sender<ExternalCall>,
+    /// Unbounded so that an answer to an agent is never dropped.
+    input: mpsc::UnboundedSender<Value>,
+    closed: CancellationToken,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Working,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// An agent a request concerns, and the turn it was in.
+struct Owner {
+    agent: String,
+    name: String,
+    turn: Value,
+}
+
+/// A native request, and the agents it concerns: the one asking, then each
+/// one's parent.
+struct Pending {
+    request: Request,
+    session: String,
+    owners: Vec<Owner>,
+    since: Instant,
+}
+
+struct Question {
+    pending: Pending,
+    form: Value,
+}
+
+struct Task {
+    session: String,
+    agent: String,
+    status: Status,
+    message: String,
+    text: String,
+    created: SystemTime,
+    updated: SystemTime,
+    finished: Option<Instant>,
+    can_ask: bool,
+    questions: BTreeMap<String, Question>,
+    asked: usize,
+    refusals: Vec<String>,
+    changed: Arc<Notify>,
+    /// Counts follow-ups that joined this task, so that a result read before
+    /// one of them is not taken for the final result.
+    joined: u64,
+}
+
+#[derive(Default)]
+struct State {
+    link: Option<Link>,
+    initialized: Option<oneshot::Sender<Value>>,
+    tasks: HashMap<String, Task>,
+    /// Requests whose agents have no registered task yet.
+    unrouted: Vec<Pending>,
+    /// Files of each file change in progress; approvals do not name them.
+    files: HashMap<String, Vec<String>>,
+    running: HashSet<String>,
+    idle_since: Option<Instant>,
+    /// Open connections of each session, and when it last had one.
+    sessions: HashMap<String, (usize, Instant)>,
+}
+
+struct Host {
+    config: Config,
+    state: Mutex<State>,
+    starting: tokio::sync::Mutex<()>,
+    clients: AtomicUsize,
+    shutdown: CancellationToken,
+}
+
+fn now_rfc3339(time: SystemTime) -> String {
+    let seconds = time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let (days, rest) = (seconds / 86_400, seconds % 86_400);
+    // Civil date from a day count, with years starting in March.
+    let shifted = days + 719_468;
+    let era = shifted / 146_097;
+    let day_of_era = shifted % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3_600,
+        rest / 60 % 60,
+        rest % 60
+    )
+}
+
+/// The path of a `file://` URI, which percent-encodes unusual characters.
+fn file_path(uri: &str) -> Option<PathBuf> {
+    let mut encoded = uri.strip_prefix("file://")?.bytes();
+    let mut path = Vec::new();
+    while let Some(byte) = encoded.next() {
+        path.push(if byte == b'%' {
+            let digits = [encoded.next()?, encoded.next()?];
+            u8::from_str_radix(std::str::from_utf8(&digits).ok()?, 16).ok()?
+        } else {
+            byte
+        });
+    }
+    let path = PathBuf::from(String::from_utf8(path).ok()?);
+    path.is_absolute().then_some(path)
+}
+
+fn tool_text(text: impl Into<String>, is_error: bool) -> Value {
+    json!({"content":[{"type":"text","text":text.into()}],"isError":is_error})
+}
+
+/// Clients show the task ID to the model instead of the call's own answer, so
+/// it starts with the agent's name. The rest finds the agent and its turn
+/// again after a restart.
+fn task_id(agent: &Value) -> String {
+    let name: String = agent["name"]
+        .as_str()
+        .unwrap_or("agent")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .take(40)
+        .collect();
+    let id = agent["agent_id"].as_str().unwrap_or("");
+    format!("{name}.{id}.{}", turn_mark(agent))
+}
+
+/// A short stable mark for the agent's current turn (FNV-1a).
+fn turn_mark(agent: &Value) -> String {
+    let turn = agent["turn_id"].as_str().unwrap_or("");
+    let hash = turn.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{hash:016x}")
+}
+
+fn task_agent(task: &str) -> Option<&str> {
+    let mut parts = task.split('.');
+    let (_, agent, _) = (parts.next()?, parts.next()?, parts.next()?);
+    parts.next().is_none().then_some(agent)
+}
+
+/// `folders` starts with the working folder; agents may write in all of them.
+fn snapshot(hello: &Hello, folders: &[PathBuf]) -> Value {
+    let sandbox = match hello.sandbox {
+        Sandbox::ReadOnly => json!({"type":"readOnly","networkAccess":false}),
+        Sandbox::WorkspaceWrite => json!({"type":"workspaceWrite","writableRoots":folders,
+            "networkAccess":false,"excludeSlashTmp":false,"excludeTmpdirEnvVar":false}),
+        Sandbox::DangerFullAccess => json!({"type":"dangerFullAccess"}),
+    };
+    let (policy, reviewer) = match hello.approvals {
+        Approvals::Ask => ("on-request", "user"),
+        Approvals::Auto => ("on-request", "auto_review"),
+        Approvals::Never => ("never", "user"),
+    };
+    json!({"cwd":folders[0],"approvalPolicy":policy,"approvalsReviewer":reviewer,
+        "sandbox":sandbox,"disabledPluginIds":[],
+        "thread":{"ephemeral":false,"projectId":null,"historyMode":null}})
+}
+
+/// The shared tools, described for a session outside Codex Desktop.
+fn tools(hello: &Hello) -> Vec<Value> {
+    let access = match hello.sandbox {
+        Sandbox::ReadOnly => {
+            "Agents here are limited to read-only access, which only the codex harness supports."
+        }
+        Sandbox::WorkspaceWrite => {
+            "Agents here may read files and write in this workspace. The acp harness needs full access, which is off for this session."
+        }
+        Sandbox::DangerFullAccess => "Agents here may have full access to this computer.",
+    };
+    let mut tools = delegation::catalog();
+    for tool in &mut tools {
+        let schema = &mut tool["inputSchema"];
+        if schema["properties"]["agent_id"].is_object() {
+            schema["properties"]["agent_id"]["description"] = json!("The agent's name or ID.");
+        }
+        let description = match tool["name"].as_str().unwrap_or("") {
+            "spawn_agent" => {
+                let properties = tool["inputSchema"]["properties"]
+                    .as_object_mut()
+                    .expect("tool schemas have properties");
+                properties.remove("notify_parent");
+                properties.remove("idempotency_key");
+                properties["name"]["description"] = json!(
+                    "Short unique name for the agent. Use it to address the agent in the other tools."
+                );
+                tool["inputSchema"]["required"] = json!(["name", "harness", "model", "message"]);
+                Some(format!(
+                    "Start an agent in Codex, Claude or a configured ACP provider and give it its first task. It cannot see this conversation, so write a self-contained briefing. The agent keeps its context after the task ends; use followup_task for more work. Call list_capabilities first for available models. {access}"
+                ))
+            }
+            "followup_task" => Some(
+                "Give an agent you started another task in its existing session. If it is still working, this steers its current task instead."
+                    .into(),
+            ),
+            "wait_agent" => Some(
+                "Wait up to 60 seconds for an agent and return its state. Only needed when starting its work did not already run in the background or return its report."
+                    .into(),
+            ),
+            "list_agents" => {
+                Some("List this session's agents with their status and latest reports.".into())
+            }
+            "interrupt_agent" => Some(
+                "Stop an agent's current work, and that of agents it started. The agent and its edits remain, and followup_task can continue it."
+                    .into(),
+            ),
+            _ => None,
+        };
+        if let Some(description) = description {
+            tool["description"] = json!(description);
+        }
+    }
+    tools
+}
+
+impl Task {
+    fn open(&self) -> bool {
+        self.finished.is_none()
+    }
+
+    fn touch(&mut self) {
+        self.updated = SystemTime::now();
+        self.changed.notify_waiters();
+    }
+
+    fn finish(&mut self, status: Status, message: String, text: String) {
+        self.status = status;
+        self.message = message;
+        self.text = text;
+        self.finished = Some(Instant::now());
+        self.touch();
+    }
+
+    fn view(&self, id: &str) -> Value {
+        let status = match self.status {
+            Status::Working if self.questions.is_empty() => "working",
+            Status::Working => "input_required",
+            Status::Completed => "completed",
+            Status::Failed => "failed",
+            Status::Cancelled => "cancelled",
+        };
+        let mut view = json!({"taskId":id,"status":status,"statusMessage":self.message,
+            "createdAt":now_rfc3339(self.created),"lastUpdatedAt":now_rfc3339(self.updated),
+            "ttlMs":null,"pollIntervalMs":POLL_INTERVAL_MS});
+        match self.status {
+            Status::Working if !self.questions.is_empty() => {
+                let requests: Map<String, Value> = self
+                    .questions
+                    .iter()
+                    .map(|(key, question)| {
+                        (
+                            key.clone(),
+                            json!({"method":"elicitation/create","params":question.form}),
+                        )
+                    })
+                    .collect();
+                view["inputRequests"] = json!(requests);
+            }
+            Status::Completed => view["result"] = tool_text(&self.text, false),
+            Status::Failed => {
+                view["error"] = json!({"code":UNAVAILABLE,"message":self.text});
+            }
+            _ => {}
+        }
+        view
+    }
+}
+
+impl State {
+    fn send(&self, message: Value) {
+        if let Some(link) = &self.link
+            && link.input.send(message).is_err()
+        {
+            eprintln!("Agent host could not answer a native request");
+        }
+    }
+
+    fn respond(&self, request: &Request, result: Value) {
+        self.send(json!({"id":request.id,"result":result}));
+    }
+
+    /// Refuse a request that nobody could be asked about. The router keeps the
+    /// refusal with the turn that asked and with the one whose task was to ask,
+    /// so it is part of their results and of no others.
+    fn decline(&mut self, task: Option<&str>, pending: &Pending, why: &str) {
+        let refused = format!("{} ({why})", pending.request.summary());
+        let mut owners: Vec<&Owner> = pending.owners.first().into_iter().collect();
+        if let Some(task) = task.and_then(|id| self.tasks.get_mut(id)) {
+            owners.extend(
+                pending
+                    .owners
+                    .iter()
+                    .skip(1)
+                    .find(|owner| owner.agent == task.agent),
+            );
+            if task.refusals.len() < delegation::MAX_REFUSALS {
+                task.refusals.push(refused.clone());
+            }
+        }
+        let agents: Vec<Value> = owners
+            .iter()
+            .map(|owner| json!({"agent_id":owner.agent,"turn_id":owner.turn}))
+            .collect();
+        self.send(
+            json!({"id":pending.request.id,"result":pending.request.decline(),
+            delegation::REFUSED:{"request":refused,"agents":agents}}),
+        );
+    }
+
+    /// The open task nearest to the agent asking: its own, or else that of the
+    /// closest agent above it. Also returns that agent's name.
+    fn nearest_task(&self, pending: &Pending) -> Option<(String, String)> {
+        pending.owners.iter().find_map(|owner| {
+            let (id, _) = self.tasks.iter().find(|(_, task)| {
+                task.open() && task.agent == owner.agent && task.session == pending.session
+            })?;
+            Some((id.clone(), owner.name.clone()))
+        })
+    }
+
+    /// Ask through the nearest open task. Without one, the request waits
+    /// briefly: an agent may ask before its caller has recorded the task.
+    fn route(&mut self, pending: Pending) {
+        let Some((id, name)) = self.nearest_task(&pending) else {
+            self.unrouted.push(pending);
+            return;
+        };
+        let task = self.tasks.get_mut(&id).expect("the task was just found");
+        let why = if !task.can_ask {
+            CANNOT_ASK
+        } else if task.asked >= MAX_QUESTIONS {
+            "too many questions in one task"
+        } else if let Some(form) = pending.request.form(&name) {
+            task.asked += 1;
+            task.message = format!("Waiting for you: wants to {}", pending.request.summary());
+            task.questions.insert(
+                format!("question-{}", task.asked),
+                Question { pending, form },
+            );
+            task.touch();
+            return;
+        } else {
+            "this question cannot be shown here"
+        };
+        self.decline(Some(&id), &pending, why);
+    }
+
+    fn drop_questions(&mut self, id: &str, why: &str, matches: impl Fn(&Question) -> bool) {
+        let Some(task) = self.tasks.get_mut(id) else {
+            return;
+        };
+        let keys: Vec<String> = task
+            .questions
+            .iter()
+            .filter(|(_, question)| matches(question))
+            .map(|(key, _)| key.clone())
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let dropped: Vec<Question> = keys
+            .iter()
+            .filter_map(|key| task.questions.remove(key))
+            .collect();
+        task.message = "Working".into();
+        task.touch();
+        for question in dropped {
+            self.decline(Some(id), &question.pending, why);
+        }
+    }
+
+    /// The client that last asked about a task is the one that answers its
+    /// questions. A session can move to an app that cannot show them.
+    fn adopt(&mut self, id: &str, can_ask: bool) {
+        let Some(task) = self.tasks.get_mut(id).filter(|task| task.open()) else {
+            return;
+        };
+        task.can_ask = can_ask;
+        if !can_ask {
+            self.drop_questions(id, CANNOT_ASK, |_| true);
+        }
+    }
+
+    fn reroute(&mut self) {
+        for pending in std::mem::take(&mut self.unrouted) {
+            self.route(pending);
+        }
+    }
+
+    fn forget_request(&mut self, id: &Value) {
+        self.unrouted.retain(|pending| pending.request.id != *id);
+        for task in self.tasks.values_mut() {
+            let before = task.questions.len();
+            task.questions
+                .retain(|_, question| question.pending.request.id != *id);
+            if task.questions.len() != before {
+                task.touch();
+            }
+        }
+    }
+
+    fn answer(&mut self, task: &str, key: &str, response: &Value) {
+        let Some(open) = self.tasks.get_mut(task) else {
+            return;
+        };
+        let Some(question) = open.questions.remove(key) else {
+            return;
+        };
+        open.message = "Working".into();
+        open.touch();
+        let request = &question.pending.request;
+        self.respond(request, request.answer(response));
+    }
+
+    fn record(
+        &mut self,
+        caller: &Caller,
+        id: &str,
+        agent: &str,
+        can_ask: bool,
+        finished: Option<&Value>,
+    ) -> bool {
+        let now = SystemTime::now();
+        self.tasks.insert(
+            id.to_owned(),
+            Task {
+                session: caller.session.clone(),
+                agent: agent.to_owned(),
+                status: Status::Working,
+                message: "Working".into(),
+                text: String::new(),
+                created: now,
+                updated: now,
+                finished: None,
+                can_ask,
+                questions: BTreeMap::new(),
+                asked: 0,
+                refusals: Vec::new(),
+                changed: Arc::new(Notify::new()),
+                joined: 0,
+            },
+        );
+        if let Some(finished) = finished {
+            self.settle(id, finished);
+        }
+        true
+    }
+
+    /// Record the outcome of a finished agent on its task.
+    fn settle(&mut self, id: &str, agent: &Value) {
+        let Some(task) = self.tasks.get_mut(id) else {
+            return;
+        };
+        // Closed first, so that a question moves on to another task. One from
+        // an agent this one started may still have a task to be asked in.
+        task.finished = Some(Instant::now());
+        let asked_by_itself = |pending: &Pending| {
+            pending
+                .owners
+                .first()
+                .is_some_and(|owner| agent["agent_id"] == owner.agent)
+        };
+        for question in std::mem::take(&mut task.questions).into_values() {
+            let pending = question.pending;
+            if !asked_by_itself(&pending) && self.nearest_task(&pending).is_some() {
+                self.route(pending);
+            } else {
+                self.decline(Some(id), &pending, "its parent agent finished");
+            }
+        }
+        let task = self.tasks.get_mut(id).expect("the task was just found");
+        // The router may not have recorded the latest of this task's own yet.
+        let mut refusals: Vec<String> = agent["declined_requests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|request| request.as_str().map(str::to_owned))
+            .collect();
+        for refused in std::mem::take(&mut task.refusals) {
+            if !refusals.contains(&refused) {
+                refusals.push(refused);
+            }
+        }
+        let mut note = String::new();
+        if !refusals.is_empty() {
+            note = format!(
+                "\n\nComradex declined these requests from the agent:\n- {}",
+                refusals.join("\n- ")
+            );
+        }
+        if let Some(path) = agent["worktree_path"].as_str() {
+            note.push_str(&format!("\n\nIts changes are in the worktree {path}"));
+        }
+        let report = agent["report"].as_str().unwrap_or("").trim();
+        match agent["status"].as_str() {
+            Some("completed") => {
+                let report = if report.is_empty() {
+                    "The agent finished without a report."
+                } else {
+                    report
+                };
+                task.finish(
+                    Status::Completed,
+                    "Finished".into(),
+                    format!("{report}{note}"),
+                );
+            }
+            Some("interrupted") => {
+                let text = format!(
+                    "Stopped before finishing. The agent is still available; use followup_task to continue.{note}"
+                );
+                task.finish(Status::Cancelled, text.clone(), text);
+            }
+            _ => {
+                let report = if report.is_empty() {
+                    "The agent failed without an error message."
+                } else {
+                    report
+                };
+                task.finish(Status::Failed, "Failed".into(), format!("{report}{note}"));
+            }
+        }
+    }
+}
+
+fn is_running(agent: &Value) -> bool {
+    matches!(
+        agent["status"].as_str(),
+        Some("running" | "starting" | "interrupting")
+    )
+}
+
+/// The daemon starts its services together, so one may not listen yet. A router
+/// that misses it would refuse its agents until the next reconnect. After the
+/// limit the router starts anyway and reports what is unavailable.
+async fn wait_for_services(sockets: &[PathBuf], limit: Duration) {
+    let _ = tokio::time::timeout(limit, async {
+        for socket in sockets {
+            while UnixStream::connect(socket).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    })
+    .await;
+}
+
+impl Host {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The shared router connection, started on first use.
+    async fn link(self: &Arc<Self>) -> Result<Link> {
+        let _starting = self.starting.lock().await;
+        if let Some(link) = self
+            .state()
+            .link
+            .clone()
+            .filter(|link| !link.closed.is_cancelled())
+        {
+            return Ok(link);
+        }
+        let mut services = vec![self.config.facade.clone()];
+        if let Some(root) = LocalAcp::root_for_socket(&self.config.facade) {
+            services.extend(self.config.agents.iter().map(|agent| agent.socket(root)));
+        }
+        wait_for_services(&services, SERVICES_TIMEOUT).await;
+        let (host, router) = UnixStream::pair()?;
+        let (router_read, router_write) = router.into_split();
+        let (host_read, mut host_write) = host.into_split();
+        let (calls, external_calls) = mpsc::channel(64);
+        let (input, mut messages) = mpsc::unbounded_channel::<Value>();
+        let link = Link {
+            calls,
+            input,
+            closed: CancellationToken::new(),
+        };
+        let (ready, initialized) = oneshot::channel();
+        {
+            let mut state = self.state();
+            state.link = Some(link.clone());
+            state.initialized = Some(ready);
+            state.running.clear();
+            state.unrouted.clear();
+        }
+        let this = self.clone();
+        let closed = link.closed.clone();
+        tokio::spawn(async move {
+            let config = &this.config;
+            let result = router::run_connection(
+                Connection {
+                    codex: &config.codex,
+                    args: &["app-server".into()],
+                    claude_socket: Some(config.facade.clone()),
+                    codex_connection: None,
+                    codex_ws_socket: None,
+                    launcher: None,
+                    launcher_disable_remote_control: false,
+                    launcher_codex_socket: None,
+                    shutdown: this.shutdown.child_token(),
+                    launcher_pid: None,
+                    native_environment: Some(NativeEnvironment {
+                        cwd: &config.cwd,
+                        path: config.path.as_deref(),
+                    }),
+                    hosted_agents: Some(&config.agents),
+                    pool_pressure: config.pool_pressure.clone(),
+                    shared_orchestration: Some(config.shared_orchestration.clone()),
+                    shared_remote_projects: None,
+                    remote_control: None,
+                    is_remote_client: false,
+                    external_calls: Some(external_calls),
+                },
+                router_read,
+                router_write,
+            )
+            .await;
+            if let Err(error) = result {
+                eprintln!("Agent host's router stopped: {error:#}");
+            }
+            closed.cancel();
+        });
+        tokio::spawn(async move {
+            while let Some(message) = messages.recv().await {
+                if host_write
+                    .write_all(format!("{message}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(host_read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(message) = serde_json::from_str(&line) {
+                    this.router_message(message);
+                }
+            }
+        });
+        let start = async {
+            link.input
+                .send(json!({"id":INITIALIZE_ID,"method":"initialize","params":{
+                    "clientInfo":{"name":delegation::EXTERNAL_CLIENT,"title":"Comradex Agents",
+                        "version":env!("CARGO_PKG_VERSION")},
+                    "capabilities":{"experimentalApi":true}}}))?;
+            let response = initialized.await?;
+            if let Some(error) = response["error"]["message"].as_str() {
+                bail!("{error}");
+            }
+            link.input.send(json!({"method":"initialized"}))?;
+            Ok(())
+        };
+        let started = tokio::select! {
+            _ = link.closed.cancelled() => Err(anyhow::anyhow!("Codex stopped while starting")),
+            result = tokio::time::timeout(START_TIMEOUT, start) => {
+                result.unwrap_or_else(|_| Err(anyhow::anyhow!("Codex did not start in time")))
+            }
+        };
+        if let Err(error) = started {
+            // Dropping the only sender closes the router's input.
+            self.state().link = None;
+            return Err(error.context("Start Codex for agents"));
+        }
+        Ok(link)
+    }
+
+    fn router_message(&self, message: Value) {
+        let mut state = self.state();
+        let Some(method) = message["method"].as_str() else {
+            if message["id"] == INITIALIZE_ID
+                && let Some(ready) = state.initialized.take()
+            {
+                let _ = ready.send(message);
+            }
+            return;
+        };
+        let params = &message["params"];
+        if let Some(id) = message.get("id") {
+            if !agent_approvals::supported(method) {
+                if let Some(link) = &state.link {
+                    let _ = link.input.send(json!({"id":id,"error":{
+                        "code":METHOD_NOT_FOUND,"message":"Not supported by this client"}}));
+                }
+                return;
+            }
+            let request = Request {
+                id: id.clone(),
+                thread: params["threadId"].as_str().unwrap_or("").into(),
+                method: method.into(),
+                params: params.clone(),
+                files: params["itemId"]
+                    .as_str()
+                    .and_then(|item| state.files.get(item))
+                    .cloned()
+                    .unwrap_or_default(),
+            };
+            let owner = &params["comradexAgent"];
+            let Some(session) = owner["session"].as_str() else {
+                state.respond(&request, request.decline());
+                return;
+            };
+            let owners = owner["agents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|owner| {
+                    Some(Owner {
+                        agent: owner["agent_id"].as_str()?.into(),
+                        name: owner["name"].as_str()?.into(),
+                        turn: owner["turn_id"].clone(),
+                    })
+                })
+                .collect();
+            state.route(Pending {
+                request,
+                session: session.into(),
+                owners,
+                since: Instant::now(),
+            });
+            return;
+        }
+        match method {
+            "serverRequest/resolved" => state.forget_request(&params["requestId"]),
+            "turn/started" => {
+                if let Some(thread) = params["threadId"].as_str() {
+                    state.running.insert(thread.into());
+                }
+            }
+            "turn/completed" => {
+                if let Some(thread) = params["threadId"].as_str() {
+                    state.running.remove(thread);
+                }
+            }
+            "item/started" if params["item"]["type"] == "fileChange" => {
+                if let Some(id) = params["item"]["id"].as_str() {
+                    let files = crate::agent_log::changed_files(&params["item"])
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    state.files.insert(id.into(), files);
+                }
+            }
+            "item/completed" => {
+                if let Some(id) = params["item"]["id"].as_str() {
+                    state.files.remove(id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn call(
+        self: &Arc<Self>,
+        caller: &Caller,
+        name: &str,
+        arguments: Value,
+    ) -> Result<Value, String> {
+        let link = self.link().await.map_err(|error| format!("{error:#}"))?;
+        let (reply, mut replies) = mpsc::channel(1);
+        let call = ExternalCall {
+            parent: caller.session.clone(),
+            snapshot: caller.snapshot.clone(),
+            name: name.into(),
+            arguments,
+            reply,
+        };
+        let stopped = || "Codex stopped before answering; try again".to_owned();
+        link.calls.send(call).await.map_err(|_| stopped())?;
+        let answer = tokio::select! {
+            answer = replies.recv() => answer.ok_or_else(stopped)?,
+            _ = link.closed.cancelled() => return Err(stopped()),
+        };
+        let result = &answer["result"];
+        let text = result["content"][0]["text"].as_str().unwrap_or("");
+        if result["isError"] == true {
+            return Err(text.into());
+        }
+        serde_json::from_str(text).map_err(|error| error.to_string())
+    }
+
+    /// Track an agent's current work. Returns false if a task already does.
+    fn track(self: &Arc<Self>, caller: &Caller, id: String, agent: &Value, can_ask: bool) -> bool {
+        let agent_id = agent["agent_id"].as_str().unwrap_or("").to_owned();
+        {
+            let mut state = self.state();
+            let open = state
+                .tasks
+                .iter_mut()
+                .find(|(_, task)| task.open() && task.agent == agent_id)
+                .map(|(open, task)| {
+                    task.joined += 1;
+                    open.clone()
+                });
+            if let Some(open) = open {
+                state.adopt(&open, can_ask);
+                return false;
+            }
+            let finished = (!is_running(agent)).then_some(agent);
+            state.record(caller, &id, &agent_id, can_ask, finished);
+            if finished.is_some() {
+                return true;
+            }
+            state.reroute();
+        }
+        tokio::spawn(self.clone().watch(caller.clone(), id, agent_id));
+        true
+    }
+
+    async fn watch(self: Arc<Self>, caller: Caller, id: String, agent: String) {
+        let mut failures = 0;
+        loop {
+            let arguments = json!({"agent_id":agent,"timeout_ms":POLL_INTERVAL_MS});
+            let Some(joined) = self.state().tasks.get(&id).map(|task| task.joined) else {
+                return;
+            };
+            let result = tokio::select! {
+                _ = self.shutdown.cancelled() => return,
+                result = self.call(&caller, "wait_agent", arguments) => result,
+            };
+            match result {
+                Ok(state) if is_running(&state) => {
+                    failures = 0;
+                    let mut host = self.state();
+                    let Some(task) = host.tasks.get_mut(&id) else {
+                        return;
+                    };
+                    let message = state["activity"].as_str().unwrap_or("Working");
+                    if task.questions.is_empty() && task.message != message {
+                        task.message = message.into();
+                        task.touch();
+                    }
+                }
+                Ok(state) => {
+                    let mut host = self.state();
+                    if host
+                        .tasks
+                        .get(&id)
+                        .is_some_and(|task| task.joined != joined)
+                    {
+                        failures = 0;
+                        continue;
+                    }
+                    host.settle(&id, &state);
+                    return;
+                }
+                Err(error) => {
+                    failures += 1;
+                    if failures >= 5 {
+                        let failed = json!({"agent_id":agent,"status":"errored","report":error});
+                        self.state().settle(&id, &failed);
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+
+    /// A task from before the daemon restarted is found through its agent.
+    async fn find_task(self: &Arc<Self>, caller: &Caller, id: &str, can_ask: bool) -> bool {
+        if let Some(task) = self.state().tasks.get(id) {
+            return task.session == caller.session;
+        }
+        let Some(agent) = task_agent(id) else {
+            return false;
+        };
+        let arguments = json!({"agent_id":agent,"timeout_ms":0});
+        let Ok(state) = self.call(caller, "wait_agent", arguments).await else {
+            return false;
+        };
+        if !id.ends_with(&turn_mark(&state)) {
+            // The agent has done other work since, so its report is not this
+            // task's. Say so instead of returning the wrong one.
+            let gone = json!({"agent_id":agent,"status":"errored","report":
+                "This task's result is no longer kept. Use read_agent to see what the agent did."});
+            return self.state().record(caller, id, agent, can_ask, Some(&gone));
+        }
+        self.track(caller, id.into(), &state, can_ask);
+        self.state().tasks.contains_key(id)
+    }
+
+    /// Stop a task's agent. This finishes before the client is answered, so it
+    /// cannot stop work the client starts afterwards.
+    async fn cancel_task(self: &Arc<Self>, caller: &Caller, id: &str) {
+        let agent = {
+            let mut state = self.state();
+            state.drop_questions(id, "the task was stopped", |_| true);
+            let Some(task) = state.tasks.get_mut(id).filter(|task| task.open()) else {
+                return;
+            };
+            task.message = "Stopping".into();
+            task.agent.clone()
+        };
+        if let Err(error) = self
+            .call(caller, "interrupt_agent", json!({"agent_id":agent}))
+            .await
+        {
+            eprintln!("Could not stop agent {agent}: {error}");
+        }
+    }
+
+    fn tick(&self) {
+        let mut state = self.state();
+        if state
+            .link
+            .as_ref()
+            .is_some_and(|link| link.closed.is_cancelled())
+        {
+            // Its requests died with it; watchers restart it for open tasks.
+            state.link = None;
+            state.running.clear();
+            state.unrouted.clear();
+            state.files.clear();
+            for task in state.tasks.values_mut() {
+                task.questions.clear();
+            }
+        }
+        let (expired, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut state.unrouted)
+            .into_iter()
+            .partition(|pending| pending.since.elapsed() >= REQUEST_GRACE);
+        state.unrouted = waiting;
+        for pending in expired {
+            state.decline(None, &pending, "no session was waiting on it");
+        }
+        let abandoned: Vec<String> = state
+            .tasks
+            .iter()
+            .filter(|(_, task)| {
+                !task.questions.is_empty()
+                    && state
+                        .sessions
+                        .get(&task.session)
+                        .is_none_or(|(open, last)| {
+                            *open == 0 && last.elapsed() >= ABANDONED_QUESTION
+                        })
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in abandoned {
+            state.drop_questions(&id, "the session was closed", |question| {
+                question.pending.since.elapsed() >= ABANDONED_QUESTION
+            });
+        }
+        state
+            .sessions
+            .retain(|_, (open, last)| *open > 0 || last.elapsed() < FINISHED_RETENTION);
+        state.tasks.retain(|_, task| {
+            task.finished
+                .is_none_or(|finished| finished.elapsed() < FINISHED_RETENTION)
+        });
+        let idle = self.clients.load(Ordering::Relaxed) == 0
+            && state.running.is_empty()
+            && state.tasks.values().all(|task| !task.open());
+        if !idle || state.link.is_none() {
+            state.idle_since = None;
+        } else if state.idle_since.get_or_insert_with(Instant::now).elapsed() >= IDLE_SHUTDOWN {
+            // Closing the router's input stops the idle Codex process.
+            state.link = None;
+            state.idle_since = None;
+        }
+    }
+
+    async fn client(self: Arc<Self>, stream: UnixStream) -> Result<()> {
+        let (read, mut write) = stream.into_split();
+        let mut lines = FramedRead::new(read, LinesCodec::new_with_max_length(MAX_LINE));
+        let hello = tokio::time::timeout(HELLO_TIMEOUT, lines.next())
+            .await
+            .context("Agent session sent nothing")?
+            .context("Agent session closed")??;
+        let mut hello: Hello = serde_json::from_str(&hello).context("Read agent session")?;
+        hello.cwd = hello
+            .cwd
+            .canonicalize()
+            .with_context(|| format!("Open {}", hello.cwd.display()))?;
+        let (out, mut messages) = mpsc::channel::<Value>(256);
+        let writer = tokio::spawn(async move {
+            while let Some(message) = messages.recv().await {
+                if write
+                    .write_all(format!("{message}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let client = Arc::new(Client {
+            session: hello
+                .session
+                .clone()
+                .filter(|session| !session.is_empty())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            folders: Mutex::default(),
+            tools: tools(&hello),
+            hello,
+            host: self,
+            out,
+            answers: Mutex::default(),
+            calls: Mutex::default(),
+            next: AtomicU64::new(1),
+            elicits: AtomicBool::new(false),
+            has_roots: AtomicBool::new(false),
+        });
+        let session = format!("{}{}", delegation::EXTERNAL_PREFIX, client.session);
+        client
+            .host
+            .state()
+            .sessions
+            .entry(session.clone())
+            .or_insert((0, Instant::now()))
+            .0 += 1;
+        loop {
+            // A read error ends the session like a close, with its cleanup.
+            let line = tokio::select! {
+                _ = client.host.shutdown.cancelled() => break,
+                line = lines.next() => match line {
+                    Some(Ok(line)) => line,
+                    _ => break,
+                },
+            };
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            client.clone().receive(message);
+        }
+        // Unanswered questions count as declined; running agents continue.
+        writer.abort();
+        let _ = writer.await;
+        client.answers().clear();
+        if let Some((open, last)) = client.host.state().sessions.get_mut(&session) {
+            *open -= 1;
+            *last = Instant::now();
+        }
+        Ok(())
+    }
+}
+
+/// One connected session.
+struct Client {
+    host: Arc<Host>,
+    hello: Hello,
+    session: String,
+    /// Workspace folders of each conversation, fixed once known: an agent only
+    /// continues for a caller in the folder it was started in.
+    folders: Mutex<HashMap<String, Vec<PathBuf>>>,
+    tools: Vec<Value>,
+    out: mpsc::Sender<Value>,
+    answers: Mutex<HashMap<String, oneshot::Sender<Value>>>,
+    /// Calls that hold until their agent finishes, by request ID.
+    calls: Mutex<HashMap<String, CancellationToken>>,
+    next: AtomicU64,
+    elicits: AtomicBool,
+    /// The client names its workspace itself. Antigravity starts plugin
+    /// servers in the plugin's own folder.
+    has_roots: AtomicBool,
+}
+
+/// What one request says about its client.
+#[derive(Clone, Copy)]
+struct Mode {
+    modern: bool,
+    tasks: bool,
+    can_ask: bool,
+    /// Whether the request settles `can_ask`; one may leave its capabilities
+    /// out.
+    known: bool,
+}
+
+type Answer = Result<Value, (i64, String)>;
+
+impl Client {
+    fn answers(&self) -> MutexGuard<'_, HashMap<String, oneshot::Sender<Value>>> {
+        self.answers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn calls(&self) -> MutexGuard<'_, HashMap<String, CancellationToken>> {
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn receive(self: Arc<Self>, message: Value) {
+        let Some(method) = message["method"].as_str().map(str::to_owned) else {
+            let waiting = self.answers().remove(message["id"].as_str().unwrap_or(""));
+            if let Some(waiting) = waiting {
+                let _ = waiting.send(message);
+            }
+            return;
+        };
+        let Some(id) = message.get("id").filter(|id| !id.is_null()).cloned() else {
+            if method == "notifications/cancelled"
+                && let Some(call) = self
+                    .calls()
+                    .get(&message["params"]["requestId"].to_string())
+            {
+                call.cancel();
+            }
+            return;
+        };
+        let cancelled = CancellationToken::new();
+        self.calls().insert(id.to_string(), cancelled.clone());
+        tokio::spawn(async move {
+            let params = &message["params"];
+            let answer = self.handle(&method, params, &cancelled).await;
+            self.calls().remove(&id.to_string());
+            let reply = match answer {
+                Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+                Err((code, text)) => {
+                    let mut error = json!({"code":code,"message":text});
+                    if code == UNSUPPORTED_PROTOCOL {
+                        error["data"] = json!({"supported":[PROTOCOL],
+                            "requested":params["_meta"]["io.modelcontextprotocol/protocolVersion"]});
+                    }
+                    json!({"jsonrpc":"2.0","id":id,"error":error})
+                }
+            };
+            let _ = self.out.send(reply).await;
+        });
+    }
+
+    fn mode(&self, params: &Value) -> Mode {
+        let meta = &params["_meta"];
+        let capabilities = &meta["io.modelcontextprotocol/clientCapabilities"];
+        let modern = meta["io.modelcontextprotocol/protocolVersion"].is_string();
+        let elicits = if modern {
+            capabilities["elicitation"].is_object()
+        } else {
+            self.elicits.load(Ordering::Relaxed)
+        };
+        Mode {
+            modern,
+            tasks: !self.hello.blocking && capabilities["extensions"][TASKS].is_object(),
+            can_ask: self.hello.can_ask && elicits,
+            known: !self.hello.can_ask || !modern || capabilities.is_object(),
+        }
+    }
+
+    /// Send the client a request. `None` if it is gone or refuses.
+    async fn ask(&self, method: &str, params: Value) -> Option<Value> {
+        let id = format!("ask-{}", self.next.fetch_add(1, Ordering::Relaxed));
+        let (reply, response) = oneshot::channel();
+        self.answers().insert(id.clone(), reply);
+        let sent = self
+            .out
+            .send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await;
+        if sent.is_err() {
+            self.answers().remove(&id);
+            return None;
+        }
+        response
+            .await
+            .ok()
+            .and_then(|message| message.get("result").cloned())
+    }
+
+    async fn workspace(&self, session: &str, modern: bool) -> Result<Vec<PathBuf>, String> {
+        if modern || !self.has_roots.load(Ordering::Relaxed) {
+            return Ok(vec![self.hello.cwd.clone()]);
+        }
+        let known = || self.folders.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(folders) = known().get(session) {
+            return Ok(folders.clone());
+        }
+        let listed = tokio::time::timeout(ROOTS_TIMEOUT, self.ask("roots/list", json!({})))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let folders: Vec<PathBuf> = listed["roots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|root| file_path(root["uri"].as_str()?)?.canonicalize().ok())
+            .filter(|path| path.is_dir())
+            .collect();
+        if folders.is_empty() {
+            return Err("Open a workspace folder first; agents work inside it".into());
+        }
+        Ok(known().entry(session.to_owned()).or_insert(folders).clone())
+    }
+
+    async fn caller(&self, params: &Value, modern: bool) -> Result<Caller, String> {
+        // One Antigravity server process serves several conversations.
+        let session = params["_meta"]["antigravity.google/conversation_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .unwrap_or(&self.session);
+        let folders = self.workspace(session, modern).await?;
+        Ok(Caller {
+            session: format!("{}{session}", delegation::EXTERNAL_PREFIX),
+            snapshot: snapshot(&self.hello, &folders),
+        })
+    }
+
+    async fn handle(
+        self: &Arc<Self>,
+        method: &str,
+        params: &Value,
+        cancelled: &CancellationToken,
+    ) -> Answer {
+        let mode = self.mode(params);
+        let info = json!({"name":"comradex-agents","title":"Comradex Agents",
+            "version":env!("CARGO_PKG_VERSION")});
+        // Clients that hold calls open use the older handshake, which also
+        // lets the server ask questions during a call.
+        if self.hello.blocking && method == "server/discover" {
+            return Err((METHOD_NOT_FOUND, "Method not found".into()));
+        }
+        if mode.modern && params["_meta"]["io.modelcontextprotocol/protocolVersion"] != PROTOCOL {
+            return Err((UNSUPPORTED_PROTOCOL, "Unsupported protocol version".into()));
+        }
+        let mut result = match method {
+            "server/discover" => json!({"supportedVersions":[PROTOCOL],
+                "capabilities":{"tools":{},"extensions":{TASKS:{}}},"serverInfo":info,
+                "_meta":{"io.modelcontextprotocol/serverInfo":info},
+                "ttlMs":0,"cacheScope":"private"}),
+            "initialize" => {
+                self.has_roots.store(
+                    params["capabilities"]["roots"].is_object(),
+                    Ordering::Relaxed,
+                );
+                self.elicits.store(
+                    params["capabilities"]["elicitation"].is_object(),
+                    Ordering::Relaxed,
+                );
+                let version = params["protocolVersion"]
+                    .as_str()
+                    .filter(|version| {
+                        ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"].contains(version)
+                    })
+                    .unwrap_or("2025-11-25");
+                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":info})
+            }
+            "ping" => json!({}),
+            "tools/list" if mode.modern => {
+                json!({"tools":self.tools,"ttlMs":0,"cacheScope":"private"})
+            }
+            "tools/list" => json!({"tools":self.tools}),
+            "tools/call" => self.call_tool(params, mode, cancelled).await,
+            "tasks/get" | "tasks/update" | "tasks/cancel" => {
+                self.task_request(method, params, mode).await?
+            }
+            _ => return Err((METHOD_NOT_FOUND, "Method not found".into())),
+        };
+        if mode.modern && result.get("resultType").is_none() {
+            result["resultType"] = json!("complete");
+        }
+        Ok(result)
+    }
+
+    async fn task_request(&self, method: &str, params: &Value, mode: Mode) -> Answer {
+        let caller = self
+            .caller(params, mode.modern)
+            .await
+            .map_err(|error| (INVALID_PARAMS, error))?;
+        let id = params["taskId"].as_str().unwrap_or("");
+        if !self.host.find_task(&caller, id, mode.can_ask).await {
+            return Err((INVALID_PARAMS, "Unknown task".into()));
+        }
+        if method == "tasks/cancel" {
+            self.host.cancel_task(&caller, id).await;
+            return Ok(json!({}));
+        }
+        // Under one lock with the answer below, so that a client that cannot
+        // ask is never told that its task waits for an answer.
+        let mut state = self.host.state();
+        if mode.known {
+            state.adopt(id, mode.can_ask);
+        }
+        Ok(match method {
+            "tasks/update" => {
+                for (key, response) in params["inputResponses"].as_object().into_iter().flatten() {
+                    state.answer(id, key, response);
+                }
+                json!({})
+            }
+            _ => state
+                .tasks
+                .get(id)
+                .map(|task| task.view(id))
+                .ok_or((INVALID_PARAMS, "Unknown task".to_owned()))?,
+        })
+    }
+
+    async fn call_tool(
+        self: &Arc<Self>,
+        params: &Value,
+        mode: Mode,
+        cancelled: &CancellationToken,
+    ) -> Value {
+        let caller = match self.caller(params, mode.modern).await {
+            Ok(caller) => caller,
+            Err(error) => return tool_text(error, true),
+        };
+        let name = params["name"].as_str().unwrap_or("");
+        let arguments = params
+            .get("arguments")
+            .filter(|arguments| !arguments.is_null())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let result = match self.host.call(&caller, name, arguments).await {
+            Ok(result) => result,
+            Err(error) => return tool_text(error, true),
+        };
+        if !matches!(name, "spawn_agent" | "followup_task") {
+            return tool_text(result.to_string(), false);
+        }
+        let agent_name = result["name"].as_str().unwrap_or("agent");
+        if !mode.tasks && !self.hello.blocking {
+            return tool_text(
+                format!(
+                    "Agent \"{agent_name}\" is working. Use wait_agent for its report, or read_agent to see what it has done so far.\n\n{result}"
+                ),
+                false,
+            );
+        }
+        let id = task_id(&result);
+        if !self.host.track(&caller, id.clone(), &result, mode.can_ask) {
+            return tool_text(
+                format!(
+                    "Delivered to agent \"{agent_name}\", which is already working. Its running task will report the result."
+                ),
+                false,
+            );
+        }
+        if mode.tasks {
+            let mut task = self
+                .host
+                .state()
+                .tasks
+                .get(&id)
+                .map_or_else(|| json!({}), |task| task.view(&id));
+            // The outcome belongs to tasks/get, even when it is already known.
+            for field in ["result", "error", "inputRequests"] {
+                task.as_object_mut().expect("a task view").remove(field);
+            }
+            task["status"] = json!("working");
+            task["resultType"] = json!("task");
+            return task;
+        }
+        self.hold(caller, &id, &params["_meta"]["progressToken"], cancelled)
+            .await
+    }
+
+    /// Keep a call open until its agent finishes, passing along progress and
+    /// questions meanwhile.
+    async fn hold(
+        self: &Arc<Self>,
+        caller: Caller,
+        id: &str,
+        progress: &Value,
+        cancelled: &CancellationToken,
+    ) -> Value {
+        let mut asked = HashSet::new();
+        let mut reported = String::new();
+        let mut step = 0;
+        let mut stopping = false;
+        let (answer, mut answered) = mpsc::channel::<(String, Value)>(MAX_QUESTIONS);
+        loop {
+            let (changed, message, questions) = {
+                let state = self.host.state();
+                let Some(task) = state.tasks.get(id) else {
+                    return tool_text("The agent's task is gone", true);
+                };
+                if !task.open() {
+                    return tool_text(&task.text, task.status != Status::Completed);
+                }
+                let mut changed = Box::pin(task.changed.clone().notified_owned());
+                // Register before releasing the lock so no change is missed.
+                changed.as_mut().enable();
+                let questions: Vec<(String, Value)> = task
+                    .questions
+                    .iter()
+                    .filter(|(key, _)| !asked.contains(*key))
+                    .map(|(key, question)| (key.clone(), question.form.clone()))
+                    .collect();
+                (changed, task.message.clone(), questions)
+            };
+            if !progress.is_null() && message != reported {
+                step += 1;
+                let _ = self
+                    .out
+                    .send(
+                        json!({"jsonrpc":"2.0","method":"notifications/progress","params":{
+                        "progressToken":progress,"progress":step,"message":message}}),
+                    )
+                    .await;
+                reported = message;
+            }
+            for (key, form) in questions {
+                asked.insert(key.clone());
+                let answer = answer.clone();
+                let client = self.clone();
+                tokio::spawn(async move {
+                    // No answer declines.
+                    let response = client.ask("elicitation/create", form).await;
+                    let _ = answer.send((key, response.unwrap_or_default())).await;
+                });
+            }
+            tokio::select! {
+                _ = changed => {}
+                Some((key, response)) = answered.recv() => {
+                    self.host.state().answer(id, &key, &response);
+                }
+                _ = cancelled.cancelled(), if !stopping => {
+                    stopping = true;
+                    self.host.cancel_task(&caller, id).await;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn serve(listener: UnixListener, config: Config, shutdown: CancellationToken) {
+    let host = Arc::new(Host {
+        config,
+        state: Mutex::default(),
+        starting: tokio::sync::Mutex::new(()),
+        clients: AtomicUsize::new(0),
+        shutdown: shutdown.clone(),
+    });
+    let mut clients = JoinSet::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        let stream = tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = clients.join_next(), if !clients.is_empty() => {
+                host.clients.store(clients.len(), Ordering::Relaxed);
+                continue;
+            }
+            _ = tick.tick() => {
+                host.tick();
+                continue;
+            }
+            client = listener.accept() => match client {
+                Ok((stream, _)) => stream,
+                Err(error) => {
+                    eprintln!("Agent host cannot accept sessions: {error}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            },
+        };
+        // SAFETY: geteuid has no preconditions.
+        let same_user = stream
+            .peer_cred()
+            .is_ok_and(|peer| peer.uid() == unsafe { libc::geteuid() });
+        if !same_user || clients.len() >= MAX_CLIENTS {
+            continue;
+        }
+        let host_client = host.clone();
+        clients.spawn(async move {
+            if let Err(error) = host_client.client(stream).await {
+                eprintln!("Agent session closed: {error:#}");
+            }
+        });
+        host.clients.store(clients.len(), Ordering::Relaxed);
+    }
+    while clients.join_next().await.is_some() {}
+    // Let the router stop its agents before the daemon exits.
+    let closed = host.state().link.as_ref().map(|link| link.closed.clone());
+    if let Some(closed) = closed {
+        let _ = tokio::time::timeout(Duration::from_secs(10), closed.cancelled()).await;
+    }
+}
+
+/// Connect a client's stdio to the host, reconnecting if the daemon restarts.
+pub async fn relay(socket: &Path, hello: &Hello) -> Result<()> {
+    let hello = serde_json::to_string(hello)?;
+    let (lines, mut input) = mpsc::channel::<String>(64);
+    tokio::spawn(async move {
+        let mut stdin = BufReader::new(tokio::io::stdin()).lines();
+        while let Ok(Some(line)) = stdin.next_line().await {
+            if lines.send(line).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut stdout = tokio::io::stdout();
+    // Requests without an answer yet, in the order they were sent.
+    let mut waiting: Vec<(String, Value, String)> = Vec::new();
+    let mut handshake: Option<String> = None;
+    let mut connected_before = false;
+    loop {
+        let deadline = Instant::now()
+            + if connected_before {
+                RECONNECT_TIMEOUT
+            } else {
+                Duration::from_secs(2)
+            };
+        let stream = loop {
+            match UnixStream::connect(socket).await {
+                Ok(stream) => break stream,
+                Err(error) if Instant::now() >= deadline => {
+                    for (_, id, _) in &waiting {
+                        let error = json!({"jsonrpc":"2.0","id":id,"error":{"code":UNAVAILABLE,
+                            "message":"Comradex is not running"}});
+                        stdout.write_all(format!("{error}\n").as_bytes()).await?;
+                    }
+                    stdout.flush().await?;
+                    return Err(error).with_context(|| {
+                        format!(
+                            "Comradex is not running, or its model picker is not set up ({})",
+                            socket.display()
+                        )
+                    });
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        };
+        let (read, mut write) = stream.into_split();
+        let mut output = BufReader::new(read).lines();
+        let mut replay = vec![hello.clone()];
+        let mut handshake_id = None;
+        if connected_before {
+            if let Some(line) = &handshake {
+                let first: Value = serde_json::from_str(line)?;
+                handshake_id = first.get("id").map(Value::to_string);
+                replay.push(line.clone());
+            }
+            // Repeating a tool call could start the same work twice.
+            for (_, id, line) in std::mem::take(&mut waiting) {
+                let message: Value = serde_json::from_str(&line)?;
+                if message["method"] == "initialize" {
+                    handshake_id = None;
+                    waiting.push((id.to_string(), id, line));
+                } else if message["method"] == "tools/call" {
+                    let error = json!({"jsonrpc":"2.0","id":id,"error":{"code":UNAVAILABLE,
+                        "message":"Comradex restarted during this call. Use list_agents to see what is running before trying again."}});
+                    stdout.write_all(format!("{error}\n").as_bytes()).await?;
+                } else {
+                    replay.push(line.clone());
+                    waiting.push((id.to_string(), id, line));
+                }
+            }
+            stdout.flush().await?;
+        }
+        connected_before = true;
+        let mut open = true;
+        for line in replay {
+            open &= write
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .is_ok();
+        }
+        while open {
+            tokio::select! {
+                line = input.recv() => {
+                    let Some(line) = line else {
+                        return Ok(());
+                    };
+                    if let Ok(message) = serde_json::from_str::<Value>(&line)
+                        && message["method"].is_string()
+                        && let Some(id) = message.get("id")
+                    {
+                        if message["method"] == "initialize" {
+                            handshake = Some(line.clone());
+                        }
+                        waiting.push((id.to_string(), id.clone(), line.clone()));
+                    }
+                    open = write.write_all(format!("{line}\n").as_bytes()).await.is_ok();
+                }
+                line = output.next_line() => match line {
+                    Ok(Some(line)) => {
+                        if let Ok(message) = serde_json::from_str::<Value>(&line)
+                            && message["method"].is_null()
+                            && let Some(id) = message.get("id").map(Value::to_string)
+                        {
+                            waiting.retain(|(waiting, ..)| *waiting != id);
+                            if handshake_id.as_ref() == Some(&id) {
+                                // The client already has its answer to this.
+                                handshake_id = None;
+                                continue;
+                            }
+                        }
+                        stdout.write_all(format!("{line}\n").as_bytes()).await?;
+                        stdout.flush().await?;
+                    }
+                    _ => open = false,
+                },
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hello(sandbox: Sandbox, approvals: Approvals) -> Hello {
+        Hello {
+            cwd: "/w".into(),
+            session: None,
+            sandbox,
+            approvals,
+            blocking: false,
+            can_ask: true,
+        }
+    }
+
+    #[test]
+    fn timestamps_are_calendar_dates() {
+        for (seconds, expected) in [
+            (0, "1970-01-01T00:00:00Z"),
+            (951_782_400, "2000-02-29T00:00:00Z"),
+            (1_798_761_599, "2026-12-31T23:59:59Z"),
+        ] {
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+            assert_eq!(now_rfc3339(time), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_service_that_starts_late_is_waited_for() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let late = root.path().join("late.sock");
+        let path = late.clone();
+        let service = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            UnixListener::bind(path).unwrap()
+        });
+        wait_for_services(std::slice::from_ref(&late), Duration::from_secs(10)).await;
+        assert!(UnixStream::connect(&late).await.is_ok());
+        drop(service.await.unwrap());
+
+        let missing = [root.path().join("missing.sock")];
+        let started = Instant::now();
+        wait_for_services(&missing, Duration::from_millis(100)).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_question_moves_on_when_the_task_above_it_ends() {
+        let mut state = State::default();
+        let (input, mut answers) = mpsc::unbounded_channel();
+        state.link = Some(Link {
+            calls: mpsc::channel(1).0,
+            input,
+            closed: CancellationToken::new(),
+        });
+        let caller = Caller {
+            session: "external:s".into(),
+            snapshot: json!({}),
+        };
+        let ask = |id: u64| Pending {
+            request: Request {
+                id: json!(id),
+                thread: "nested".into(),
+                method: "item/commandExecution/requestApproval".into(),
+                params: json!({"command":format!("command {id}")}),
+                files: vec![],
+            },
+            session: "external:s".into(),
+            owners: ["nested", "lead"]
+                .map(|agent| Owner {
+                    agent: agent.into(),
+                    name: agent.into(),
+                    turn: json!(format!("{agent}-turn")),
+                })
+                .into(),
+            since: Instant::now(),
+        };
+        let done = |agent: &str| json!({"agent_id":agent,"status":"completed","report":"ok"});
+
+        // Only the agent above has a task at first, then the asker has one too.
+        state.record(&caller, "lead-task", "lead", true, None);
+        state.route(ask(1));
+        assert_eq!(state.tasks["lead-task"].questions.len(), 1);
+        state.record(&caller, "nested-task", "nested", true, None);
+        state.route(ask(2));
+        assert_eq!(state.tasks["nested-task"].questions.len(), 1);
+        state.settle("lead-task", &done("lead"));
+        assert_eq!(state.tasks["lead-task"].text, "ok");
+        assert_eq!(state.tasks["nested-task"].questions.len(), 2);
+        assert!(answers.try_recv().is_err());
+
+        // With no task left to ask in, the refusal belongs to the asker's turn
+        // and to the task that was to ask.
+        state.record(&caller, "later-task", "lead", true, None);
+        state.tasks.remove("nested-task");
+        state.route(ask(3));
+        state.settle("later-task", &done("lead"));
+        assert!(state.tasks["later-task"].text.contains("run command 3"));
+        let refused = answers.try_recv().unwrap();
+        assert_eq!(refused["result"]["decision"], "decline");
+        assert_eq!(
+            refused[delegation::REFUSED]["agents"],
+            json!([{"agent_id":"nested","turn_id":"nested-turn"},
+                {"agent_id":"lead","turn_id":"lead-turn"}])
+        );
+    }
+
+    #[test]
+    fn workspace_uris_become_paths() {
+        assert_eq!(
+            file_path("file:///Users/a%20b/%C3%A9"),
+            Some("/Users/a b/é".into())
+        );
+        for refused in ["https://example.com/", "file://host/share", "file:///a%2"] {
+            assert_eq!(file_path(refused), None, "{refused}");
+        }
+    }
+
+    #[test]
+    fn task_ids_name_their_agent() {
+        let agent = json!({"name":"fix the über.bug","agent_id":"019a-thread","turn_id":"t1"});
+        let id = task_id(&agent);
+        assert!(id.starts_with("fix-the--ber-bug."), "{id}");
+        assert!(id.is_ascii() && !id.contains(' ') && id.len() <= 128);
+        assert_eq!(task_agent(&id), Some("019a-thread"));
+        assert!(id.ends_with(&turn_mark(&agent)));
+        assert!(!id.ends_with(&turn_mark(&json!({"turn_id":"t2"}))));
+        assert_eq!(task_agent("something-else"), None);
+    }
+
+    #[test]
+    fn only_the_configured_ceiling_reaches_agents() {
+        let folders = ["/w".into(), "/x".into()];
+        let default = snapshot(&hello(Sandbox::WorkspaceWrite, Approvals::Ask), &folders);
+        assert_eq!(default["cwd"], "/w");
+        assert_eq!(default["sandbox"]["writableRoots"], json!(["/w", "/x"]));
+        assert_eq!(default["sandbox"]["type"], "workspaceWrite");
+        assert_eq!(default["sandbox"]["networkAccess"], false);
+        assert_eq!(default["approvalPolicy"], "on-request");
+        assert_eq!(default["approvalsReviewer"], "user");
+        let auto = snapshot(&hello(Sandbox::ReadOnly, Approvals::Auto), &folders);
+        assert_eq!(auto["approvalsReviewer"], "auto_review");
+        assert_eq!(auto["sandbox"]["type"], "readOnly");
+    }
+}

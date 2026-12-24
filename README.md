@@ -151,6 +151,7 @@ Apps that support the CLIProxyAPI usage endpoint can also
 | [Installation and service](docs/installation.md) | Prebuilt binaries, source builds, configuration, foreground setup, and macOS service commands |
 | [Accounts and sessions](docs/accounts.md) | Sign-in, browser profiles, account preferences, model pins, and moving sessions |
 | [Connect Codex and Claude Code](docs/clients.md) | Client configuration, selecting a listener, restarting, and uninstalling |
+| [Agents in Claude Code and Antigravity](docs/agents.md) | Run Codex, Claude and ACP agents from other coding agents |
 | [Account routing](docs/routing.md) | Session affinity, quota limits, retries, and experimental Codex history |
 | [Codex transports](docs/transports.md) | WebSocket modes, Desktop backend compatibility, and Live Voice |
 | [Usage and reset credits](docs/usage.md) | Status, manual and automatic reset credits, using a credit balance, and the usage endpoint |

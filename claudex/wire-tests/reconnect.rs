@@ -60,6 +60,10 @@ impl Server {
     }
 
     async fn connect(&self) -> Peer {
+        self.connect_as("reconnect-test").await
+    }
+
+    async fn connect_as(&self, name: &str) -> Peer {
         let (read, write) = UnixStream::connect(&self.socket)
             .await
             .unwrap()
@@ -72,7 +76,7 @@ impl Server {
         };
         peer.ok(
             "initialize",
-            json!({"clientInfo":{"name":"reconnect-test","version":"1"},
+            json!({"clientInfo":{"name":name,"version":"1"},
             "capabilities":{"experimentalApi":true}}),
         )
         .await;
@@ -318,6 +322,34 @@ async fn reconnect_resumes_the_remaining_approval_budget_instead_of_resetting_it
             .any(|item| item["type"] == "commandExecution" && item["status"] == "failed")
     );
     replacement.close().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn the_agent_host_sets_its_own_approval_deadline() {
+    let server = Server::start().await;
+    let mut host = server
+        .connect_as(claude_codex_server::delegation::EXTERNAL_CLIENT)
+        .await;
+    let thread = host.thread().await;
+    let turn = host.turn(&thread, "tool").await;
+    let request = host
+        .until(|value| value["method"] == "item/commandExecution/requestApproval")
+        .await;
+    // Well past the server's own limit of one second.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    host.send(json!({"id":request["id"],"result":{"decision":"accept"}}))
+        .await;
+    let completed = host.completed(&turn).await;
+    assert!(
+        completed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "commandExecution" && item["status"] == "completed"),
+        "{completed}"
+    );
+    host.close().await;
     server.stop().await;
 }
 

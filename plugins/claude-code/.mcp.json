@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "agents": {
+      "command": "comradex",
+      "args": [
+        "agents-mcp",
+        "--max-sandbox",
+        "${user_config.max_sandbox}",
+        "--approvals",
+        "${user_config.approvals}"
+      ]
+    }
+  }
+}

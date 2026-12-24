@@ -387,6 +387,21 @@ pub async fn serve(config: HostConfig<'_>, shutdown: CancellationToken) -> Resul
         Err(error) => eprintln!("Could not update the Desktop launcher: {error:#}"),
     }
     let shared_orchestration = crate::orchestrator::SharedOrchestration::new();
+    let (agent_sessions, _agents_guard) =
+        bind_private_socket(&crate::agent_host::socket(root)).await?;
+    let agent_host = tokio::spawn(crate::agent_host::serve(
+        agent_sessions,
+        crate::agent_host::Config {
+            codex: codex.to_owned(),
+            facade: facade.to_owned(),
+            cwd: cwd.to_owned(),
+            path: path.map(str::to_owned),
+            agents: agents.clone(),
+            pool_pressure: pool_pressure.clone(),
+            shared_orchestration: shared_orchestration.clone(),
+        },
+        shutdown.child_token(),
+    ));
     let supports_unix_listen = if remote_control.is_some() {
         codex_supports_unix_listen(codex).await
     } else {
@@ -471,6 +486,7 @@ pub async fn serve(config: HostConfig<'_>, shutdown: CancellationToken) -> Resul
                         shared_remote_projects: None,
                         remote_control: None,
                         is_remote_client: false,
+                        external_calls: None,
                     },
                     read,
                     write,
@@ -486,6 +502,7 @@ pub async fn serve(config: HostConfig<'_>, shutdown: CancellationToken) -> Resul
         });
     }
     while clients.join_next().await.is_some() {}
+    let _ = agent_host.await;
     if let Some(task) = rc_task {
         let _ = task.await;
     }
@@ -581,6 +598,7 @@ async fn local_client(
                 None
             },
             is_remote_client: false,
+            external_calls: None,
         },
         input,
         output,

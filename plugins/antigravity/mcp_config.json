@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "agents": {
+      "command": "comradex",
+      "args": ["agents-mcp", "--blocking"],
+      "timeoutSeconds": -1,
+      "tools": {
+        "spawn_agent": { "background": "always" },
+        "followup_task": { "background": "always" }
+      }
+    }
+  }
+}

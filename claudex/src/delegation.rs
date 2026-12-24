@@ -26,6 +26,13 @@ pub const LEGACY_NAMESPACE: &str = "claudex_agents";
 /// The fallback endpoint for native clients which bypass the desktop transport.
 /// Thread-specific scopes are UUIDs and take precedence on routed starts.
 pub(crate) const SERVER_SCOPE: &str = "app-server";
+/// Parents outside the router (Claude Code, Antigravity) are not native threads.
+pub const EXTERNAL_PREFIX: &str = "external:";
+/// How the host of outside sessions names itself to the services it uses.
+pub const EXTERNAL_CLIENT: &str = "comradex_agents";
+/// Marks an answer that the host gave because nobody could be asked.
+pub const REFUSED: &str = "comradexRefused";
+pub const MAX_REFUSALS: usize = 20;
 pub const MAX_DEPTH: u64 = 8;
 pub const MAX_RUNNING: usize = 10;
 
@@ -131,6 +138,13 @@ pub fn catalog() -> Vec<Value> {
             json!({"agent_id":target}),
             &["agent_id"],
         ),
+        tool(
+            "read_agent",
+            "Read what a delegated agent has done so far, including while it is still running: its messages, commands with output, file changes and tool calls. Returns the most recent entries by default; pass after=0 to page from the start, then after=next_after to continue.",
+            json!({"agent_id":target,"after":{"type":"integer","minimum":0},
+                "limit":{"type":"integer","minimum":1,"maximum":crate::agent_log::MAX_LIMIT}}),
+            &["agent_id"],
+        ),
     ]
 }
 
@@ -153,7 +167,9 @@ fn dynamic_spec_from(namespace: &str, tools: Vec<Value>) -> Value {
     json!({"type":"namespace","name":namespace,"description":"Cross-harness child agents with native workspace permissions.","tools":tools})
 }
 
-/// Frozen literal 6-tool catalog from v0.20.9 (with and without `persistent`
+/// Earlier released catalogs. v0.20.18 had the current tools without
+/// `read_agent`; before it came the
+/// frozen literal 6-tool catalog from v0.20.9 (with and without `persistent`
 /// effort, and under both `comradex_agents` and `claudex_agents` namespaces) so
 /// existing persisted Claude and ACP threads migrate seamlessly to the 7-tool
 /// catalog without triggering the reserved-namespace rejection.
@@ -206,9 +222,14 @@ pub fn previous_dynamic_specs() -> Vec<Value> {
         "description":"Use an effort advertised by the selected model. Persistent is available on supported Codex models for long-running tasks."});
     let without_persistent =
         json!({"type":"string","enum":["low","medium","high","xhigh","max","ultra"]});
+    let v02018: Vec<Value> = catalog()
+        .into_iter()
+        .filter(|tool| tool["name"] != "read_agent")
+        .collect();
     let mut specs = Vec::new();
     for ns in [NAMESPACE, LEGACY_NAMESPACE] {
         specs.push(dynamic_spec_for(ns));
+        specs.push(dynamic_spec_from(ns, v02018.clone()));
         specs.push(dynamic_spec_from(ns, v0209(with_persistent.clone())));
         specs.push(dynamic_spec_from(ns, v0209(without_persistent.clone())));
     }
@@ -691,9 +712,30 @@ pub struct Agent {
     pub spawn_accepted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<WorktreeRecord>,
+    /// What the current turn was refused because nobody could be asked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refusals: Vec<String>,
 }
 
 impl Agent {
+    pub fn begin_turn(&mut self, turn: &str) {
+        if self.turn_id.as_deref() != Some(turn) {
+            self.refusals.clear();
+            self.turn_id = Some(turn.to_owned());
+        }
+    }
+
+    /// Returns false when `turn` is over and another has begun, or when enough
+    /// refusals are recorded.
+    pub fn refuse(&mut self, turn: Option<&str>, request: &str) -> bool {
+        let current = turn.is_some() && self.turn_id.as_deref() == turn;
+        if !current || self.refusals.len() >= MAX_REFUSALS {
+            return false;
+        }
+        self.refusals.push(request.to_owned());
+        true
+    }
+
     pub fn check_acp_report(&mut self) {
         if self.harness != Harness::Acp || self.status != "completed" {
             return;
@@ -743,6 +785,9 @@ impl Agent {
                 value["worktree_cwd"] = json!(worktree.cwd());
             }
         }
+        if !self.refusals.is_empty() {
+            value["declined_requests"] = json!(self.refusals);
+        }
         if let Some(first) = pending.first() {
             value["pending_request"] = first.to_json();
             value["pending_requests"] =
@@ -756,7 +801,24 @@ impl Agent {
             "running" | "starting" | "interrupting"
         )
     }
+    /// Whether a session outside the router owns this agent. Codex has no
+    /// parent chat to show it under, so it stays an ordinary visible chat.
+    pub fn is_external(&self) -> bool {
+        self.parent.starts_with(EXTERNAL_PREFIX)
+    }
+    /// Whether an outside session can address this agent: its own agents, and
+    /// all that those started.
+    pub fn serves_external(&self) -> bool {
+        self.root.starts_with(EXTERNAL_PREFIX)
+    }
     pub fn decorate(&self, thread: &mut Value) {
+        if self.is_external() {
+            // The person may have renamed it since.
+            if thread["name"].as_str().is_none_or(str::is_empty) {
+                thread["name"] = json!(self.name);
+            }
+            return;
+        }
         let path = crate::orchestrator::subagent_activity_path(&self.name);
         thread["parentThreadId"] = json!(self.parent);
         thread["source"] = json!({"subAgent":{"thread_spawn":{"parent_thread_id":self.parent,
@@ -924,6 +986,12 @@ impl Registry {
             bail!("Agent is outside the caller's task tree");
         }
         Ok(agent)
+    }
+    /// The caller's own agent with this name.
+    pub fn named(&self, caller: &str, name: &str) -> Option<&Agent> {
+        self.agents
+            .values()
+            .find(|agent| agent.parent == caller && agent.name == name)
     }
     pub fn related(&self, agent: &Agent, ancestor: &str, any_depth: bool) -> bool {
         if !any_depth {

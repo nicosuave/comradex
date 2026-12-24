@@ -97,6 +97,7 @@ macro_rules! note {
 
 #[path = "router_delegation.rs"]
 mod agents;
+pub(crate) use agents::ExternalCall;
 #[path = "router_cua.rs"]
 mod cua;
 #[path = "router_local_provider.rs"]
@@ -488,6 +489,8 @@ pub struct Router {
     rc_rpc_tx: Option<mpsc::Sender<(Value, String, Value)>>,
     client_initialized: bool,
     is_remote_client: bool,
+    /// The client is the daemon's agent host, which needs request ownership.
+    serves_external: bool,
     remote_projects: remote_projects::State,
     agents: agents::State,
     cua: cua::State,
@@ -552,6 +555,7 @@ pub async fn run(
             shared_remote_projects: None,
             remote_control: None,
             is_remote_client: false,
+            external_calls: None,
         },
         tokio::io::stdin(),
         tokio::io::stdout(),
@@ -578,6 +582,8 @@ pub(crate) struct Connection<'a> {
     pub shared_remote_projects: Option<std::sync::Arc<std::sync::Mutex<RemoteProjectsShared>>>,
     pub remote_control: Option<crate::remote_control::RemoteControlHandle>,
     pub is_remote_client: bool,
+    /// Tool calls from sessions outside the router, relayed by the daemon.
+    pub external_calls: Option<mpsc::Receiver<ExternalCall>>,
 }
 
 pub(crate) struct NativeEnvironment<'a> {
@@ -654,6 +660,7 @@ where
         shared_remote_projects,
         remote_control,
         is_remote_client,
+        mut external_calls,
     } = connection;
     let websocket = is_desktop_proxy(args);
     let proxy_args = [
@@ -756,6 +763,14 @@ where
             command
                 .env_remove("COMRADEX_SERVICE_NONCE")
                 .env_remove("COMRADEX_APP_SERVER");
+        }
+        if external_calls.is_some() {
+            // Codex would otherwise start a second Remote Control client that
+            // competes with the daemon's for the same enrollment.
+            command.env(
+                crate::remote_control::CODEX_REMOTE_CONTROL_DISABLED_ENV,
+                "1",
+            );
         }
         let mut child = command
             .args(args)
@@ -877,7 +892,7 @@ where
         );
     }
     let mut router = Router::new(client, codex_sender, facades, acp);
-    let proxy_pid = if websocket {
+    let proxy_pid = if websocket || external_calls.is_some() {
         child.as_ref().and_then(|child| child.id())
     } else {
         None
@@ -945,6 +960,7 @@ where
     router.remote_control = remote_control;
     router.rc_rpc_tx = rc_rpc_tx;
     router.is_remote_client = is_remote_client;
+    router.serves_external = external_calls.is_some();
     if let Some(shared) = shared_remote_projects {
         router.remote_projects.set_shared(shared);
     }
@@ -965,6 +981,10 @@ where
             _ = shutdown.cancelled() => break,
             input = receiver.recv() => match input { Some(input) => input, None => break },
             Some(call) = agent_calls.recv() => { router.agent_mcp_call(call); continue; },
+            Some(call) = async { external_calls.as_mut()?.recv().await } => {
+                router.external_agent_call(call);
+                continue;
+            }
             _ = agent_start_completed.notified(), if router.agents.has_held_work() => {
                 router.flush_held_agent_work();
                 continue;
@@ -1426,6 +1446,7 @@ impl Router {
             rc_rpc_tx: None,
             client_initialized: false,
             is_remote_client: false,
+            serves_external: false,
             remote_projects: remote_projects::State::default(),
             agents: agents::State::default(),
             cua: cua::State::default(),
@@ -2019,6 +2040,13 @@ impl Router {
     }
 
     fn client_response(&mut self, mut message: Value) {
+        if self.serves_external
+            && let Some(refused) = message
+                .as_object_mut()
+                .and_then(|message| message.remove(crate::delegation::REFUSED))
+        {
+            self.agent_refused(&refused);
+        }
         self.agent_server_request_resolved(&id_key(&message["id"]));
         let decoded = message["id"].as_str().and_then(|id| {
             self.facade_requests.remove(id);
@@ -3081,6 +3109,11 @@ impl Router {
                 if let Some(thread) = thread {
                     let wire_id = id_key(&message["id"]);
                     self.agent_server_request(&wire_id, &thread, &method, &message["params"]);
+                    if self.serves_external
+                        && let Some(owner) = self.external_owner(&thread)
+                    {
+                        message["params"]["comradexAgent"] = owner;
+                    }
                 }
                 self.send_client(message);
             }

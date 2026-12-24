@@ -1,4 +1,9 @@
 pub mod acp;
+#[cfg(unix)]
+pub mod agent_approvals;
+#[cfg(unix)]
+pub mod agent_host;
+pub mod agent_log;
 pub mod approvals;
 pub mod attachments;
 pub mod auto_review;

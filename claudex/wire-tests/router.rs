@@ -13,6 +13,9 @@ use tokio::{
 const DEADLINE: Duration = Duration::from_secs(15);
 /// Deployment settings of an enclosing facade session must not leak into the
 /// fixtures (for example, a real plugin sidecar).
+#[path = "agents.rs"]
+mod agents;
+
 const DEPLOYMENT_ENV: &[&str] = &[
     "CLAUDE_CODEX_HOME",
     "CLAUDE_CODEX_PLUGIN_EXECUTABLE",
@@ -5715,7 +5718,7 @@ async fn delegation_v0209_catalog_migrates_and_dedicated_acp_discovery_roundtrip
 
     let v0209_spec = claude_codex_server::delegation::previous_dynamic_specs()
         .into_iter()
-        .nth(1)
+        .nth(2)
         .expect("v0.20.9 catalog spec");
     let thread = desktop
         .thread(json!({

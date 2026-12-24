@@ -522,7 +522,12 @@ impl Router {
                 if self.agents.shared.is_rejected_agent_thread(id) {
                     return None;
                 }
-                let delegated = self.agents.registry.agents.contains_key(id);
+                let delegated = self
+                    .agents
+                    .registry
+                    .agents
+                    .get(id)
+                    .is_some_and(|agent| !agent.is_external());
                 if delegated && !include_delegated {
                     return None;
                 }
