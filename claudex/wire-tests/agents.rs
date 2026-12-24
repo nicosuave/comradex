@@ -858,6 +858,7 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
         .request("tasks/get", json!({"taskId":elsewhere}))
         .await;
     assert_eq!(foreign["error"]["code"], -32602, "{foreign}");
+    assert!(foreign.get("result").is_none(), "{foreign}");
     let mut local = daemon.session("session-a", "cli", &[]);
     let listed = result(&local.call("list_agents", json!({})).await);
     assert_eq!(listed["agents"], json!([]));
@@ -880,12 +881,36 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
     let hang = json!({"agent_id":"scout","message":"hang","project":"main"});
     let started = cloud.call("followup_task", hang).await;
     let hanging = started["result"]["taskId"].as_str().unwrap().to_owned();
+    // Even if its folder is gone, which must not affect anything else either.
+    let folder = daemon.root.path().join("project");
+    let moved = daemon.root.path().join("moved");
+    std::fs::rename(&folder, &moved).unwrap();
+    for method in ["server/discover", "tools/list", "ping"] {
+        let reply = cloud.request(method, json!({})).await;
+        assert!(reply["result"].is_object(), "{reply}");
+    }
+    let refused = cloud
+        .call("spawn_agent", within(spawn("late", "hello"), "main"))
+        .await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    let elsewhere = cloud
+        .call("spawn_agent", within(spawn("late", "hello"), "other"))
+        .await;
+    assert_eq!(elsewhere["result"]["resultType"], "task", "{elsewhere}");
     cloud
         .request("tasks/cancel", json!({"taskId":hanging}))
         .await;
     cloud.until(&hanging, "cancelled").await;
+    std::fs::rename(&moved, &folder).unwrap();
 
     // What the protocol and a browser may not do.
+    let declared = cloud.meta.clone();
+    cloud.meta["io.modelcontextprotocol/clientCapabilities"] = json!({});
+    let undeclared = cloud.post("tasks/get", json!({"taskId":task})).await;
+    assert_eq!(undeclared.status(), 400);
+    let undeclared: Value = undeclared.json().await.unwrap();
+    assert_eq!(undeclared["error"]["code"], -32021, "{undeclared}");
+    cloud.meta = declared;
     let odd = cloud.message("tools/list", json!({}));
     let odd = odd.header("Mcp-Method", "tools/call").send().await.unwrap();
     assert_eq!(odd.status(), 400);

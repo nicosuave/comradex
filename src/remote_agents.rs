@@ -48,6 +48,7 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const UNAVAILABLE: i64 = -32000;
 const HEADER_MISMATCH: i64 = -32020;
+const MISSING_CAPABILITY: i64 = -32021;
 const UNSUPPORTED_PROTOCOL: i64 = -32022;
 const MAX_MESSAGE: usize = 1024 * 1024;
 const MAX_FORM: usize = 32 * 1024;
@@ -323,7 +324,7 @@ impl Server {
             Err((code, text)) => return rpc_error(StatusCode::OK, &id, code, text),
         };
         let status = match answer["error"]["code"].as_i64() {
-            Some(UNSUPPORTED_PROTOCOL) => StatusCode::BAD_REQUEST,
+            Some(UNSUPPORTED_PROTOCOL | MISSING_CAPABILITY) => StatusCode::BAD_REQUEST,
             Some(METHOD_NOT_FOUND) if modern => StatusCode::NOT_FOUND,
             _ => StatusCode::OK,
         };
@@ -368,9 +369,17 @@ impl Server {
             let text = format!("Unknown project. Choose from: {}", self.names());
             return Err((INVALID_PARAMS, text));
         };
-        if !folder.is_dir() {
+        // Everything else works without the folder, such as stopping an agent.
+        let starts = method == "tools/call"
+            && matches!(
+                message["params"]["name"].as_str(),
+                Some("spawn_agent" | "followup_task")
+            );
+        if starts && !folder.is_dir() {
             let text = format!("The folder of project {project} is missing on this computer");
-            return Err((UNAVAILABLE, text));
+            return Ok(json!({"jsonrpc":"2.0","id":message["id"],"result":{
+                "resultType":"complete","isError":true,
+                "content":[{"type":"text","text":text}]}}));
         }
         let hello = Hello {
             cwd: folder.clone(),
@@ -394,7 +403,10 @@ impl Server {
                 };
                 (UNAVAILABLE, text.to_owned())
             })?;
-        let result = &mut answer["result"];
+        // Looking up a missing field by index would add it, as null.
+        let Some(result) = answer.get_mut("result") else {
+            return Ok(answer);
+        };
         if let Some(task) = result["taskId"].as_str() {
             result["taskId"] = json!(format!("{task}@{project}"));
         }
