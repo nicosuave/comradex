@@ -4,6 +4,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, bail};
@@ -33,6 +34,10 @@ pub const EXTERNAL_CLIENT: &str = "comradex_agents";
 /// Marks an answer that the host gave because nobody could be asked.
 pub const REFUSED: &str = "comradexRefused";
 pub const MAX_REFUSALS: usize = 20;
+/// Asks for the result of one turn, for the agent host. Not a tool.
+pub const TURN_RESULT: &str = "comradex/turnResult";
+/// How long the result of a turn is kept after it ends.
+pub const RESULT_RETENTION: Duration = Duration::from_secs(7 * 86_400);
 pub const MAX_DEPTH: u64 = 8;
 pub const MAX_RUNNING: usize = 10;
 
@@ -715,13 +720,47 @@ pub struct Agent {
     /// What the current turn was refused because nobody could be asked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refusals: Vec<String>,
+    /// When the current turn began and ended, in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// A short stable mark for a turn (FNV-1a), safe in file names and task IDs.
+pub fn turn_mark(turn: &str) -> String {
+    let hash = turn.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{hash:016x}")
 }
 
 impl Agent {
     pub fn begin_turn(&mut self, turn: &str) {
         if self.turn_id.as_deref() != Some(turn) {
-            self.refusals.clear();
+            self.clear_turn();
             self.turn_id = Some(turn.to_owned());
+            self.started_at = Some(unix_now());
+        }
+    }
+
+    /// Forget the turn that ended, before another one begins.
+    pub fn clear_turn(&mut self) {
+        self.turn_id = None;
+        self.refusals.clear();
+        self.started_at = None;
+        self.finished_at = None;
+    }
+
+    pub fn note_finished(&mut self) {
+        if !self.running() {
+            self.finished_at.get_or_insert_with(unix_now);
         }
     }
 
@@ -788,6 +827,12 @@ impl Agent {
         if !self.refusals.is_empty() {
             value["declined_requests"] = json!(self.refusals);
         }
+        if self.serves_external() {
+            // The agent host tells one task's result from the next by turn.
+            value["turn_id"] = json!(self.turn_id);
+            value["started_at"] = json!(self.started_at);
+            value["finished_at"] = json!(self.finished_at);
+        }
         if let Some(first) = pending.first() {
             value["pending_request"] = first.to_json();
             value["pending_requests"] =
@@ -831,6 +876,9 @@ impl Agent {
         thread["canAcceptDirectInput"] = json!(true);
     }
 }
+
+/// Holds one file per finished turn, beside the agents' own.
+const RESULTS: &str = "results";
 
 #[derive(Default)]
 pub struct Registry {
@@ -940,7 +988,66 @@ impl Registry {
         let Some(directory) = &self.directory else {
             return Ok(());
         };
-        let path = directory.join(agent.filename());
+        // First, so that no later turn replaces a result that was not kept.
+        if agent.serves_external()
+            && !agent.running()
+            && let Some(turn) = &agent.turn_id
+        {
+            let results = directory.join(RESULTS);
+            fs::create_dir_all(&results)?;
+            let path = Self::result_path(directory, &agent.id, &turn_mark(turn));
+            let new = !path.exists();
+            Self::write(&results, &path, &serde_json::to_vec(&agent.state())?)?;
+            if new {
+                Self::prune_results(&results);
+            }
+        }
+        Self::write(
+            directory,
+            &directory.join(agent.filename()),
+            &serde_json::to_vec(agent)?,
+        )
+    }
+
+    fn result_path(directory: &Path, agent: &str, mark: &str) -> PathBuf {
+        directory.join(RESULTS).join(format!("{agent}.{mark}.json"))
+    }
+
+    fn prune_results(results: &Path) {
+        for entry in fs::read_dir(results).into_iter().flatten().flatten() {
+            let expired = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| {
+                    modified
+                        .elapsed()
+                        .is_ok_and(|elapsed| elapsed > RESULT_RETENTION)
+                });
+            if expired {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// The state an agent ended a turn in, or is in now if that is its current
+    /// turn. `None` if it had no such turn or the result is no longer kept.
+    pub fn turn_state(&self, id: &str, mark: &str) -> Option<Value> {
+        let agent = self.agents.get(id)?;
+        if agent
+            .turn_id
+            .as_deref()
+            .is_some_and(|turn| turn_mark(turn) == mark)
+        {
+            return Some(agent.state());
+        }
+        if mark.len() != 16 || !mark.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let path = Self::result_path(self.directory.as_ref()?, id, mark);
+        serde_json::from_slice(&fs::read(path).ok()?).ok()
+    }
+
+    fn write(directory: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
         let temporary = directory.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
         let write = || -> Result<()> {
             use std::io::Write;
@@ -952,7 +1059,7 @@ impl Registry {
                 options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
             }
             let mut file = options.open(&temporary)?;
-            file.write_all(&serde_json::to_vec(agent)?)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
             fs::rename(&temporary, path)?;
             Ok(())
@@ -973,6 +1080,18 @@ impl Registry {
             && error.kind() != std::io::ErrorKind::NotFound
         {
             return Err(error.into());
+        }
+        if let Some(directory) = &self.directory {
+            let prefix = format!("{id}.");
+            for entry in fs::read_dir(directory.join(RESULTS))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
         }
         self.agents.remove(id);
         Ok(())
@@ -1340,5 +1459,53 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn a_turn_keeps_its_result_after_the_next_one_begins() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::open(dir.path().join("agents")).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut agent: Agent = serde_json::from_value(json!({"id":id,"parent":"external:s",
+            "root":"external:s","harness":"codex","name":"scout","depth":1,"thread":{},
+            "turn_id":null,"status":"running","report":null,"queued":[],
+            "spawn_parent_turn":"external","spawn_item":{},"owner_pid":1,"archived":false}))
+        .unwrap();
+        let finish = |agent: &mut Agent, turn: &str| {
+            agent.begin_turn(turn);
+            agent.status = "completed".into();
+            agent.report = Some(format!("report of {turn}"));
+            agent.note_finished();
+        };
+        finish(&mut agent, "one");
+        registry.save(&agent).unwrap();
+        finish(&mut agent, "two");
+        registry.save(&agent).unwrap();
+        registry.agents.insert(id.clone(), agent.clone());
+        let report = |registry: &Registry, turn: &str| {
+            let state = registry.turn_state(&id, &turn_mark(turn));
+            state.map(|state| state["report"].as_str().unwrap().to_owned())
+        };
+        assert_eq!(report(&registry, "one").unwrap(), "report of one");
+        assert_eq!(report(&registry, "two").unwrap(), "report of two");
+        assert_eq!(report(&registry, "three"), None);
+        assert_eq!(registry.turn_state(&id, "../../escape"), None);
+
+        // An old result goes when another is kept, and all go with the agent.
+        let results = dir.path().join("agents").join(RESULTS);
+        let old = results.join(format!("{id}.{}.json", turn_mark("one")));
+        let expired = SystemTime::now() - RESULT_RETENTION - Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(expired)
+            .unwrap();
+        finish(&mut agent, "three");
+        registry.save(&agent).unwrap();
+        assert!(!old.exists());
+        assert_eq!(report(&registry, "two").unwrap(), "report of two");
+        registry.remove(&id).unwrap();
+        assert_eq!(fs::read_dir(results).unwrap().count(), 0);
     }
 }

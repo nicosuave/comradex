@@ -9,6 +9,8 @@ pub mod control;
 pub mod install;
 pub mod memory;
 pub mod proxy;
+#[cfg(unix)]
+pub mod remote_agents;
 pub mod reset_credits;
 pub mod routing;
 pub mod service;
