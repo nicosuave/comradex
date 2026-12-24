@@ -1,9 +1,10 @@
-//! Which chat apps the owner let in. Tokens are kept only as hashes.
+//! Which chat apps the owner let in. Tokens and the owner key are kept only as
+//! hashes, because agents can read files that they may not change.
 use std::{
     fs::{self, OpenOptions},
-    io::{ErrorKind, Write},
+    io::ErrorKind,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -14,7 +15,6 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
 const DATABASE: &str = "remote-agents.sqlite3";
-const KEY: &str = "remote-agents-owner-key";
 pub(super) const ACCESS_SECONDS: i64 = 3600;
 const REFRESH_SECONDS: i64 = 30 * 86_400;
 const UNAPPROVED_SECONDS: i64 = 86_400;
@@ -22,8 +22,6 @@ const MAX_CLIENTS: i64 = 256;
 
 pub struct Store {
     connection: Mutex<Connection>,
-    key_path: PathBuf,
-    key: [u8; 32],
 }
 
 pub(super) struct ClientApp {
@@ -54,17 +52,14 @@ fn now() -> i64 {
 
 /// Create a file only this user can read, unless it exists. An existing one
 /// must be as private.
-fn private_file(path: &Path, content: &str) -> Result<()> {
+fn private_file(path: &Path) -> Result<()> {
     match OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)
     {
-        Ok(mut file) => {
-            file.write_all(content.as_bytes())?;
-            file.sync_all()?;
-        }
+        Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error).with_context(|| format!("create {}", path.display())),
     }
@@ -83,20 +78,16 @@ fn private_file(path: &Path, content: &str) -> Result<()> {
 impl Store {
     pub fn open(state: &Path) -> Result<Self> {
         fs::create_dir_all(state)?;
-        let key_path = state.join(KEY);
-        private_file(&key_path, &format!("{}\n", random_token()))?;
-        let key = fs::read_to_string(&key_path)?;
-        ensure!(
-            key.trim().len() >= 43,
-            "{} is damaged; delete it to get a new key",
-            key_path.display()
-        );
         let database = state.join(DATABASE);
-        private_file(&database, "")?;
+        private_file(&database)?;
         let connection = Connection::open(&database)?;
         crate::sqlite_store::configure(&connection, "full")?;
         connection.execute_batch(
-            "create table if not exists clients (
+            "create table if not exists owner (
+                 id integer primary key check (id = 1),
+                 key_hash blob not null
+             );
+             create table if not exists clients (
                  id text primary key,
                  name text not null,
                  redirects text not null,
@@ -118,8 +109,6 @@ impl Store {
         )?;
         Ok(Self {
             connection: Mutex::new(connection),
-            key: hash(key.trim()),
-            key_path,
         })
     }
 
@@ -129,13 +118,18 @@ impl Store {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn key_path(&self) -> &Path {
-        &self.key_path
+    pub fn has_key(&self) -> Result<bool> {
+        Ok(owner(&self.connection())?.is_some())
+    }
+
+    /// Replace the owner key. This is the only time that the new one is known.
+    pub fn new_key(&self) -> Result<String> {
+        replace_key(&self.connection())
     }
 
     /// Comparing hashes says nothing useful about the key through timing.
-    pub(super) fn is_owner(&self, key: &str) -> bool {
-        hash(key.trim()) == self.key
+    pub(super) fn is_owner(&self, key: &[u8; 32]) -> Result<bool> {
+        Ok(owner(&self.connection())?.as_ref() == Some(key))
     }
 
     pub(super) fn register(&self, name: &str, redirects: &[String]) -> Result<String> {
@@ -175,10 +169,14 @@ impl Store {
             .transpose()
     }
 
-    /// Let an approved client in.
-    pub(super) fn grant(&self, client: &str) -> Result<Tokens> {
+    /// Let in a client that was approved with this key, unless the key has been
+    /// replaced since.
+    pub(super) fn grant(&self, client: &str, key: &[u8; 32]) -> Result<Option<Tokens>> {
         let mut connection = self.connection();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if owner(&transaction)?.as_ref() != Some(key) {
+            return Ok(None);
+        }
         prune(&transaction)?;
         transaction.execute(
             "update clients set approved_at = coalesce(approved_at, ?1) where id = ?2",
@@ -190,7 +188,7 @@ impl Store {
         )?;
         let tokens = issue(&transaction, transaction.last_insert_rowid())?;
         transaction.commit()?;
-        Ok(tokens)
+        Ok(Some(tokens))
     }
 
     /// Replace a refresh token. Using one twice means that somebody else has a
@@ -243,8 +241,14 @@ impl Store {
         Ok(())
     }
 
-    pub fn revoke_all(&self) -> Result<usize> {
-        Ok(self.connection().execute("delete from grants", [])?)
+    /// End every login and replace the owner key, in case either was copied.
+    pub fn revoke_all(&self) -> Result<(usize, String)> {
+        let mut connection = self.connection();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ended = transaction.execute("delete from grants", [])?;
+        let key = replace_key(&transaction)?;
+        transaction.commit()?;
+        Ok((ended, key))
     }
 
     /// Names of the apps that are let in, as they gave them.
@@ -266,6 +270,21 @@ impl Store {
             .execute("update tokens set expires_at = expires_at - ?1", [seconds])
             .unwrap();
     }
+}
+
+fn owner(connection: &Connection) -> Result<Option<[u8; 32]>> {
+    Ok(connection
+        .query_row("select key_hash from owner", [], |row| row.get(0))
+        .optional()?)
+}
+
+fn replace_key(connection: &Connection) -> Result<String> {
+    let key = random_token();
+    connection.execute(
+        "insert or replace into owner (id, key_hash) values (1, ?1)",
+        params![hash(&key).as_slice()],
+    )?;
+    Ok(key)
 }
 
 fn issue(connection: &Connection, grant: i64) -> Result<Tokens> {
@@ -310,7 +329,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let client = store.register("Claude", &[]).unwrap();
-        let first = store.grant(&client).unwrap();
+        let key = hash(&store.new_key().unwrap());
+        let first = store.grant(&client, &key).unwrap().unwrap();
         assert!(store.allows(&first.access).unwrap());
         assert!(!store.allows(&first.refresh).unwrap());
         assert!(store.refresh("another", &first.refresh).unwrap().is_none());
@@ -336,7 +356,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let approved = store.register("Claude", &[]).unwrap();
-        store.grant(&approved).unwrap();
+        let key = hash(&store.new_key().unwrap());
+        store.grant(&approved, &key).unwrap().unwrap();
         for _ in 0..MAX_CLIENTS + 5 {
             store.register("stranger", &[]).unwrap();
         }
@@ -349,13 +370,35 @@ mod tests {
     }
 
     #[test]
-    fn the_owner_key_is_private_and_kept() {
+    fn the_owner_key_is_not_on_disk_and_replacing_it_voids_approvals() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        let key = fs::read_to_string(store.key_path()).unwrap();
-        assert!(store.is_owner(&key) && !store.is_owner(""));
-        assert!(Store::open(dir.path()).unwrap().is_owner(&key));
-        fs::set_permissions(store.key_path(), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!store.has_key().unwrap());
+        assert!(!store.is_owner(&hash("")).unwrap());
+        let key = store.new_key().unwrap();
+        for file in fs::read_dir(dir.path()).unwrap() {
+            let content = fs::read(file.unwrap().path()).unwrap();
+            assert!(
+                !content
+                    .windows(key.len())
+                    .any(|part| part == key.as_bytes())
+            );
+        }
+        let old = hash(&key);
+        assert!(Store::open(dir.path()).unwrap().is_owner(&old).unwrap());
+
+        let client = store.register("Claude", &[]).unwrap();
+        let tokens = store.grant(&client, &old).unwrap().unwrap();
+        // The command line does this while the service has the store open.
+        let (ended, new) = Store::open(dir.path()).unwrap().revoke_all().unwrap();
+        assert_eq!(ended, 1);
+        assert!(!store.allows(&tokens.access).unwrap());
+        assert!(!store.is_owner(&old).unwrap());
+        assert!(store.grant(&client, &old).unwrap().is_none());
+        assert!(store.grant(&client, &hash(&new)).unwrap().is_some());
+
+        let database = dir.path().join(DATABASE);
+        fs::set_permissions(database, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(Store::open(dir.path()).is_err());
     }
 }

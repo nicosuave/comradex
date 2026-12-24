@@ -39,12 +39,15 @@ struct Authorization {
     redirect: String,
     challenge: String,
     state: Option<String>,
+    /// Hash of the owner key it was approved with.
+    approved_with: Option<[u8; 32]>,
 }
 
 #[derive(Default)]
 struct Waiting {
     /// Approval pages that are open, by the ID in their form.
     approvals: HashMap<String, Authorization>,
+    /// Approvals that the app has not collected yet, by their code.
     codes: HashMap<String, Authorization>,
 }
 
@@ -237,7 +240,7 @@ impl OAuth {
                     return invalid("A parameter is repeated");
                 };
                 match path.as_str() {
-                    "/oauth/authorize" => self.decide(form),
+                    "/oauth/authorize" => self.decide(form).await,
                     "/oauth/token" => self.token(form).await,
                     _ => self.revoke(form).await,
                 }
@@ -340,6 +343,7 @@ impl OAuth {
             redirect,
             challenge,
             state: query.remove("state"),
+            approved_with: None,
         };
         let id = random_token();
         let page = self.page(StatusCode::OK, &authorization, &id, "");
@@ -372,7 +376,7 @@ div{{display:flex;gap:.5rem;margin-top:1rem}}button{{flex:1;height:2.25rem;borde
 <p class="muted">Access goes to <strong>{place}</strong><br><code>{redirect}</code></p>{problem}
 <form method="post" action="/oauth/authorize"><input type="hidden" name="request" value="{id}">
 <label for="key">Owner key</label><input id="key" name="key" type="password" required autofocus autocomplete="off">
-<p class="muted">Run <code>comradex remote-agents</code> to find it.</p>
+<p class="muted">If you do not have it, run <code>comradex remote-agents --new-key</code>.</p>
 <div><button name="decision" value="deny" formnovalidate>Deny</button><button class="main" name="decision" value="approve">Approve</button></div></form></main></body></html>"#,
             name = escape(&ask.client_name),
             access = self.access,
@@ -397,20 +401,27 @@ div{{display:flex;gap:.5rem;margin-top:1rem}}button{{flex:1;height:2.25rem;borde
         reply
     }
 
-    fn decide(&self, form: Form) -> Reply {
+    async fn decide(&self, form: Form) -> Reply {
         let id = form.get("request").map_or("", String::as_str);
         let approve = form.get("decision").map(String::as_str) == Some("approve");
+        let key = hash(form.get("key").map_or("", |key| key.trim()));
+        let owner = match self.stored(move |store| store.is_owner(&key)).await {
+            Ok(owner) => owner,
+            Err(error) => {
+                warn!(error = %format!("{error:#}"), "remote agents cannot check the owner key");
+                return plain(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Cannot check the owner key",
+                );
+            }
+        };
         let mut waiting = self.waiting();
         let Some(ask) = waiting.approvals.get(id).cloned() else {
             return invalid("This page has expired; connect the app again");
         };
         // Deny is the default for anything but a clear approval. The key is
         // too long to guess, so wrong ones need no limit.
-        if approve
-            && !self
-                .store
-                .is_owner(form.get("key").map_or("", String::as_str))
-        {
+        if approve && !owner {
             return self.page(
                 StatusCode::FORBIDDEN,
                 &ask,
@@ -431,7 +442,15 @@ div{{display:flex;gap:.5rem;margin-top:1rem}}button{{flex:1;height:2.25rem;borde
                 let code = random_token();
                 query.append_pair("code", &code);
                 let created = Instant::now();
-                waiting.codes.insert(code, Authorization { created, ..ask });
+                let approved_with = Some(key);
+                waiting.codes.insert(
+                    code,
+                    Authorization {
+                        created,
+                        approved_with,
+                        ..ask
+                    },
+                );
             } else {
                 query.append_pair("error", "access_denied");
             }
@@ -456,16 +475,14 @@ div{{display:flex;gap:.5rem;margin-top:1rem}}button{{flex:1;height:2.25rem;borde
             "authorization_code" => {
                 // One try per code, right or wrong.
                 let code = self.waiting().codes.remove(&field("code"));
-                let verified = code.is_some_and(|code| {
+                let verified = code.filter(|code| {
                     code.client == client
                         && code.redirect == field("redirect_uri")
                         && code.challenge == URL_SAFE_NO_PAD.encode(hash(&field("code_verifier")))
                 });
-                if verified {
-                    self.stored(move |store| store.grant(&client).map(Some))
-                        .await
-                } else {
-                    Ok(None)
+                match verified.and_then(|code| code.approved_with) {
+                    Some(key) => self.stored(move |store| store.grant(&client, &key)).await,
+                    None => Ok(None),
                 }
             }
             "refresh_token" => {

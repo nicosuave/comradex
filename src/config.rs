@@ -200,7 +200,7 @@ fn default_remote_sandbox() -> claude_codex_server::agent_host::Sandbox {
 
 #[cfg(unix)]
 fn default_remote_approvals() -> claude_codex_server::agent_host::Approvals {
-    claude_codex_server::agent_host::Approvals::Ask
+    claude_codex_server::agent_host::Approvals::Never
 }
 
 #[cfg(unix)]
@@ -216,6 +216,7 @@ pub struct RemoteAgentsConfig {
     /// The most agents may do. ACP agents need danger-full-access.
     #[serde(default = "default_remote_sandbox")]
     pub max_sandbox: claude_codex_server::agent_host::Sandbox,
+    /// With `ask`, whoever holds a login also answers what goes past the sandbox.
     #[serde(default = "default_remote_approvals")]
     pub approvals: claude_codex_server::agent_host::Approvals,
     /// Callbacks of other MCP clients that may ask to connect. Claude's own

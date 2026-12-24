@@ -65,7 +65,10 @@ enum CommandName {
     /// Show the remote agent server that cloud chats connect to, or disconnect them.
     #[cfg(unix)]
     RemoteAgents {
-        /// Disconnect every chat app. Each must be approved again to return.
+        /// Create or replace the owner key that approves a chat app, and print it.
+        #[arg(long, conflicts_with = "revoke_all")]
+        new_key: bool,
+        /// Disconnect every chat app, stop their agents and replace the owner key.
         #[arg(long)]
         revoke_all: bool,
     },
@@ -492,7 +495,10 @@ async fn relay_main() -> Result<()> {
             blocking,
         } => agents_mcp(&config_path, max_sandbox, approvals, blocking).await,
         #[cfg(unix)]
-        CommandName::RemoteAgents { revoke_all } => remote_agents(&config_path, revoke_all),
+        CommandName::RemoteAgents {
+            new_key,
+            revoke_all,
+        } => remote_agents(&config_path, new_key, revoke_all).await,
         #[cfg(unix)]
         CommandName::EnableModelPicker {
             ssh,
@@ -782,12 +788,30 @@ async fn agents_mcp(
 }
 
 #[cfg(unix)]
-fn remote_agents(config_path: &Path, revoke_all: bool) -> Result<()> {
-    use comradex::remote_agents::Store;
+async fn remote_agents(config_path: &Path, new_key: bool, revoke_all: bool) -> Result<()> {
+    use comradex::remote_agents::{self, Store};
     let config = load_config(config_path)?;
     let store = Store::open(&state_dir(&config))?;
     if revoke_all {
-        println!("Disconnected {} chat app(s)", store.revoke_all()?);
+        let (ended, key) = store.revoke_all()?;
+        println!("Disconnected {ended} chat app(s)");
+        show_key(&key);
+        let (Some(remote), Some(host)) =
+            (&config.proxy.remote_agents, &config.proxy.codex_app_server)
+        else {
+            bail!(
+                "Agents that chats started may still be running, because the configuration no longer has them; run `comradex service restart` to stop all agents"
+            )
+        };
+        let socket = claude_codex_server::agent_host::socket(&host.root);
+        let stopped = remote_agents::stop_agents(remote, &socket).await.context(
+            "Agents may still be running; run `comradex service restart` to stop all agents",
+        )?;
+        println!("Stopped {stopped} agent(s)");
+        return Ok(());
+    }
+    if new_key {
+        show_key(&store.new_key()?);
         return Ok(());
     }
     let remote = config
@@ -799,7 +823,14 @@ fn remote_agents(config_path: &Path, revoke_all: bool) -> Result<()> {
         comradex::remote_agents::origin(&remote.public_url)?
     );
     println!("forward it to: http://{}", remote.address);
-    println!("owner key: {}", store.key_path().display());
+    println!(
+        "owner key: {}",
+        if store.has_key()? {
+            "set; `comradex remote-agents --new-key` replaces it"
+        } else {
+            "not set; run `comradex remote-agents --new-key`"
+        }
+    );
     for (name, path) in &remote.projects {
         println!("project {name}: {}", path.display());
     }
@@ -807,6 +838,12 @@ fn remote_agents(config_path: &Path, revoke_all: bool) -> Result<()> {
         println!("connected: {name}");
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn show_key(key: &str) {
+    println!("New owner key: {key}");
+    println!("Keep it in a password manager. Comradex cannot show it again.");
 }
 
 fn load_config(path: &Path) -> Result<Config> {

@@ -75,33 +75,45 @@ a login. It is off unless you add this to `comradex.toml`:
 address = "127.0.0.1:8790"
 public_url = "https://agents.example.com"
 max_sandbox = "workspace-write"
-approvals = "ask"
+approvals = "never"
 
 [proxy.remote_agents.projects]
 website = "/Users/me/Code/website"
 ```
 
 `projects` names the folders that agents may be started in. `max_sandbox` and
-`approvals` work as in the plugin and default to the values above. ACP agents
-need `max_sandbox = "danger-full-access"`, which lets a connected chat run
-anything on this computer.
+`approvals` work as in the plugin and default to the values above.
 
-1. Run `comradex service restart`, which also stops running agents.
+- `workspace-write` limits what agents change, not what they read. A connected
+  chat can have an agent read any file that you can.
+- With `approvals = "ask"`, the chat answers when an agent needs to go beyond its
+  access. Anyone who got hold of a chat's login could then approve their own
+  requests, so treat it like `danger-full-access`.
+- ACP agents need `max_sandbox = "danger-full-access"`, which lets a connected
+  chat run anything on this computer, including changing who may connect.
+
+1. Run `comradex service restart`, which also stops running agents. Then run
+   `comradex remote-agents --new-key` in your own terminal, not through an agent,
+   and keep the owner key it prints in a password manager. Comradex stores only a
+   hash of it.
 2. Forward your public address to `http://127.0.0.1:8790`, at the root and
    not only for `/mcp`.
 3. In Claude, add a custom connector with the URL
    `https://agents.example.com/mcp` and no client ID.
-4. The connector opens an approval page. Enter the owner key from the file that
-   `comradex remote-agents` names. Approve only a connection you just started.
+4. The connector opens an approval page. Enter the owner key.
+   Approve only a connection you just started.
 
-Each piece of work is an MCP task there too. When an agent has a question, the
-chat shows it as a form. Cowork and scheduled runs cannot show one, and an app
-that cannot may stop the task instead; use `auto` or `never` for those.
+Each piece of work is an MCP task there too. With `ask`, the chat shows an
+agent's question as a form. Cowork and scheduled runs cannot show one, and an
+app that cannot may stop the task instead; use `auto` or `never` for those.
 
 All connected chats share each project's agents. Your local sessions have their
-own. `comradex remote-agents` lists the connected apps, and
-`comradex remote-agents --revoke-all` disconnects them; agents that are already
-running continue.
+own. `comradex remote-agents` lists the connected apps.
+
+If a login or the owner key may have leaked, run
+`comradex remote-agents --revoke-all`. It disconnects every app, stops the agents
+they started and replaces the owner key. If you changed `projects` since the
+service started, run `comradex service restart` too.
 
 Only Claude and apps on the computer you approve from may ask to connect. To let
 another app ask, add its callback URL to `allowed_redirects`.

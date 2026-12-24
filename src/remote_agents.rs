@@ -6,7 +6,9 @@
 //! its own short connection to the host, and agents and their questions live in
 //! the host between requests.
 use std::{
+    collections::BTreeSet,
     convert::Infallible,
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -381,17 +383,7 @@ impl Server {
                 "resultType":"complete","isError":true,
                 "content":[{"type":"text","text":text}]}}));
         }
-        let hello = Hello {
-            cwd: folder.clone(),
-            // One owner, so every connected chat shares the project's agents,
-            // and they survive signing in again.
-            session: Some(format!("remote-{project}")),
-            sandbox: self.config.max_sandbox,
-            approvals: self.config.approvals,
-            blocking: false,
-            // Each request says whether its client can show a question.
-            can_ask: true,
-        };
+        let hello = hello(&self.config, &project, folder);
         let mut answer = exchange(&self.socket, &hello, &message)
             .await
             .map_err(|error| {
@@ -441,6 +433,81 @@ impl Server {
             None => schema["required"] = json!(["project"]),
         }
     }
+}
+
+/// The session that owns a project's agents: one for every connected chat, so
+/// that they share the agents and keep them after signing in again.
+fn hello(config: &RemoteAgentsConfig, project: &str, folder: &Path) -> Hello {
+    Hello {
+        cwd: folder.to_owned(),
+        session: Some(format!("remote-{project}")),
+        sandbox: config.max_sandbox,
+        approvals: config.approvals,
+        blocking: false,
+        // Each request says whether its client can show a question.
+        can_ask: true,
+    }
+}
+
+/// Stop the work of every agent that chats started. Returns how many there were.
+pub async fn stop_agents(config: &RemoteAgentsConfig, socket: &Path) -> Result<usize> {
+    // A service that is not running has no running agents.
+    if let Err(error) = UnixStream::connect(socket).await
+        && matches!(
+            error.kind(),
+            ErrorKind::NotFound | ErrorKind::ConnectionRefused
+        )
+    {
+        return Ok(0);
+    }
+    tokio::time::timeout(READ_TIMEOUT, async {
+        let mut stopped = BTreeSet::new();
+        // A request let in just before could still be starting an agent, so
+        // look until there was nothing to stop, and at least twice.
+        for round in 0.. {
+            let mut idle = true;
+            for (project, folder) in &config.projects {
+                let hello = hello(config, project, folder);
+                let call = async |name: &str, arguments: Value| {
+                    let message = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                        "params":{"name":name,"arguments":arguments}});
+                    let answer = exchange(socket, &hello, &message).await?;
+                    let result = &answer["result"];
+                    let text = result["content"][0]["text"].as_str().unwrap_or("");
+                    ensure!(
+                        result.is_object() && result["isError"] != true,
+                        "{name} in project {project} failed: {}",
+                        if text.is_empty() {
+                            answer.to_string()
+                        } else {
+                            text.to_owned()
+                        }
+                    );
+                    serde_json::from_str::<Value>(text).context("read the agent host's answer")
+                };
+                let listed = call("list_agents", json!({})).await?;
+                for agent in listed["agents"].as_array().into_iter().flatten() {
+                    if !matches!(
+                        agent["status"].as_str(),
+                        Some("starting" | "running" | "interrupting")
+                    ) {
+                        continue;
+                    }
+                    idle = false;
+                    let id = agent["agent_id"].as_str().context("an agent has no ID")?;
+                    call("interrupt_agent", json!({"agent_id":id})).await?;
+                    stopped.insert(id.to_owned());
+                }
+            }
+            if idle && round > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        Ok(stopped.len())
+    })
+    .await
+    .context("some agents did not stop in time")?
 }
 
 /// Send one request to the agent host and wait for its answer.

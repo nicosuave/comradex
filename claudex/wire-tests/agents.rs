@@ -789,6 +789,7 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
         std::fs::create_dir(&other).unwrap();
         format!(
             "[proxy.remote_agents]\naddress = \"{address}\"\npublic_url = \"{url}\"\n\
+             approvals = \"ask\"\n\
              [proxy.remote_agents.projects]\nmain = {}\nother = {}\n",
             json!(path.join("project")),
             json!(other)
@@ -805,9 +806,26 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
         .expect("remote agents should listen");
     };
     ready().await;
-    let key = daemon.root.path().join("state/remote-agents-owner-key");
-    let key = std::fs::read_to_string(key).unwrap();
-    let mut cloud = Remote::connect(&url, key.trim()).await;
+    let config = daemon.root.path().join("comradex.toml");
+    let command = async |option: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_comradex"))
+            .arg("--config")
+            .arg(&config)
+            .args(["remote-agents", option])
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let new_key = |output: &str| {
+        let line = output
+            .lines()
+            .find_map(|line| line.strip_prefix("New owner key: "));
+        line.unwrap().to_owned()
+    };
+    let key = new_key(&command("--new-key").await);
+    let mut cloud = Remote::connect(&url, &key).await;
 
     let found = cloud.request("server/discover", json!({})).await;
     assert!(found["result"]["capabilities"]["extensions"][TASKS].is_object());
@@ -937,13 +955,21 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
     let kept = cloud.until(&hanging, "cancelled").await;
     assert_eq!(kept["taskId"], hanging);
 
-    let revoked = Command::new(env!("CARGO_BIN_EXE_comradex"))
-        .arg("--config")
-        .arg(daemon.root.path().join("comradex.toml"))
-        .args(["remote-agents", "--revoke-all"])
-        .output()
-        .await
-        .unwrap();
-    assert!(revoked.status.success(), "{revoked:?}");
+    // Revoking stops what the chats left running, but not a local session's agent.
+    let started = cloud
+        .call("spawn_agent", within(spawn("left", "hang"), "main"))
+        .await;
+    assert_eq!(started["result"]["resultType"], "task", "{started}");
+    let hanging = started["result"]["taskId"].as_str().unwrap().to_owned();
+    let mut local = daemon.session("session-b", "cli", &[]);
+    let kept = local.task("spawn_agent", spawn("local", "hang")).await;
+    let revoked = command("--revoke-all").await;
+    assert!(revoked.contains("Disconnected 1 "), "{revoked}");
+    assert!(revoked.contains("Stopped 1 "), "{revoked}");
     assert_eq!(cloud.post("tools/list", json!({})).await.status(), 401);
+    let state = local.request("tasks/get", json!({"taskId":kept})).await;
+    assert_eq!(state["result"]["status"], "working", "{state}");
+    assert_ne!(new_key(&revoked), key);
+    let cloud = Remote::connect(&url, &new_key(&revoked)).await;
+    cloud.until(&hanging, "cancelled").await;
 }
