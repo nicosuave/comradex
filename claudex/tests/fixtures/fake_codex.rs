@@ -191,7 +191,9 @@ fn emit(value: Value) {
     if let Err(error) = writeln!(out, "{value}").and_then(|()| out.flush())
         && !matches!(
             error.kind(),
-            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::NotConnected
         )
     {
         panic!("write fake codex stdout: {error}");
