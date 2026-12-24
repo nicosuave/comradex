@@ -126,5 +126,6 @@ The model cannot answer these questions itself.
 
 - A session sees only its own agents. Cloud chats share theirs.
 - At most 10 agents run at once in one session, or in one project from cloud chats.
+- The result of finished work is kept for a week.
 - Restarting the Comradex service stops running agents. Their chats and edits
   remain, and a follow-up continues them.

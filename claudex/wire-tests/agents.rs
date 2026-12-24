@@ -259,6 +259,21 @@ async fn outside_sessions_run_agents_as_tasks() {
         message.contains("scout") && message.contains("printf fixture"),
         "{message}"
     );
+    // A poll that does not declare tasks is refused and leaves the question.
+    let declared = claude.meta.clone();
+    for capabilities in [json!({}), json!({"elicitation":{"form":{}}})] {
+        claude.meta["io.modelcontextprotocol/clientCapabilities"] = capabilities;
+        for method in ["tasks/get", "tasks/update", "tasks/cancel"] {
+            let refused = claude.request(method, json!({"taskId":second})).await;
+            assert_eq!(refused["error"]["code"], -32021, "{refused}");
+            let required = &refused["error"]["data"]["requiredCapabilities"];
+            assert!(required["extensions"][TASKS].is_object(), "{refused}");
+        }
+    }
+    claude.meta = declared;
+    let still = claude.until(&second, "input_required").await;
+    assert_eq!(still["inputRequests"], waiting["inputRequests"]);
+    assert_eq!(still["ttlMs"], Value::Null);
     let answer = json!({"taskId":second,"inputResponses":{key.as_str():{
         "action":"accept","content":{"decision":"Allow once"}}}});
     claude.request("tasks/update", answer).await;
@@ -374,7 +389,16 @@ async fn outside_sessions_run_agents_as_tasks() {
     let waited = result(&other.call("wait_agent", json!({"agent_id":"plain"})).await);
     assert_eq!(waited["report"], "Codex: hello", "{waited}");
 
+    // An agent that fails still gives its task a result.
+    let task = claude
+        .task("spawn_agent", spawn("unlucky", "provider error"))
+        .await;
+    let done = claude.until(&task, "completed").await;
+    assert_eq!(done["result"]["isError"], true, "{done}");
+    assert!(text(&done["result"]).contains("provider refused"), "{done}");
+
     // The open connection survives a daemon restart, and so does the task ID.
+    let kept = claude.until(&second, "completed").await;
     let sixth = claude.task("followup_task", hang).await;
     daemon.restart().await;
     let deadline = tokio::time::Instant::now() + DEADLINE;
@@ -388,9 +412,39 @@ async fn outside_sessions_run_agents_as_tasks() {
         assert!(tokio::time::Instant::now() < deadline, "{reply}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // Its report is no longer this older task's, so it is not passed off as one.
-    let stale = claude.request("tasks/get", json!({"taskId":second})).await;
-    assert_eq!(stale["result"]["status"], "failed", "{stale}");
+    // The agent has done other work since, but each task keeps its own result.
+    let older = claude.until(&second, "completed").await;
+    assert_eq!(text(&older["result"]), "Native Codex approved");
+    assert_eq!(older, kept);
+    assert!(older["ttlMs"].as_u64().unwrap() >= 7 * 86_400_000);
+    let unlucky = claude.until(&task, "completed").await;
+    assert_eq!(unlucky["result"]["isError"], true, "{unlucky}");
+}
+
+#[tokio::test]
+async fn a_message_that_crosses_with_the_result_starts_no_second_task() {
+    let daemon = Daemon::start().await;
+    let mut claude = daemon.session("session-a", "cli", &[]);
+    let task = claude.task("spawn_agent", spawn("scout", "hang")).await;
+    // Codex finishes the turn before it acknowledges this message.
+    let steer = json!({"agent_id":"scout","message":"acknowledge late"});
+    let steered = claude.call("followup_task", steer).await;
+    assert_eq!(steered["resultType"], "complete", "{steered}");
+    let done = claude.until(&task, "completed").await;
+    assert_eq!(text(&done["result"]), "Codex steered: acknowledge late");
+}
+
+#[tokio::test]
+async fn a_session_without_an_id_keeps_its_agents_across_a_restart() {
+    let mut daemon = Daemon::start().await;
+    let mut claude = daemon.session("", "cli", &[]);
+    let task = claude.task("spawn_agent", spawn("scout", "hello")).await;
+    claude.until(&task, "completed").await;
+    daemon.restart().await;
+    let done = claude.until(&task, "completed").await;
+    assert_eq!(text(&done["result"]), "Codex: hello");
+    let listed = result(&claude.call("list_agents", json!({})).await);
+    assert_eq!(listed["agents"][0]["name"], "scout", "{listed}");
 }
 
 #[tokio::test]

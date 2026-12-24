@@ -773,7 +773,7 @@ async fn agents_mcp(
         blocking,
         can_ask,
     };
-    if let Err(error) = agent_host::relay(&agent_host::socket(&host.root), &hello).await {
+    if let Err(error) = agent_host::relay(&agent_host::socket(&host.root), hello).await {
         eprintln!("Error: {error:#}");
         // A pending read of stdin would otherwise keep this process alive.
         std::process::exit(1);

@@ -40,6 +40,7 @@ use crate::{
 const PROTOCOL: &str = "2026-07-28";
 const TASKS: &str = "io.modelcontextprotocol/tasks";
 const UNSUPPORTED_PROTOCOL: i64 = -32022;
+const MISSING_CAPABILITY: i64 = -32021;
 const INVALID_PARAMS: i64 = -32602;
 const METHOD_NOT_FOUND: i64 = -32601;
 const UNAVAILABLE: i64 = -32000;
@@ -50,6 +51,7 @@ const MAX_CLIENTS: usize = 256;
 const MAX_QUESTIONS: usize = 16;
 const CANNOT_ASK: &str = "this app cannot show the question";
 const POLL_INTERVAL_MS: u64 = 2_000;
+/// How long a finished task stays in memory. Its result is kept on disk.
 const FINISHED_RETENTION: Duration = Duration::from_secs(6 * 3600);
 /// How long a request may wait for its agent's task to be registered.
 const REQUEST_GRACE: Duration = Duration::from_secs(5);
@@ -164,6 +166,8 @@ struct Task {
     status: Status,
     message: String,
     text: String,
+    /// The agent ran and failed, which is a result and not a failed request.
+    is_error: bool,
     created: SystemTime,
     updated: SystemTime,
     finished: Option<Instant>,
@@ -263,19 +267,19 @@ fn task_id(agent: &Value) -> String {
     format!("{name}.{id}.{}", turn_mark(agent))
 }
 
-/// A short stable mark for the agent's current turn (FNV-1a).
 fn turn_mark(agent: &Value) -> String {
-    let turn = agent["turn_id"].as_str().unwrap_or("");
-    let hash = turn.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    });
-    format!("{hash:016x}")
+    delegation::turn_mark(agent["turn_id"].as_str().unwrap_or(""))
 }
 
-fn task_agent(task: &str) -> Option<&str> {
+/// The agent and the turn mark in a task ID.
+fn task_turn(task: &str) -> Option<(&str, &str)> {
     let mut parts = task.split('.');
-    let (_, agent, _) = (parts.next()?, parts.next()?, parts.next()?);
-    parts.next().is_none().then_some(agent)
+    let (_, agent, turn) = (parts.next()?, parts.next()?, parts.next()?);
+    parts.next().is_none().then_some((agent, turn))
+}
+
+fn unix_time(seconds: &Value) -> Option<SystemTime> {
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds.as_u64()?))
 }
 
 /// `folders` starts with the working folder; agents may write in all of them.
@@ -378,9 +382,14 @@ impl Task {
             Status::Failed => "failed",
             Status::Cancelled => "cancelled",
         };
+        // The limit counts from creation, so it is known once the work ends.
+        let ttl = self.finished.map(|_| {
+            let ran = self.updated.duration_since(self.created);
+            (ran.unwrap_or_default() + delegation::RESULT_RETENTION).as_millis() as u64
+        });
         let mut view = json!({"taskId":id,"status":status,"statusMessage":self.message,
             "createdAt":now_rfc3339(self.created),"lastUpdatedAt":now_rfc3339(self.updated),
-            "ttlMs":null,"pollIntervalMs":POLL_INTERVAL_MS});
+            "ttlMs":ttl,"pollIntervalMs":POLL_INTERVAL_MS});
         match self.status {
             Status::Working if !self.questions.is_empty() => {
                 let requests: Map<String, Value> = self
@@ -395,7 +404,7 @@ impl Task {
                     .collect();
                 view["inputRequests"] = json!(requests);
             }
-            Status::Completed => view["result"] = tool_text(&self.text, false),
+            Status::Completed => view["result"] = tool_text(&self.text, self.is_error),
             Status::Failed => {
                 view["error"] = json!({"code":UNAVAILABLE,"message":self.text});
             }
@@ -551,25 +560,19 @@ impl State {
         self.respond(request, request.answer(response));
     }
 
-    fn record(
-        &mut self,
-        caller: &Caller,
-        id: &str,
-        agent: &str,
-        can_ask: bool,
-        finished: Option<&Value>,
-    ) -> bool {
-        let now = SystemTime::now();
+    fn record(&mut self, caller: &Caller, id: &str, agent: &Value, can_ask: bool) {
+        let created = unix_time(&agent["started_at"]).unwrap_or_else(SystemTime::now);
         self.tasks.insert(
             id.to_owned(),
             Task {
                 session: caller.session.clone(),
-                agent: agent.to_owned(),
+                agent: agent["agent_id"].as_str().unwrap_or("").to_owned(),
                 status: Status::Working,
                 message: "Working".into(),
                 text: String::new(),
-                created: now,
-                updated: now,
+                is_error: false,
+                created,
+                updated: created,
                 finished: None,
                 can_ask,
                 questions: BTreeMap::new(),
@@ -579,10 +582,17 @@ impl State {
                 joined: 0,
             },
         );
-        if let Some(finished) = finished {
-            self.settle(id, finished);
+        if !is_running(agent) {
+            self.settle(id, agent);
         }
-        true
+    }
+
+    /// Fail a task whose outcome the host cannot learn.
+    fn lose(&mut self, id: &str, why: String) {
+        self.drop_questions(id, "Comradex lost its agent", |_| true);
+        if let Some(task) = self.tasks.get_mut(id) {
+            task.finish(Status::Failed, "Failed".into(), why);
+        }
     }
 
     /// Record the outcome of a finished agent on its task.
@@ -656,8 +666,16 @@ impl State {
                 } else {
                     report
                 };
-                task.finish(Status::Failed, "Failed".into(), format!("{report}{note}"));
+                task.is_error = true;
+                task.finish(
+                    Status::Completed,
+                    "The agent failed".into(),
+                    format!("{report}{note}"),
+                );
             }
+        }
+        if let Some(finished) = unix_time(&agent["finished_at"]) {
+            task.updated = finished.max(task.created);
         }
     }
 }
@@ -920,11 +938,16 @@ impl Host {
         serde_json::from_str(text).map_err(|error| error.to_string())
     }
 
-    /// Track an agent's current work. Returns false if a task already does.
+    /// Track an agent's current work. Returns false if a task already does, or
+    /// did until just now: the agent can finish before a message to it is
+    /// acknowledged.
     fn track(self: &Arc<Self>, caller: &Caller, id: String, agent: &Value, can_ask: bool) -> bool {
         let agent_id = agent["agent_id"].as_str().unwrap_or("").to_owned();
         {
             let mut state = self.state();
+            if state.tasks.get(&id).is_some_and(|task| !task.open()) {
+                return false;
+            }
             let open = state
                 .tasks
                 .iter_mut()
@@ -937,9 +960,8 @@ impl Host {
                 state.adopt(&open, can_ask);
                 return false;
             }
-            let finished = (!is_running(agent)).then_some(agent);
-            state.record(caller, &id, &agent_id, can_ask, finished);
-            if finished.is_some() {
+            state.record(caller, &id, agent, can_ask);
+            if !is_running(agent) {
                 return true;
             }
             state.reroute();
@@ -988,8 +1010,7 @@ impl Host {
                 Err(error) => {
                     failures += 1;
                     if failures >= 5 {
-                        let failed = json!({"agent_id":agent,"status":"errored","report":error});
-                        self.state().settle(&id, &failed);
+                        self.state().lose(&id, error);
                         return;
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -998,27 +1019,37 @@ impl Host {
         }
     }
 
-    /// A task from before the daemon restarted is found through its agent.
-    async fn find_task(self: &Arc<Self>, caller: &Caller, id: &str, can_ask: bool) -> bool {
+    /// A task that is not in memory, such as one from before the daemon
+    /// restarted, is found through its agent's turn.
+    async fn find_task(
+        self: &Arc<Self>,
+        caller: &Caller,
+        id: &str,
+        can_ask: bool,
+    ) -> Result<bool, String> {
         if let Some(task) = self.state().tasks.get(id) {
-            return task.session == caller.session;
+            return Ok(task.session == caller.session);
         }
-        let Some(agent) = task_agent(id) else {
-            return false;
+        let Some((agent, turn)) = task_turn(id) else {
+            return Ok(false);
         };
-        let arguments = json!({"agent_id":agent,"timeout_ms":0});
-        let Ok(state) = self.call(caller, "wait_agent", arguments).await else {
-            return false;
-        };
-        if !id.ends_with(&turn_mark(&state)) {
-            // The agent has done other work since, so its report is not this
-            // task's. Say so instead of returning the wrong one.
-            let gone = json!({"agent_id":agent,"status":"errored","report":
-                "This task's result is no longer kept. Use read_agent to see what the agent did."});
-            return self.state().record(caller, id, agent, can_ask, Some(&gone));
+        let arguments = json!({"agent_id":agent,"turn":turn});
+        let state = self
+            .call(caller, delegation::TURN_RESULT, arguments)
+            .await?;
+        if state.is_null() {
+            return Ok(false);
         }
-        self.track(caller, id.into(), &state, can_ask);
-        self.state().tasks.contains_key(id)
+        if is_running(&state) {
+            self.track(caller, id.into(), &state, can_ask);
+        } else {
+            // The agent may be doing other work by now, which has its own task.
+            let mut host = self.state();
+            if !host.tasks.contains_key(id) {
+                host.record(caller, id, &state, can_ask);
+            }
+        }
+        Ok(self.state().tasks.contains_key(id))
     }
 
     /// Stop a task's agent. This finishes before the client is answered, so it
@@ -1110,10 +1141,11 @@ impl Host {
             .context("Agent session sent nothing")?
             .context("Agent session closed")??;
         let mut hello: Hello = serde_json::from_str(&hello).context("Read agent session")?;
-        hello.cwd = hello
-            .cwd
-            .canonicalize()
-            .with_context(|| format!("Open {}", hello.cwd.display()))?;
+        // Agents can still be listed, read and stopped once it is gone. Starting
+        // work checks it again.
+        if let Ok(cwd) = hello.cwd.canonicalize() {
+            hello.cwd = cwd;
+        }
         let (out, mut messages) = mpsc::channel::<Value>(256);
         let writer = tokio::spawn(async move {
             while let Some(message) = messages.recv().await {
@@ -1203,9 +1235,6 @@ struct Mode {
     modern: bool,
     tasks: bool,
     can_ask: bool,
-    /// Whether the request settles `can_ask`; one may leave its capabilities
-    /// out.
-    known: bool,
 }
 
 type Answer = Result<Value, (i64, String)>;
@@ -1251,6 +1280,9 @@ impl Client {
                         error["data"] = json!({"supported":[PROTOCOL],
                             "requested":params["_meta"]["io.modelcontextprotocol/protocolVersion"]});
                     }
+                    if code == MISSING_CAPABILITY {
+                        error["data"] = json!({"requiredCapabilities":{"extensions":{TASKS:{}}}});
+                    }
                     json!({"jsonrpc":"2.0","id":id,"error":error})
                 }
             };
@@ -1271,7 +1303,6 @@ impl Client {
             modern,
             tasks: !self.hello.blocking && capabilities["extensions"][TASKS].is_object(),
             can_ask: self.hello.can_ask && elicits,
-            known: !self.hello.can_ask || !modern || capabilities.is_object(),
         }
     }
 
@@ -1390,13 +1421,24 @@ impl Client {
     }
 
     async fn task_request(&self, method: &str, params: &Value, mode: Mode) -> Answer {
+        if self.hello.blocking {
+            return Err((METHOD_NOT_FOUND, "Method not found".into()));
+        }
+        // Before anything else: what the request leaves out must not change
+        // the task, such as by declining its question.
+        if !mode.tasks {
+            let text = "Declare the tasks extension to use tasks";
+            return Err((MISSING_CAPABILITY, text.into()));
+        }
         let caller = self
             .caller(params, mode.modern)
             .await
             .map_err(|error| (INVALID_PARAMS, error))?;
         let id = params["taskId"].as_str().unwrap_or("");
-        if !self.host.find_task(&caller, id, mode.can_ask).await {
-            return Err((INVALID_PARAMS, "Unknown task".into()));
+        match self.host.find_task(&caller, id, mode.can_ask).await {
+            Ok(true) => {}
+            Ok(false) => return Err((INVALID_PARAMS, "Unknown task".into())),
+            Err(error) => return Err((UNAVAILABLE, error)),
         }
         if method == "tasks/cancel" {
             self.host.cancel_task(&caller, id).await;
@@ -1405,9 +1447,7 @@ impl Client {
         // Under one lock with the answer below, so that a client that cannot
         // ask is never told that its task waits for an answer.
         let mut state = self.host.state();
-        if mode.known {
-            state.adopt(id, mode.can_ask);
-        }
+        state.adopt(id, mode.can_ask);
         Ok(match method {
             "tasks/update" => {
                 for (key, response) in params["inputResponses"].as_object().into_iter().flatten() {
@@ -1457,12 +1497,17 @@ impl Client {
         }
         let id = task_id(&result);
         if !self.host.track(&caller, id.clone(), &result, mode.can_ask) {
-            return tool_text(
+            let finished = |task: &Task| !task.open();
+            let text = if self.host.state().tasks.get(&id).is_some_and(finished) {
+                format!(
+                    "Agent \"{agent_name}\" finished its task while this message was on its way. Read that task's result before deciding whether to send it again."
+                )
+            } else {
                 format!(
                     "Delivered to agent \"{agent_name}\", which is already working. Its running task will report the result."
-                ),
-                false,
-            );
+                )
+            };
+            return tool_text(text, false);
         }
         if mode.tasks {
             let mut task = self
@@ -1504,7 +1549,10 @@ impl Client {
                     return tool_text("The agent's task is gone", true);
                 };
                 if !task.open() {
-                    return tool_text(&task.text, task.status != Status::Completed);
+                    return tool_text(
+                        &task.text,
+                        task.is_error || task.status != Status::Completed,
+                    );
                 }
                 let mut changed = Box::pin(task.changed.clone().notified_owned());
                 // Register before releasing the lock so no change is missed.
@@ -1606,8 +1654,13 @@ pub(crate) async fn serve(listener: UnixListener, config: Config, shutdown: Canc
 }
 
 /// Connect a client's stdio to the host, reconnecting if the daemon restarts.
-pub async fn relay(socket: &Path, hello: &Hello) -> Result<()> {
-    let hello = serde_json::to_string(hello)?;
+pub async fn relay(socket: &Path, mut hello: Hello) -> Result<()> {
+    // Chosen here, so that a session without an ID of its own keeps its agents
+    // when the daemon restarts.
+    hello
+        .session
+        .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+    let hello = serde_json::to_string(&hello)?;
     let (lines, mut input) = mpsc::channel::<String>(64);
     tokio::spawn(async move {
         let mut stdin = BufReader::new(tokio::io::stdin()).lines();
@@ -1804,10 +1857,11 @@ mod tests {
         let done = |agent: &str| json!({"agent_id":agent,"status":"completed","report":"ok"});
 
         // Only the agent above has a task at first, then the asker has one too.
-        state.record(&caller, "lead-task", "lead", true, None);
+        let running = |agent: &str| json!({"agent_id":agent,"status":"running"});
+        state.record(&caller, "lead-task", &running("lead"), true);
         state.route(ask(1));
         assert_eq!(state.tasks["lead-task"].questions.len(), 1);
-        state.record(&caller, "nested-task", "nested", true, None);
+        state.record(&caller, "nested-task", &running("nested"), true);
         state.route(ask(2));
         assert_eq!(state.tasks["nested-task"].questions.len(), 1);
         state.settle("lead-task", &done("lead"));
@@ -1817,7 +1871,7 @@ mod tests {
 
         // With no task left to ask in, the refusal belongs to the asker's turn
         // and to the task that was to ask.
-        state.record(&caller, "later-task", "lead", true, None);
+        state.record(&caller, "later-task", &running("lead"), true);
         state.tasks.remove("nested-task");
         state.route(ask(3));
         state.settle("later-task", &done("lead"));
@@ -1848,10 +1902,13 @@ mod tests {
         let id = task_id(&agent);
         assert!(id.starts_with("fix-the--ber-bug."), "{id}");
         assert!(id.is_ascii() && !id.contains(' ') && id.len() <= 128);
-        assert_eq!(task_agent(&id), Some("019a-thread"));
+        assert_eq!(
+            task_turn(&id),
+            Some(("019a-thread", turn_mark(&agent).as_str()))
+        );
         assert!(id.ends_with(&turn_mark(&agent)));
         assert!(!id.ends_with(&turn_mark(&json!({"turn_id":"t2"}))));
-        assert_eq!(task_agent("something-else"), None);
+        assert_eq!(task_turn("something-else"), None);
     }
 
     #[test]

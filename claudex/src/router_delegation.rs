@@ -442,6 +442,17 @@ impl Router {
             self.agent_reply(reply, Err("Invalid external delegation identity".into()));
             return;
         }
+        if call.name == delegation::TURN_RESULT {
+            let registry = &self.agents.registry;
+            let id = arguments["agent_id"].as_str().unwrap_or("");
+            let mark = arguments["turn"].as_str().unwrap_or("");
+            let state = registry
+                .target(&call.parent, id)
+                .ok()
+                .and_then(|_| registry.turn_state(id, mark));
+            self.agent_reply(reply, Ok(json!(state)));
+            return;
+        }
         // Outside sessions address agents by name, so a name means one agent.
         if call.name == "spawn_agent" {
             let Some(name) = arguments["name"].as_str() else {
@@ -698,10 +709,6 @@ impl Router {
             && let Some(activity) = self.agents.logs.get(&agent.id).and_then(AgentLog::activity)
         {
             state["activity"] = json!(activity);
-        }
-        if agent.serves_external() {
-            // The agent host tells one task's result from the next by turn.
-            state["turn_id"] = json!(agent.turn_id);
         }
         state
     }
@@ -1965,8 +1972,7 @@ impl Router {
                 messages.push(pending.arguments["message"].as_str().unwrap().to_owned());
                 agent.status = "starting".into();
                 agent.report = None;
-                agent.turn_id = None;
-                agent.refusals.clear();
+                agent.clear_turn();
                 agent.owner_pid = self.owner_pid;
                 sync_spawn_item_state(agent);
                 let updated = agent.clone();
@@ -2020,7 +2026,7 @@ impl Router {
                             if let Some(agent) = self.agents.registry.agents.get_mut(&child) {
                                 match turn["id"].as_str() {
                                     Some(turn) => agent.begin_turn(turn),
-                                    None => agent.turn_id = None,
+                                    None => agent.clear_turn(),
                                 }
                             }
                             self.interrupt_agent_native(&child);
@@ -2204,6 +2210,8 @@ impl Router {
             spawn_accepted: false,
             worktree,
             refusals: vec![],
+            started_at: None,
+            finished_at: None,
         };
         let mut message = json!({"method":"thread/start","params":params});
         let scope = match self.prepare_agent_tools(spawn.target, &mut message) {
@@ -2461,6 +2469,7 @@ impl Router {
         agent.status = status.into();
         agent.report = report;
         agent.check_acp_report();
+        agent.note_finished();
         if !agent.running() {
             agent.thread["status"] = json!({"type":"idle"});
         }
@@ -4192,6 +4201,8 @@ mod tests {
                 spawn_accepted: true,
                 worktree: None,
                 refusals: vec![],
+                started_at: None,
+                finished_at: None,
             };
             router.agents.registry.save(&agent).unwrap();
             router.agents.registry.agents.insert(id.clone(), agent);
@@ -4583,6 +4594,8 @@ mod tests {
             spawn_accepted: true,
             worktree: None,
             refusals: vec![],
+            started_at: None,
+            finished_at: None,
         };
         shared.publish_agent(peer_agent, Some(99));
         drop(guard);
@@ -4864,6 +4877,8 @@ mod tests {
             spawn_accepted: true,
             worktree: None,
             refusals: vec![],
+            started_at: None,
+            finished_at: None,
         };
         owner
             .agents
@@ -4978,6 +4993,8 @@ mod tests {
             spawn_accepted: true,
             worktree: None,
             refusals: vec![],
+            started_at: None,
+            finished_at: None,
         };
         shared.publish_agent(acp_agent, Some(999));
 
@@ -5154,6 +5171,8 @@ mod tests {
             }),
             worktree: None,
             refusals: vec![],
+            started_at: None,
+            finished_at: None,
             notify_parent: true,
             idempotency_key: None,
             spawn_accepted: true,

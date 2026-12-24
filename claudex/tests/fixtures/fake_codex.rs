@@ -92,7 +92,8 @@ type Histories = Arc<Mutex<HashMap<String, Vec<Value>>>>;
 
 fn complete(thread: &str, turn: &str, text: &str, status: &str, histories: &Histories) {
     let item = json!({"type":"agentMessage","id":uuid::Uuid::new_v4().to_string(),"text":text,"phase":"final_answer"});
-    let turn = json!({"id":turn,"status":status,"items":[item],"error":null});
+    let turn = json!({"id":turn,"status":status,"items":[item],
+        "error":if status == "failed" { json!({"message":text}) } else { Value::Null }});
     let mut history = histories.lock().unwrap();
     let turns = history.entry(thread.into()).or_default();
     if let Some(entry) = turns.iter_mut().find(|entry| entry["id"] == turn["id"]) {
@@ -557,6 +558,9 @@ fn main() {
                                 histories.clone(),
                                 cancel,
                             );
+                        } else if text == "provider error" {
+                            let error = "The model provider refused the request";
+                            complete(thread_id, &turn_id, error, "failed", &histories);
                         } else if text == "hang" {
                             // Await native steering or interruption from the router.
                         } else if text == "permission"
@@ -696,6 +700,9 @@ fn main() {
                             "completed",
                             &histories,
                         );
+                        if p["input"][0]["text"] == "acknowledge late" {
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                        }
                         Ok(json!({"turnId":turn}))
                     }
                     _ => Err("no matching native turn"),

@@ -205,7 +205,11 @@ These parents have no native thread, so their agents differ in a few ways:
   agent's report.
 
 Cancelling a task interrupts the work and keeps the agent. Task IDs contain the
-agent's ID, so a client can still collect a result after the daemon restarts.
+agent's ID and its turn, so a client can still collect a result after the daemon
+restarts. Each finished turn's result is kept beside the agent records for seven
+days, even when the agent has done other work since. An agent that fails
+completes its task with an error result; a task fails only when Comradex cannot
+learn the outcome.
 
 `src/remote_agents.rs` serves the same host to chats over the network. It adds
 an OAuth login and Streamable HTTP, and opens one relay connection per request.
