@@ -58,6 +58,8 @@ struct AccountSnapshot: Codable, Equatable, Identifiable, Sendable {
     let available: Bool
     let unavailableReason: String?
     let retryAtUnix: Int64?
+    /// When the current sign-in ends. The daemon reports it only once it is time to renew.
+    let loginEndingAtUnix: Int64?
     let usagePercent: Int?
     let usageUpdatedAtUnix: Int64?
     /// Shared account-wide windows, keyed as routing sees them.
@@ -89,6 +91,8 @@ struct AccountSnapshot: Codable, Equatable, Identifiable, Sendable {
             || authState?.caseInsensitiveCompare("signed_out") == .orderedSame
             || unavailableReason?.caseInsensitiveCompare("needs_login") == .orderedSame
     }
+    /// The account is signed out or soon will be.
+    var needsAttention: Bool { needsLoginAction || loginEndingAtUnix != nil }
     var isLoginInProgress: Bool {
         authState?.caseInsensitiveCompare("login_in_progress") == .orderedSame
             || unavailableReason?.caseInsensitiveCompare("login_in_progress") == .orderedSame
@@ -101,6 +105,7 @@ struct AccountSnapshot: Codable, Equatable, Identifiable, Sendable {
         case authState = "auth_state"
         case unavailableReason = "unavailable_reason"
         case retryAtUnix = "retry_at_unix"
+        case loginEndingAtUnix = "login_ending_at_unix"
         case usagePercent = "usage_percent"
         case usageUpdatedAtUnix = "usage_updated_at_unix"
         case usageWindows = "usage_windows"
@@ -122,6 +127,7 @@ struct AccountSnapshot: Codable, Equatable, Identifiable, Sendable {
         available = try container.decodeIfPresent(Bool.self, forKey: .available) ?? true
         unavailableReason = try container.decodeIfPresent(String.self, forKey: .unavailableReason)
         retryAtUnix = try container.decodeIfPresent(Int64.self, forKey: .retryAtUnix)
+        loginEndingAtUnix = try container.decodeIfPresent(Int64.self, forKey: .loginEndingAtUnix)
         usagePercent = try container.decodeIfPresent(Int.self, forKey: .usagePercent)
         usageUpdatedAtUnix = try container.decodeIfPresent(Int64.self, forKey: .usageUpdatedAtUnix)
         usageWindows = try container.decodeIfPresent([String: UsageWindowSnapshot].self, forKey: .usageWindows) ?? [:]

@@ -1584,7 +1584,7 @@ fn account_status_state(
         };
     };
     let availability = account_availability(status);
-    let state = if availability.is_empty() {
+    let mut state = if availability.is_empty() {
         usage_remaining_summary(status).unwrap_or_else(|| "usage pending".to_owned())
     } else {
         availability
@@ -1592,6 +1592,14 @@ fn account_status_state(
             .unwrap_or(&availability)
             .to_owned()
     };
+    // A usage limit does not postpone the sign-in's end.
+    let signed_out = matches!(
+        status.unavailable_reason.as_deref(),
+        Some("needs_login" | "login_in_progress")
+    );
+    if !signed_out && let Some(note) = login_ending_note(account) {
+        state = format!("{state}; {note}");
+    }
     match credit_note(status) {
         Some(note) => format!("{state}; {note}"),
         None => state,
@@ -1715,13 +1723,31 @@ fn account_state(
     format!("{prefix}{label}")
 }
 
+/// Asks for a new sign-in shortly before a Claude account's current one ends.
+fn login_ending_note(account: &comradex::config::AccountConfig) -> Option<String> {
+    let comradex::config::AccountConfig::ClaudeHome { path } = account else {
+        return None;
+    };
+    let ends = comradex::claude::auth::read(path)
+        .ok()?
+        .login_ending_at(comradex::claude::auth::now())?;
+    let ends = chrono::DateTime::from_timestamp(i64::try_from(ends).ok()?, 0)?;
+    Some(format!(
+        "sign in again by {}",
+        ends.with_timezone(&chrono::Local).format("%b %-d, %H:%M")
+    ))
+}
+
 /// Sign-in state as far as the credential files on disk can tell.
 fn account_file_state(account: &comradex::config::AccountConfig) -> String {
     match account {
         comradex::config::AccountConfig::ClaudeInbound => "Claude Code client's login".to_owned(),
         comradex::config::AccountConfig::ClaudeHome { path } => {
             if comradex::claude::auth::read(path).is_ok() {
-                "Claude signed in".into()
+                match login_ending_note(account) {
+                    Some(note) => format!("Claude signed in; {note}"),
+                    None => "Claude signed in".into(),
+                }
             } else {
                 "Claude sign-in required".into()
             }
@@ -2772,6 +2798,55 @@ mod tests {
             account_state(&account, Some(&rejected)),
             "Claude sign-in required"
         );
+    }
+
+    #[test]
+    fn claude_accounts_ask_for_a_new_sign_in_shortly_before_the_current_one_ends() {
+        let directory = tempfile::tempdir().unwrap();
+        let account = comradex::config::AccountConfig::ClaudeHome {
+            path: directory.path().to_owned(),
+        };
+        let status = comradex::routing::AccountRoutingStatus {
+            available: true,
+            usage_percent: Some(40),
+            ..Default::default()
+        };
+        let day = 24 * 3600;
+        for (remaining, warns) in [(None, false), (Some(6 * day), false), (Some(4 * day), true)] {
+            std::fs::write(
+                directory.path().join("claude-auth.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "access_token": "sk-ant-oat-test",
+                    "refresh_token": "r",
+                    "expires_at": 1,
+                    "account_uuid": "00000000-0000-4000-8000-000000000000",
+                    "organization_uuid": "00000000-0000-4000-8000-000000000000",
+                    "device_id": "0".repeat(64),
+                    "login_ends_at": remaining.map(|left| comradex::claude::auth::now() + left),
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let listed = account_state(&account, Some(&status));
+            let detailed = account_status_state(&account, Some(&status));
+            let limited = account_status_state(
+                &account,
+                Some(&comradex::routing::AccountRoutingStatus {
+                    unavailable_reason: Some("quota".to_owned()),
+                    ..Default::default()
+                }),
+            );
+            assert!(limited.starts_with("rate limited"), "{limited}");
+            assert_eq!(limited.contains("; sign in again by "), warns, "{limited}");
+            assert!(listed.starts_with("Claude signed in"), "{listed}");
+            assert!(detailed.starts_with("60% left"), "{detailed}");
+            assert_eq!(listed.contains("; sign in again by "), warns, "{listed}");
+            assert_eq!(
+                detailed.contains("; sign in again by "),
+                warns,
+                "{detailed}"
+            );
+        }
     }
 
     #[test]

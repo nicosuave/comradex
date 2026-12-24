@@ -118,6 +118,8 @@ pub struct Wake {
 }
 
 impl Parked {
+    /// `turn_ended` is cancelled once the server has finished the turn that
+    /// parked this session.
     pub fn new(
         key: Value,
         session_id: String,
@@ -125,6 +127,7 @@ impl Parked {
         session: WarmSession,
         timeout: Option<Duration>,
         wake: Wake,
+        turn_ended: CancellationToken,
     ) -> Self {
         let reclaim = CancellationToken::new();
         let running = Arc::new(AtomicUsize::new(session.background.len()));
@@ -137,6 +140,7 @@ impl Parked {
         Self {
             watcher: tokio::spawn(watch(
                 session,
+                turn_ended,
                 reclaim.clone(),
                 timeout,
                 key.clone(),
@@ -186,8 +190,10 @@ impl Parked {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn watch(
     mut session: WarmSession,
+    turn_ended: CancellationToken,
     reclaim: CancellationToken,
     timeout: Option<Duration>,
     key: Value,
@@ -195,6 +201,12 @@ async fn watch(
     running: Arc<AtomicUsize>,
     woke: Arc<AtomicBool>,
 ) -> Option<WarmSession> {
+    // The session is parked just before its turn ends. A wake sent in between
+    // would find the thread still active and be discarded along with its work.
+    tokio::select! {
+        _ = turn_ended.cancelled() => {}
+        _ = reclaim.cancelled() => {}
+    }
     // Running background work suspends expiry; it resumes once the work ends.
     let mut deadline = session
         .background
@@ -347,4 +359,103 @@ pub fn mismatch(parked: &Parked, options: &SessionOptions, key: Option<&Value>) 
         .map(|(name, _)| name.as_str())
         .collect();
     (!changed.is_empty()).then(|| format!("changed {}", changed.join(", ")))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::{backend::BackendConfig, server::Event};
+
+    async fn idle_session(output: mpsc::Receiver<BackendEvent>) -> WarmSession {
+        let script = r#"
+            read -r line
+            id=${line#*\"request_id\":\"}
+            id=${id%%\"*}
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"models":[]}}}\n' "$id"
+            while read -r line; do :; done
+        "#;
+        let config = BackendConfig {
+            executable: "/bin/sh".into(),
+            extra_args: vec!["-c".into(), script.into()],
+            initialize_timeout: Duration::from_secs(5),
+            protocol: BackendProtocol::Claude,
+        };
+        let options = SessionOptions {
+            cwd: std::env::temp_dir(),
+            state_dir: std::env::temp_dir().join("claudex-warm-tests"),
+            session_id: "session".into(),
+            resume: false,
+            fork_from: None,
+            resume_at: None,
+            model: "fake".into(),
+            permission_mode: "default".into(),
+            system_prompt: None,
+            append_system_prompt: None,
+            system_prompt_snapshot: true,
+            effort: None,
+            output_schema: None,
+            ephemeral: true,
+            dynamic_tools: vec![],
+            native_settings: json!({}),
+            sandbox: Default::default(),
+        };
+        let (backend, _) = Backend::spawn(&config, &options).await.unwrap();
+        WarmSession {
+            backend,
+            output,
+            plugins: None,
+            background: HashSet::new(),
+            replay: vec![],
+            model: "fake".into(),
+            effort: None,
+            fast_mode: false,
+            permission_mode: "default".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn work_started_before_the_turn_ends_wakes_the_thread_afterwards() {
+        let (output, receiver) = mpsc::channel(8);
+        let work = json!({"type":"assistant","message":{"content":[]}});
+        output
+            .send(BackendEvent::Message(work.clone()))
+            .await
+            .unwrap();
+        let (events, mut wakes) = mpsc::channel(8);
+        let turn_ended = CancellationToken::new();
+        let parked = Parked::new(
+            Value::Null,
+            "session".into(),
+            false,
+            idle_session(receiver).await,
+            None,
+            Wake {
+                thread_id: "thread".into(),
+                session_id: "session".into(),
+                events,
+            },
+            turn_ended.clone(),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), wakes.recv())
+                .await
+                .is_err(),
+            "woke while the turn was still active"
+        );
+        assert!(!parked.woke());
+
+        turn_ended.cancel();
+        let event = tokio::time::timeout(Duration::from_secs(5), wakes.recv())
+            .await
+            .unwrap();
+        let Some(Event::Woke {
+            thread_id, session, ..
+        }) = event
+        else {
+            panic!("expected a wake");
+        };
+        assert_eq!(thread_id, "thread");
+        assert_eq!(session.replay, [work]);
+        session.close().await;
+    }
 }
