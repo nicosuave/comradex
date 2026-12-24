@@ -75,7 +75,7 @@ a login. It is off unless you add this to `comradex.toml`:
 address = "127.0.0.1:8790"
 public_url = "https://agents.example.com"
 max_sandbox = "workspace-write"
-approvals = "never"
+approvals = "ask"
 
 [proxy.remote_agents.projects]
 website = "/Users/me/Code/website"
@@ -88,7 +88,7 @@ website = "/Users/me/Code/website"
   chat can have an agent read any file that you can.
 - With `approvals = "ask"`, the chat answers when an agent needs to go beyond its
   access. Anyone who got hold of a chat's login could then approve their own
-  requests, so treat it like `danger-full-access`.
+  requests. Use `never` to decline them all instead.
 - ACP agents need `max_sandbox = "danger-full-access"`, which lets a connected
   chat run anything on this computer, including changing who may connect.
 

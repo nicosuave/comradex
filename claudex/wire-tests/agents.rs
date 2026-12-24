@@ -789,7 +789,6 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
         std::fs::create_dir(&other).unwrap();
         format!(
             "[proxy.remote_agents]\naddress = \"{address}\"\npublic_url = \"{url}\"\n\
-             approvals = \"ask\"\n\
              [proxy.remote_agents.projects]\nmain = {}\nother = {}\n",
             json!(path.join("project")),
             json!(other)

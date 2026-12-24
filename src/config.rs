@@ -200,7 +200,7 @@ fn default_remote_sandbox() -> claude_codex_server::agent_host::Sandbox {
 
 #[cfg(unix)]
 fn default_remote_approvals() -> claude_codex_server::agent_host::Approvals {
-    claude_codex_server::agent_host::Approvals::Never
+    claude_codex_server::agent_host::Approvals::Ask
 }
 
 #[cfg(unix)]
