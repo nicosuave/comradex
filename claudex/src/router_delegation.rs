@@ -572,10 +572,15 @@ impl Router {
             .as_ref()
             .map_or(native, |p| p.public_id(native))
             .to_owned();
+        // The call can arrive before Codex's notice of a new thread. Joining the
+        // thread below then confirms that Codex has it and runs this turn.
         if native.is_empty()
             || origin["thread_id"] != native
             || origin["turn_id"].as_str().is_none_or(str::is_empty)
-            || self.threads.get(&parent) != Some(&Side::Codex)
+            || self
+                .threads
+                .get(&parent)
+                .is_some_and(|side| *side != Side::Codex)
         {
             self.agent_reply(
                 call.reply_to(),
