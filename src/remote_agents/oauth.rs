@@ -20,7 +20,8 @@ use tracing::{info, warn};
 use url::Url;
 
 use super::{
-    MAX_FORM, Reply, body, is_loopback, plain, reply_json,
+    MAX_FORM, PROTECTED_RESOURCE, PublicUrl, RESOURCE_METADATA, Reply, SERVER_METADATA, body,
+    is_loopback, plain, reply_json,
     store::{ACCESS_SECONDS, CODE_LIFETIME, Store, Tokens, hash, random_token},
 };
 use crate::config::RemoteAgentsConfig;
@@ -52,7 +53,7 @@ struct Waiting {
 }
 
 pub(super) struct OAuth {
-    origin: String,
+    public: PublicUrl,
     allowed_redirects: Vec<String>,
     access: &'static str,
     projects: Vec<String>,
@@ -136,9 +137,9 @@ fn token_reply(tokens: &Tokens) -> Reply {
 }
 
 impl OAuth {
-    pub(super) fn new(config: &RemoteAgentsConfig, origin: String, store: Store) -> Self {
+    pub(super) fn new(config: &RemoteAgentsConfig, public: PublicUrl, store: Store) -> Self {
         Self {
-            origin,
+            public,
             allowed_redirects: config.allowed_redirects.clone(),
             access: super::access(config.max_sandbox),
             projects: config
@@ -182,35 +183,32 @@ impl OAuth {
 
     pub(super) fn challenge(&self) -> HeaderValue {
         HeaderValue::from_str(&format!(
-            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\", scope=\"{SCOPE}\"",
-            self.origin
+            "Bearer resource_metadata=\"{}{}\", scope=\"{SCOPE}\"",
+            self.public.origin,
+            self.public.well_known(PROTECTED_RESOURCE, "/mcp"),
         ))
-        .expect("an origin is a valid header value")
+        .expect("a checked URL is a valid header value")
     }
 
     fn resource(&self) -> String {
-        format!("{}/mcp", self.origin)
+        self.public.connector()
     }
 
-    pub(super) async fn route(&self, request: Request<Incoming>) -> Reply {
-        let origin = &self.origin;
-        match (request.method(), request.uri().path()) {
-            (
-                &Method::GET,
-                "/.well-known/oauth-protected-resource"
-                | "/.well-known/oauth-protected-resource/mcp",
-            ) => reply_json(
+    pub(super) async fn route(&self, path: &str, request: Request<Incoming>) -> Reply {
+        let issuer = self.public.to_string();
+        match (request.method(), path) {
+            (&Method::GET, RESOURCE_METADATA) => reply_json(
                 StatusCode::OK,
-                &json!({"resource":self.resource(),"authorization_servers":[origin],
+                &json!({"resource":self.resource(),"authorization_servers":[issuer],
                     "scopes_supported":[SCOPE],"bearer_methods_supported":["header"]}),
             ),
-            (&Method::GET, "/.well-known/oauth-authorization-server") => reply_json(
+            (&Method::GET, SERVER_METADATA) => reply_json(
                 StatusCode::OK,
-                &json!({"issuer":origin,
-                    "authorization_endpoint":format!("{origin}/oauth/authorize"),
-                    "token_endpoint":format!("{origin}/oauth/token"),
-                    "registration_endpoint":format!("{origin}/oauth/register"),
-                    "revocation_endpoint":format!("{origin}/oauth/revoke"),
+                &json!({"issuer":issuer,
+                    "authorization_endpoint":format!("{issuer}/oauth/authorize"),
+                    "token_endpoint":format!("{issuer}/oauth/token"),
+                    "registration_endpoint":format!("{issuer}/oauth/register"),
+                    "revocation_endpoint":format!("{issuer}/oauth/revoke"),
                     "response_types_supported":["code"],
                     "grant_types_supported":["authorization_code","refresh_token"],
                     "token_endpoint_auth_methods_supported":["none"],
@@ -231,7 +229,6 @@ impl OAuth {
                 Err(reply) => reply,
             },
             (&Method::POST, path @ ("/oauth/authorize" | "/oauth/token" | "/oauth/revoke")) => {
-                let path = path.to_owned();
                 let form = match body(request, MAX_FORM).await {
                     Ok(body) => parse_form(&body),
                     Err(reply) => return reply,
@@ -239,7 +236,7 @@ impl OAuth {
                 let Some(form) = form else {
                     return invalid("A parameter is repeated");
                 };
-                match path.as_str() {
+                match path {
                     "/oauth/authorize" => self.decide(form).await,
                     "/oauth/token" => self.token(form).await,
                     _ => self.revoke(form).await,
@@ -374,11 +371,12 @@ div{{display:flex;gap:.5rem;margin-top:1rem}}button{{flex:1;height:2.25rem;borde
 </style></head><body><main><h1>Connect to Comradex</h1>
 <p>An app calling itself <strong>{name}</strong> wants to {access}.</p><ul>{projects}</ul>
 <p class="muted">Access goes to <strong>{place}</strong><br><code>{redirect}</code></p>{problem}
-<form method="post" action="/oauth/authorize"><input type="hidden" name="request" value="{id}">
+<form method="post" action="{path}/oauth/authorize"><input type="hidden" name="request" value="{id}">
 <label for="key">Owner key</label><input id="key" name="key" type="password" required autofocus autocomplete="off">
 <p class="muted">If you do not have it, run <code>comradex remote-agents --new-key</code>.</p>
 <div><button name="decision" value="deny" formnovalidate>Deny</button><button class="main" name="decision" value="approve">Approve</button></div></form></main></body></html>"#,
             name = escape(&ask.client_name),
+            path = self.public.path,
             access = self.access,
             place = escape(&place),
             redirect = escape(&ask.redirect),
@@ -436,7 +434,7 @@ div{{display:flex;gap:.5rem;margin-top:1rem}}button{{flex:1;height:2.25rem;borde
             if let Some(state) = &ask.state {
                 query.append_pair("state", state);
             }
-            query.append_pair("iss", &self.origin);
+            query.append_pair("iss", &self.public.to_string());
             if approve {
                 info!(app = %ask.client_name, callback = %ask.redirect, "remote agents approved an app");
                 let code = random_token();

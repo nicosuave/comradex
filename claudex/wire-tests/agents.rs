@@ -643,11 +643,21 @@ impl Remote {
         assert_eq!(refused.status(), 401);
         let challenge = refused.headers()["www-authenticate"].to_str().unwrap();
         let metadata = challenge.split('"').nth(1).unwrap().to_owned();
+        let host = url.find("://").unwrap() + 3;
+        let split = url[host..].find('/').map_or(url.len(), |at| host + at);
+        let (origin, path) = url.split_at(split);
+        assert_eq!(
+            metadata,
+            format!("{origin}/.well-known/oauth-protected-resource{path}/mcp")
+        );
         let metadata = remote.get(&metadata).await;
         assert_eq!(metadata["resource"], format!("{url}/mcp"));
         let server = remote
-            .get(&format!("{url}/.well-known/oauth-authorization-server"))
+            .get(&format!(
+                "{origin}/.well-known/oauth-authorization-server{path}"
+            ))
             .await;
+        assert_eq!(server["issuer"], url);
 
         let register = |callback: &str| {
             remote
@@ -682,10 +692,12 @@ impl Remote {
         assert!(page.contains("&lt;b&gt;Claude") && page.contains("<strong>claude.ai</strong>"));
         let id = page.split("name=\"request\" value=\"").nth(1).unwrap();
         let id = id.split('"').next().unwrap();
+        let action = page.split("action=\"").nth(1).unwrap();
+        let action = action.split('"').next().unwrap();
         let decide = |key: &str| {
             remote
                 .http
-                .post(format!("{url}/oauth/authorize"))
+                .post(format!("{origin}{action}"))
                 .form(&[("request", id), ("key", key), ("decision", "approve")])
                 .send()
         };
@@ -783,7 +795,8 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = port.local_addr().unwrap();
     drop(port);
-    let url = format!("http://{address}");
+    // Under a path, as when it shares its host with another service.
+    let url = format!("http://{address}/comradex");
     let mut daemon = Daemon::start_with(|path| {
         let other = path.join("other");
         std::fs::create_dir(&other).unwrap();

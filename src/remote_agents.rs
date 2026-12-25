@@ -57,24 +57,105 @@ const MAX_FORM: usize = 32 * 1024;
 const MAX_CONNECTIONS: usize = 128;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+const PROTECTED_RESOURCE: &str = "oauth-protected-resource";
+const AUTHORIZATION_SERVER: &str = "oauth-authorization-server";
+const RESOURCE_METADATA: &str = "/.well-known/oauth-protected-resource";
+const SERVER_METADATA: &str = "/.well-known/oauth-authorization-server";
+
 type Reply = Response<Full<Bytes>>;
 
-/// The origin of a public URL: HTTPS, or HTTP on this computer for testing.
-pub fn origin(value: &str) -> Result<String> {
-    let url = Url::parse(value).context("It must be an absolute URL")?;
-    ensure!(
-        url.scheme() == "https" || (url.scheme() == "http" && is_loopback(&url)),
-        "It must use HTTPS"
-    );
-    ensure!(
-        url.username().is_empty()
-            && url.password().is_none()
-            && url.path() == "/"
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "It must have only a scheme and host, without a path"
-    );
-    Ok(url.origin().ascii_serialization())
+/// The public address chats connect to: HTTPS, or HTTP on this computer for
+/// testing. A path lets it share a host with other services.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicUrl {
+    origin: String,
+    /// Empty, or starts with a slash and does not end with one.
+    path: String,
+}
+
+impl PublicUrl {
+    pub fn parse(value: &str) -> Result<Self> {
+        let url = Url::parse(value).context("It must be an absolute URL")?;
+        ensure!(
+            url.scheme() == "https" || (url.scheme() == "http" && is_loopback(&url)),
+            "It must use HTTPS"
+        );
+        ensure!(
+            url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "It must have only a scheme, host and path"
+        );
+        let path = url.path().strip_suffix('/').unwrap_or(url.path());
+        let plain = |part: &str| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        };
+        ensure!(
+            path.is_empty() || path[1..].split('/').all(plain),
+            "Its path may have only letters, digits, -, _ and ."
+        );
+        ensure!(
+            !path.starts_with("/.well-known"),
+            "Its path must not start with /.well-known"
+        );
+        Ok(Self {
+            origin: url.origin().ascii_serialization(),
+            path: path.to_owned(),
+        })
+    }
+
+    /// The URL to add as a connector.
+    pub fn connector(&self) -> String {
+        format!("{self}/mcp")
+    }
+
+    /// The request paths to forward here, unchanged. The login metadata of a
+    /// server under a path is published outside that path.
+    pub fn forwarded(&self) -> Vec<String> {
+        if self.path.is_empty() {
+            return vec!["/".to_owned()];
+        }
+        vec![
+            self.path.clone(),
+            self.well_known(PROTECTED_RESOURCE, ""),
+            self.well_known(AUTHORIZATION_SERVER, ""),
+        ]
+    }
+
+    /// Where the login metadata for something under the path is published:
+    /// the well-known part goes between the host and the path.
+    fn well_known(&self, document: &str, resource: &str) -> String {
+        format!("/.well-known/{document}{}{resource}", self.path)
+    }
+
+    /// A request path as it would be without the public path, if it is for this
+    /// server.
+    fn local<'a>(&self, path: &'a str) -> Option<&'a str> {
+        for document in [PROTECTED_RESOURCE, AUTHORIZATION_SERVER] {
+            let rest = path
+                .strip_prefix("/.well-known/")
+                .and_then(|path| path.strip_prefix(document));
+            if let Some(rest) = rest {
+                return match (document, rest.strip_prefix(self.path.as_str())?) {
+                    (PROTECTED_RESOURCE, "" | "/mcp") => Some(RESOURCE_METADATA),
+                    (AUTHORIZATION_SERVER, "") => Some(SERVER_METADATA),
+                    _ => None,
+                };
+            }
+        }
+        path.strip_prefix(self.path.as_str())
+            .filter(|path| path.starts_with('/'))
+    }
+}
+
+impl std::fmt::Display for PublicUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", self.origin, self.path)
+    }
 }
 
 fn is_loopback(url: &Url) -> bool {
@@ -88,7 +169,7 @@ fn is_loopback(url: &Url) -> bool {
 
 struct Server {
     config: RemoteAgentsConfig,
-    origin: String,
+    public: PublicUrl,
     socket: PathBuf,
     oauth: oauth::OAuth,
 }
@@ -96,15 +177,15 @@ struct Server {
 /// Serve until the task is dropped. Requests in progress end with it, but
 /// agents keep running.
 pub async fn serve(config: RemoteAgentsConfig, state: &Path, socket: PathBuf) -> Result<()> {
-    let origin = origin(&config.public_url)?;
+    let public = PublicUrl::parse(&config.public_url)?;
     let store = Store::open(state)?;
     let listener = TcpListener::bind(config.address)
         .await
         .with_context(|| format!("bind {}", config.address))?;
-    info!(address = %config.address, url = %format!("{origin}/mcp"), "remote agents listening");
+    info!(address = %config.address, url = %public.connector(), "remote agents listening");
     let server = Arc::new(Server {
-        oauth: oauth::OAuth::new(&config, origin.clone(), store),
-        origin,
+        oauth: oauth::OAuth::new(&config, public.clone(), store),
+        public,
         socket,
         config,
     });
@@ -241,6 +322,7 @@ impl Server {
         // The public host, or this computer's when a tunnel rewrites it.
         let host = single(request.headers(), header::HOST).unwrap_or("");
         let public = self
+            .public
             .origin
             .split_once("://")
             .is_some_and(|(_, public)| public.eq_ignore_ascii_case(host));
@@ -249,14 +331,17 @@ impl Server {
         }
         // Only the approval page is used from a browser.
         if request.headers().contains_key(header::ORIGIN)
-            && single(request.headers(), header::ORIGIN) != Some(self.origin.as_str())
+            && single(request.headers(), header::ORIGIN) != Some(self.public.origin.as_str())
         {
             return plain(StatusCode::FORBIDDEN, "Origin not allowed");
         }
-        if request.uri().path() == "/mcp" {
+        let Some(path) = self.public.local(request.uri().path()).map(str::to_owned) else {
+            return plain(StatusCode::NOT_FOUND, "Not found");
+        };
+        if path == "/mcp" {
             self.mcp(request).await
         } else {
-            self.oauth.route(request).await
+            self.oauth.route(&path, request).await
         }
     }
 
@@ -549,20 +634,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_public_https_origin_is_accepted() {
-        assert_eq!(
-            origin("https://Agents.example.com/").unwrap(),
-            "https://agents.example.com"
-        );
-        assert!(origin("http://127.0.0.1:8790").is_ok());
+    fn only_a_public_https_address_is_accepted() {
+        for (value, expected) in [
+            ("https://Agents.example.com/", "https://agents.example.com"),
+            (
+                "https://agents.example.com/comradex/",
+                "https://agents.example.com/comradex",
+            ),
+            ("http://127.0.0.1:8790", "http://127.0.0.1:8790"),
+        ] {
+            assert_eq!(PublicUrl::parse(value).unwrap().to_string(), expected);
+        }
         for refused in [
             "http://agents.example.com",
-            "https://agents.example.com/mcp",
+            "https://agents.example.com/a//b",
+            "https://agents.example.com/a%22b",
+            "https://agents.example.com/.well-known/a",
+            "https://agents.example.com/a?b",
             "https://me@agents.example.com",
             "agents.example.com",
         ] {
-            assert!(origin(refused).is_err(), "{refused}");
+            assert!(PublicUrl::parse(refused).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn only_requests_under_the_public_path_are_served() {
+        let shared = PublicUrl::parse("https://example.com/comradex").unwrap();
+        for (path, expected) in [
+            ("/comradex/mcp", Some("/mcp")),
+            ("/comradex/oauth/token", Some("/oauth/token")),
+            (
+                "/.well-known/oauth-protected-resource/comradex/mcp",
+                Some(RESOURCE_METADATA),
+            ),
+            (
+                "/.well-known/oauth-authorization-server/comradex",
+                Some(SERVER_METADATA),
+            ),
+            ("/mcp", None),
+            ("/comradexmcp", None),
+            ("/.well-known/oauth-protected-resource/mcp", None),
+            ("/.well-known/oauth-authorization-server", None),
+        ] {
+            assert_eq!(shared.local(path), expected, "{path}");
+        }
+        assert_eq!(
+            shared.forwarded(),
+            [
+                "/comradex",
+                "/.well-known/oauth-protected-resource/comradex",
+                "/.well-known/oauth-authorization-server/comradex"
+            ]
+        );
+        let alone = PublicUrl::parse("https://example.com").unwrap();
+        assert_eq!(alone.forwarded(), ["/"]);
+        assert_eq!(alone.local("/mcp"), Some("/mcp"));
+        assert_eq!(alone.local(SERVER_METADATA), Some(SERVER_METADATA));
+        assert_eq!(
+            alone.local("/.well-known/oauth-protected-resource/mcp"),
+            Some(RESOURCE_METADATA)
+        );
     }
 
     #[test]
