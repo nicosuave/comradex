@@ -31,6 +31,13 @@ const PROTECTED_CONFIG: [&str; 6] = [
     "plugins",
     "keybindings.json",
 ];
+const PROJECT_INTEGRATIONS: &[&str] = &[
+    "hasTrustDialogAccepted",
+    "mcpServers",
+    "enabledMcpjsonServers",
+    "disabledMcpjsonServers",
+    "enableAllProjectMcpServers",
+];
 // Profiles are rebuilt on every launch, so an idle one is safe to remove.
 const STALE_PROFILE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
 
@@ -46,16 +53,24 @@ pub struct NativeProfile {
     pub transcripts: PathBuf,
 }
 
-impl NativeProfile {
-    pub fn prepare(state_dir: &Path, cwd: &Path, session_id: &str) -> Result<Self> {
+/// Where Claude keeps the person's own configuration.
+pub(crate) struct Source {
+    pub config: PathBuf,
+    metadata: PathBuf,
+    pub secure_storage: OsString,
+    pub plugins: PathBuf,
+}
+
+impl Source {
+    pub fn current() -> Result<Self> {
         let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
         let configured = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|s| !s.is_empty());
-        let original = configured
+        let config = configured
             .as_ref()
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".claude"));
         let metadata = if configured.is_some() {
-            original.join(".claude.json")
+            config.join(".claude.json")
         } else {
             home.join(".claude.json")
         };
@@ -63,15 +78,56 @@ impl NativeProfile {
             .unwrap_or_else(|| configured.unwrap_or_default());
         let plugins = std::env::var_os("CLAUDE_CODE_PLUGIN_CACHE_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| original.join("plugins"));
-        Self::prepare_from(
+            .unwrap_or_else(|| config.join("plugins"));
+        Ok(Self {
+            config,
+            metadata,
+            secure_storage,
+            plugins,
+        })
+    }
+
+    /// Give another Claude home the person's MCP servers and trusted folders,
+    /// and nothing about the account.
+    pub fn share_integrations(&self, home: &Path) -> Result<()> {
+        let original = read_object(&self.metadata)?;
+        let path = home.join(".claude.json");
+        let mut state = read_object(&path)?;
+        copy_fields(&mut state, &original, &["mcpServers"])?;
+        let empty = serde_json::Map::new();
+        let projects = original["projects"].as_object().unwrap_or(&empty);
+        if !state["projects"].is_object() {
+            state["projects"] = json!({});
+        }
+        for (path, project) in projects {
+            let target = &mut state["projects"][path];
+            if !target.is_object() {
+                *target = json!({});
+            }
+            copy_fields(target, project, PROJECT_INTEGRATIONS)?;
+        }
+        write_json(&path, &state)
+    }
+}
+
+impl NativeProfile {
+    /// `home` keeps the transcripts, in place of the person's own directory.
+    pub fn prepare(
+        state_dir: &Path,
+        cwd: &Path,
+        session_id: &str,
+        home: Option<&Path>,
+    ) -> Result<Self> {
+        let source = Source::current()?;
+        Self::prepare_in(
             state_dir,
             cwd,
             session_id,
-            &original,
-            &metadata,
-            secure_storage,
-            &plugins,
+            &source.config,
+            &source.metadata,
+            source.secure_storage,
+            &source.plugins,
+            home,
         )
     }
 
@@ -84,6 +140,29 @@ impl NativeProfile {
         metadata: &Path,
         secure_storage: OsString,
         plugins: &Path,
+    ) -> Result<Self> {
+        Self::prepare_in(
+            state_dir,
+            cwd,
+            session_id,
+            original,
+            metadata,
+            secure_storage,
+            plugins,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_in(
+        state_dir: &Path,
+        cwd: &Path,
+        session_id: &str,
+        original: &Path,
+        metadata: &Path,
+        secure_storage: OsString,
+        plugins: &Path,
+        home: Option<&Path>,
     ) -> Result<Self> {
         let session_id = uuid::Uuid::parse_str(session_id).context("invalid native session ID")?;
         let cwd = cwd.canonicalize()?;
@@ -167,10 +246,10 @@ impl NativeProfile {
         }
         // Native resumes/forks use the existing transcript namespace. The SDK
         // session IDs are unique, so independent profiles don't share settings.
-        fs::create_dir_all(original.join("projects"))
-            .context("creating native transcript directory")?;
-        ensure_link(&config_dir.join("projects"), &original.join("projects"))?;
-        let transcripts = original.join("projects").canonicalize()?;
+        let transcripts = home.unwrap_or(&original).join("projects");
+        fs::create_dir_all(&transcripts).context("creating native transcript directory")?;
+        ensure_link(&config_dir.join("projects"), &transcripts)?;
+        let transcripts = transcripts.canonicalize()?;
         let sessions = config_dir.parent().context("profile has no namespace")?;
         remove_stale_profiles(sessions, &config_dir);
         // Native addresses memory through this profile's projects link, so the
@@ -219,13 +298,7 @@ impl NativeProfile {
         copy_fields(
             project,
             &original_state["projects"][project_key],
-            &[
-                "hasTrustDialogAccepted",
-                "mcpServers",
-                "enabledMcpjsonServers",
-                "disabledMcpjsonServers",
-                "enableAllProjectMcpServers",
-            ],
+            PROJECT_INTEGRATIONS,
         )?;
         write_json(&state_path, &state)?;
         protected_paths.sort();
@@ -337,7 +410,7 @@ fn copy_fields(target: &mut Value, source: &Value, names: &[&str]) -> Result<()>
     Ok(())
 }
 
-fn private_directory(path: &Path) -> Result<()> {
+pub(crate) fn private_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};

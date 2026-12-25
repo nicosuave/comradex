@@ -29,6 +29,7 @@ async fn native_workspace_tls_cache_and_local_server() {
         ],
         initialize_timeout: Duration::from_secs(30),
         protocol: Default::default(),
+        home: None,
     };
     let options = SessionOptions {
         state_dir: fixture.path().join("state"),

@@ -589,6 +589,8 @@ pub(crate) struct Connection<'a> {
 pub(crate) struct NativeEnvironment<'a> {
     pub cwd: &'a Path,
     pub path: Option<&'a str>,
+    /// A Codex home other than the person's own.
+    pub codex_home: Option<&'a Path>,
 }
 
 async fn connect_codex_unix_ws(
@@ -759,6 +761,9 @@ where
             command.current_dir(environment.cwd);
             if let Some(path) = environment.path {
                 command.env("PATH", path);
+            }
+            if let Some(home) = environment.codex_home {
+                command.env("CODEX_HOME", home);
             }
             command
                 .env_remove("COMRADEX_SERVICE_NONCE")

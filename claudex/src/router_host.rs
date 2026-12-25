@@ -333,6 +333,7 @@ pub struct HostConfig<'a> {
     pub pool_pressure:
         Option<tokio::sync::watch::Receiver<crate::orchestrator::PoolPressureSnapshot>>,
     pub remote_control: Option<RemoteControlSeed>,
+    pub agent_home: crate::agent_home::AgentHome,
 }
 
 struct ClientContext {
@@ -374,6 +375,7 @@ pub async fn serve(config: HostConfig<'_>, shutdown: CancellationToken) -> Resul
         agents,
         pool_pressure,
         remote_control,
+        agent_home,
     } = config;
     let (remote, _remote_guard) = bind_private_socket(&remote_socket(root)).await?;
     let (local, _local_guard) = bind_private_socket(&socket(root)).await?;
@@ -400,6 +402,7 @@ pub async fn serve(config: HostConfig<'_>, shutdown: CancellationToken) -> Resul
             pool_pressure: pool_pressure.clone(),
             shared_orchestration: shared_orchestration.clone(),
         },
+        agent_home,
         shutdown.child_token(),
     ));
     let supports_unix_listen = if remote_control.is_some() {
@@ -479,6 +482,7 @@ pub async fn serve(config: HostConfig<'_>, shutdown: CancellationToken) -> Resul
                         native_environment: Some(NativeEnvironment {
                             cwd: &cwd,
                             path: path.as_deref(),
+                            codex_home: None,
                         }),
                         hosted_agents: Some(&context.agents),
                         pool_pressure: context.pool_pressure,
@@ -811,6 +815,7 @@ mod tests {
                         agents: Arc::from(Vec::new()),
                         pool_pressure: None,
                         remote_control: None,
+                        agent_home: crate::agent_home::AgentHome::fixture(&root),
                     },
                     shutdown,
                 )

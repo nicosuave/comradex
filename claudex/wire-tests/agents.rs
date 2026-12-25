@@ -62,6 +62,11 @@ impl Daemon {
             .arg("--config")
             .arg(path.join("comradex.toml"))
             .arg("serve")
+            // Everything that defaults to a home stays in the test's directory.
+            .env("HOME", path)
+            .env_remove("CODEX_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env("FAKE_CODEX_LOG", path.join("codex.log"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .kill_on_drop(true)
@@ -76,6 +81,27 @@ impl Daemon {
         .await
         .expect("daemon should accept agent sessions");
         child
+    }
+
+    /// What every Codex that this daemon started was asked.
+    fn codex_log(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.root.path().join("codex.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    async fn logged(&self, matches: impl Fn(&Value) -> bool) -> Value {
+        let deadline = tokio::time::Instant::now() + DEADLINE;
+        loop {
+            let log = self.codex_log();
+            if let Some(entry) = log.iter().rev().find(|entry| matches(entry)) {
+                return entry.clone();
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{log:#?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     async fn restart(&mut self) {
@@ -419,6 +445,120 @@ async fn outside_sessions_run_agents_as_tasks() {
     assert!(older["ttlMs"].as_u64().unwrap() >= 7 * 86_400_000);
     let unlucky = claude.until(&task, "completed").await;
     assert_eq!(unlucky["result"]["isError"], true, "{unlucky}");
+}
+
+#[tokio::test]
+async fn agents_have_their_own_home_and_let_go_of_finished_chats() {
+    let mut daemon = Daemon::start().await;
+    let own = daemon.root.path().join(".comradex/subagents");
+    let codex_home = json!(own.join("codex"));
+    let persons_home = json!(daemon.root.path().join("codex-home"));
+    let mut claude = daemon.session("session-a", "cli", &[]);
+    let id = |task: &str| task.split('.').nth(1).unwrap().to_owned();
+
+    // The chat is kept apart from the person's, with their sign-in.
+    let task = claude.task("spawn_agent", spawn("scout", "hello")).await;
+    claude.until(&task, "completed").await;
+    let scout = id(&task);
+    let started = daemon
+        .logged(|entry| entry["method"] == "thread/start")
+        .await;
+    assert_eq!(started["home"], codex_home, "{started}");
+    let status = daemon
+        .logged(|entry| entry["method"] == "getAuthStatus")
+        .await;
+    assert_eq!(status["home"], persons_home, "{status}");
+    let login = daemon
+        .logged(|entry| entry["method"] == "account/login/start")
+        .await;
+    assert_eq!(login["home"], codex_home, "{login}");
+    assert_eq!(login["params"]["chatgptAccountId"], "fixture-account");
+    let methods: Vec<_> = daemon
+        .codex_log()
+        .into_iter()
+        .filter(|entry| entry["home"] == codex_home)
+        .map(|entry| entry["method"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(methods[..2], ["initialize", "account/login/start"]);
+
+    // Once finished it is let go, and a follow-up opens it again.
+    let let_go = async |times: usize| {
+        let deadline = tokio::time::Instant::now() + DEADLINE;
+        loop {
+            let log = daemon.codex_log();
+            let closed = log.iter().filter(|entry| {
+                entry["method"] == "thread/unsubscribe"
+                    && entry["params"]["threadId"] == scout.as_str()
+                    && entry["home"] == codex_home
+            });
+            if closed.count() == times {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{log:#?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let_go(1).await;
+    let follow_up = json!({"agent_id":"scout","message":"again"});
+    let task = claude.task("followup_task", follow_up).await;
+    let done = claude.until(&task, "completed").await;
+    assert_eq!(text(&done["result"]), "Codex: again");
+    let_go(2).await;
+
+    // The person's own Codex renews the sign-in.
+    let renew = json!({"agent_id":"scout","message":"renew login"});
+    let task = claude.task("followup_task", renew).await;
+    let done = claude.until(&task, "completed").await;
+    let renewed: Value = serde_json::from_str(text(&done["result"])).unwrap();
+    assert_eq!(renewed["chatgptAccountId"], "fixture-account", "{renewed}");
+    let status = daemon
+        .logged(|entry| entry["method"] == "getAuthStatus")
+        .await;
+    assert_eq!(status["params"]["refreshToken"], true, "{status}");
+    assert_eq!(status["home"], persons_home, "{status}");
+
+    // Claude agents are kept apart too.
+    let mut reviewer = spawn("reviewer", "transcripts");
+    reviewer["harness"] = json!("claude");
+    reviewer["model"] = json!("opus");
+    let task = claude.task("spawn_agent", reviewer).await;
+    let done = claude.until(&task, "completed").await;
+    let transcripts = own.join("claude/projects").canonicalize().unwrap();
+    assert_eq!(text(&done["result"]), transcripts.to_str().unwrap());
+
+    // An agent for the person to open is an ordinary chat of theirs.
+    let mut shown = spawn("shown", "hello");
+    shown["show_in_codex"] = json!(true);
+    let task = claude.task("spawn_agent", shown).await;
+    claude.until(&task, "completed").await;
+    let started = daemon
+        .logged(|entry| entry["method"] == "thread/start")
+        .await;
+    assert_eq!(started["home"], Value::Null, "{started}");
+    let shown = id(&task);
+    daemon
+        .logged(|entry| {
+            entry["method"] == "thread/unsubscribe" && entry["params"]["threadId"] == shown.as_str()
+        })
+        .await;
+    let follow_up = json!({"agent_id":"shown","message":"again"});
+    let task = claude.task("followup_task", follow_up).await;
+    let done = claude.until(&task, "completed").await;
+    assert_eq!(text(&done["result"]), "Codex: again");
+
+    // Both kinds share one set of names and one list, also after a restart.
+    let duplicate = claude.call("spawn_agent", spawn("shown", "again")).await;
+    assert_eq!(duplicate["isError"], true, "{duplicate}");
+    daemon.restart().await;
+    let listed = result(&claude.call("list_agents", json!({})).await);
+    let mut names: Vec<_> = listed["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|agent| agent["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["reviewer", "scout", "shown"], "{listed}");
 }
 
 #[tokio::test]
