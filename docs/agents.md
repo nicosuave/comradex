@@ -97,7 +97,8 @@ website = "/Users/me/Code/website"
    and keep the owner key it prints in a password manager. Comradex stores only a
    hash of it.
 2. Forward your public address to `http://127.0.0.1:8790`, at the root and
-   not only for `/mcp`.
+   not only for `/mcp`. To share a host with another service, see
+   [below](#share-a-host).
 3. In Claude, add a custom connector with the URL
    `https://agents.example.com/mcp` and no client ID.
 4. The connector opens an approval page. Enter the owner key.
@@ -117,6 +118,29 @@ service started, run `comradex service restart` too.
 
 Only Claude and apps on the computer you approve from may ask to connect. To let
 another app ask, add its callback URL to `allowed_redirects`.
+
+### Share a host
+
+One address can serve Comradex next to something else. Give `public_url` a path:
+
+```toml
+public_url = "https://mac.example.ts.net/comradex"
+```
+
+The connector URL is then `https://mac.example.ts.net/comradex/mcp`, and the
+login stays separate from the other service's. Forward `/comradex` and its two
+login metadata paths, which the OAuth standards place outside it. Keep the paths
+in the forwarded requests. `comradex remote-agents` lists them. With Tailscale
+Funnel:
+
+```sh
+for path in /comradex /.well-known/oauth-protected-resource/comradex /.well-known/oauth-authorization-server/comradex; do
+  tailscale funnel --bg --set-path "$path" "http://127.0.0.1:8790$path"
+done
+```
+
+Funnel keeps these after a restart. Claude connects only on port 443, so another
+Funnel port does not work.
 
 ## Access and approvals
 

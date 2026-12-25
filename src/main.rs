@@ -818,11 +818,11 @@ async fn remote_agents(config_path: &Path, new_key: bool, revoke_all: bool) -> R
         .proxy
         .remote_agents
         .context("Add [proxy.remote_agents] to the configuration first; see docs/agents.md")?;
-    println!(
-        "connector URL: {}/mcp",
-        comradex::remote_agents::origin(&remote.public_url)?
-    );
-    println!("forward it to: http://{}", remote.address);
+    let public = comradex::remote_agents::PublicUrl::parse(&remote.public_url)?;
+    println!("connector URL: {}", public.connector());
+    for path in public.forwarded() {
+        println!("forward {path} to: http://{}{path}", remote.address);
+    }
     println!(
         "owner key: {}",
         if store.has_key()? {

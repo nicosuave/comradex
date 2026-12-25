@@ -209,7 +209,8 @@ fn default_remote_approvals() -> claude_codex_server::agent_host::Approvals {
 pub struct RemoteAgentsConfig {
     /// Loopback address that a tunnel or HTTPS proxy forwards to.
     pub address: SocketAddr,
-    /// Public HTTPS origin that chats connect to, without a path.
+    /// Public HTTPS address that chats connect to. With a path, it can share a
+    /// host with other services.
     pub public_url: String,
     /// Folders agents may be started in, by the name chats use for them.
     pub projects: BTreeMap<String, PathBuf>,
@@ -233,7 +234,7 @@ impl RemoteAgentsConfig {
                 "proxy.remote_agents.address must be a loopback address; put a tunnel or HTTPS proxy in front of it"
             )
         }
-        crate::remote_agents::origin(&self.public_url)
+        crate::remote_agents::PublicUrl::parse(&self.public_url)
             .context("proxy.remote_agents.public_url is not usable")?;
         if self.projects.is_empty() {
             bail!("proxy.remote_agents.projects must name at least one folder")
