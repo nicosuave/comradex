@@ -106,8 +106,10 @@ website = "/Users/me/Code/website"
    Approve only a connection you just started.
 
 Each piece of work is an MCP task there too. With `ask`, the chat shows an
-agent's question as a form. Cowork and scheduled runs cannot show one, and an
-app that cannot may stop the task instead; use `auto` or `never` for those.
+agent's question as a form. The agent waits until you answer, so if you closed the
+form or see none, ask Claude to show the question again. Cowork and scheduled runs
+cannot show one. There Comradex declines the request, or the app stops the task;
+use `auto` or `never` for those.
 
 All connected chats share each project's agents. Your local sessions have their
 own. `comradex remote-agents` lists the connected apps.
