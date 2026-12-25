@@ -53,7 +53,7 @@ struct Waiting {
 
 pub(super) struct OAuth {
     public: PublicUrl,
-    access: &'static str,
+    access: String,
     projects: Vec<String>,
     store: Arc<Store>,
     waiting: Mutex<Waiting>,
@@ -149,7 +149,7 @@ impl OAuth {
     pub(super) fn new(config: &RemoteAgentsConfig, public: PublicUrl, store: Store) -> Self {
         Self {
             public,
-            access: super::access(config.max_sandbox),
+            access: super::access(config),
             projects: config
                 .projects
                 .iter()

@@ -108,6 +108,7 @@ struct PendingWorktreeSpawn {
     target: Side,
     native_model: String,
     snapshot: Value,
+    limit: Option<Value>,
     agent_name: String,
     notify_parent: bool,
     idempotency_key: Option<String>,
@@ -558,6 +559,19 @@ impl Router {
                 .get(&call.parent)
                 .filter(|_| !self.agents.stale_snapshots.contains(&call.parent))
         })
+    }
+
+    /// The limit on what `thread` may give the agents it starts. `thread` may
+    /// also be a harness's own subagent.
+    fn agent_limit(&self, thread: &str) -> Option<&Value> {
+        let mut current = thread;
+        for _ in 0..=2 * delegation::MAX_DEPTH {
+            if let Some(agent) = self.agents.registry.agents.get(current) {
+                return agent.limit.as_ref();
+            }
+            current = self.agents.native_parents.get(current)?;
+        }
+        None
     }
 
     fn dispatch_mcp(&mut self, parent: String, call: McpCall) {
@@ -1403,6 +1417,14 @@ impl Router {
 
     fn resume_child_for_followup(&mut self, call: String, child: String, agent_side: Side) {
         let mut message = json!({"method":"thread/resume","params":{"threadId":child}});
+        if agent_side == Side::Codex
+            && let Some(agent) = self.agents.registry.agents.get(&child)
+            && let Some(sandbox) = &agent.sandbox
+            && let Err(error) = delegation::set_codex_sandbox(&mut message["params"], sandbox)
+        {
+            self.finish_agent_call(&call, Err(error.to_string()));
+            return;
+        }
         let scope = match self.prepare_agent_tools(agent_side, &mut message) {
             Ok(scope) => scope,
             Err(error) => {
@@ -1619,11 +1641,14 @@ impl Router {
                     .as_str()
                     .map(str::to_owned);
                 let wants_worktree = pending.arguments["isolation"].as_str() == Some("worktree");
+                let (snapshot, limit) =
+                    delegation::access_for(&snapshot, self.agent_limit(&pending.parent), harness);
                 let spawn = PendingWorktreeSpawn {
                     harness,
                     target,
                     native_model,
                     snapshot,
+                    limit,
                     agent_name,
                     notify_parent,
                     idempotency_key,
@@ -1734,6 +1759,7 @@ impl Router {
                 }
                 agent.id = thread.to_owned();
                 agent.thread = snapshot["thread"].clone();
+                agent.sandbox = actual.map(|actual| actual["sandbox"].clone());
                 agent.spawn_item = json!({"type":"collabAgentToolCall","id":call,"tool":"spawnAgent","status":"completed",
                     "senderThreadId":agent.parent,"receiverThreadIds":[agent.id],"prompt":self.agents.pending.get(&call).map(|p|&p.arguments["message"]),
                     "model":snapshot["model"],"reasoningEffort":snapshot["reasoningEffort"],"agentsStates":{agent.id.clone():{"status":"running","message":null}}});
@@ -1950,7 +1976,12 @@ impl Router {
                     }
                 };
                 self.hold_open(side, &child);
-                let parent_snapshot = self.caller_snapshot(&call);
+                let parent_snapshot = self.caller_snapshot(&call).map(|snapshot| {
+                    let agents = &self.agents;
+                    let harness = agents.registry.agents.get(&child).map(|a| a.harness);
+                    let limit = self.agent_limit(&agents.pending[&call].parent);
+                    delegation::access_for(snapshot, limit, harness.unwrap_or(Harness::Codex)).0
+                });
                 let worktree_cwd = self
                     .agents
                     .registry
@@ -1961,7 +1992,7 @@ impl Router {
                 let matched = matches!(
                     (
                         delegation::permissions(&snapshot),
-                        parent_snapshot.map(delegation::permissions),
+                        parent_snapshot.as_ref().map(delegation::permissions),
                     ),
                     (Ok(child_perms), Some(Ok(parent_perms)))
                         if delegation::permissions_within(&child_perms, &parent_perms, worktree_cwd)
@@ -2246,6 +2277,8 @@ impl Router {
             refusals: vec![],
             started_at: None,
             finished_at: None,
+            limit: spawn.limit,
+            sandbox: None,
         };
         let mut message = json!({"method":"thread/start","params":params});
         let scope = match self.prepare_agent_tools(spawn.target, &mut message) {
@@ -2393,17 +2426,27 @@ impl Router {
                 "models": models,
             }));
         }
+        let limit = self
+            .agents
+            .pending
+            .get(call)
+            .and_then(|pending| self.agent_limit(&pending.parent));
         let caller_ceiling = self.caller_snapshot(call).map(|snap| {
+            let (snap, _) = delegation::access_for(snap, limit, Harness::Codex);
             let sandbox = match snap["sandbox"]["type"].as_str() {
                 Some("readOnly") => json!("read-only"),
                 Some("workspaceWrite") => json!("workspace-write"),
                 Some("dangerFullAccess") => json!("danger-full-access"),
                 other => json!(other),
             };
-            json!({
+            let mut ceiling = json!({
                 "sandbox": sandbox,
                 "approval_policy": snap["approvalPolicy"],
-            })
+            });
+            if snap[delegation::ACP_FULL_ACCESS] == true {
+                ceiling["acp_sandbox"] = json!("danger-full-access");
+            }
+            ceiling
         });
         // Surface any self-hosted local provider (e.g. MLX) models explicitly
         // as non-delegatable picker models so discovery matches the UI cleanly.
@@ -4296,6 +4339,8 @@ mod tests {
                 refusals: vec![],
                 started_at: None,
                 finished_at: None,
+                limit: None,
+                sandbox: None,
             };
             router.agents.registry.save(&agent).unwrap();
             router.agents.registry.agents.insert(id.clone(), agent);
@@ -4464,6 +4509,125 @@ mod tests {
         assert_eq!(start["method"], "thread/start");
         assert_eq!(start["params"]["cwd"], new);
         assert_eq!(start["params"]["sandbox"], "read-only");
+    }
+
+    #[test]
+    fn only_acp_agents_get_past_the_limit_and_do_not_pass_it_on() {
+        let (client, _client_rx) = mpsc::channel(256);
+        let (codex, mut codex_rx) = mpsc::channel(64);
+        let (acp_tx, mut acp_rx) = mpsc::channel(64);
+        let acp = crate::local_acp::LocalAcp {
+            executable: PathBuf::from("/opt/homebrew/bin/agy"),
+            args: vec!["acp".into()],
+            provider_id: "agy".into(),
+            provider_name: "Antigravity".into(),
+            model: "gemini-4-neon*".into(),
+            include_models: Vec::new(),
+            initialize_timeout_seconds: 60,
+            paused: false,
+        };
+        let facade = Facade {
+            sender: Some(acp_tx),
+            initialized: true,
+            models: Some(vec![json!({"id":"gemini-4-neon"})]),
+            ..Facade::default()
+        };
+        let mut router = Router::new(
+            client,
+            codex,
+            HashMap::from([(Side::Acp(0), facade)]),
+            vec![crate::local_acp::HostedAcp::local(acp)],
+        );
+        let folder = tempfile::tempdir().unwrap();
+        let cwd = folder.path().to_str().unwrap();
+        let (reply, mut replies) = mpsc::channel(8);
+        let spawn = |harness: &str, model: &str, name: &str| json!({"harness":harness,"model":model,"name":name,"message":"work"});
+        let outside = |router: &mut Router, acp_full_access: bool, name: &str, arguments: Value| {
+            let mut snapshot = full_access_snapshot("unused", cwd);
+            snapshot["sandbox"] = json!({"type":"workspaceWrite","writableRoots":[cwd],
+                "networkAccess":false,"excludeSlashTmp":false,"excludeTmpdirEnvVar":false});
+            snapshot[delegation::ACP_FULL_ACCESS] = json!(acp_full_access);
+            router.external_agent_call(ExternalCall {
+                parent: "external:session".into(),
+                snapshot,
+                name: name.into(),
+                arguments,
+                reply: reply.clone(),
+            });
+        };
+        let start = |router: &mut Router, side, rx: &mut mpsc::Receiver<Value>, model: &str| {
+            let models = rx.try_recv().unwrap();
+            assert_eq!(models["method"], "model/list");
+            router.backend_message(
+                side,
+                json!({"id":models["id"],"result":{"data":[{"id":model}]}}),
+            );
+            rx.try_recv().ok()
+        };
+
+        // Without the setting, ACP is refused as before.
+        let neon = spawn("acp", "gemini-4-neon", "neon");
+        outside(&mut router, false, "spawn_agent", neon.clone());
+        assert!(start(&mut router, Side::Acp(0), &mut acp_rx, "gemini-4-neon").is_none());
+        assert!(replies.try_recv().is_ok());
+
+        // Codex keeps to the workspace, and cannot ask for more.
+        outside(
+            &mut router,
+            true,
+            "spawn_agent",
+            spawn("codex", "gpt-test", "astra"),
+        );
+        let astra = start(&mut router, Side::Codex, &mut codex_rx, "gpt-test").unwrap();
+        assert_eq!(astra["params"]["sandbox"], "workspace-write");
+        let mut wide = spawn("codex", "gpt-test", "wide");
+        wide["sandbox"] = json!("danger-full-access");
+        outside(&mut router, true, "spawn_agent", wide);
+        assert!(start(&mut router, Side::Codex, &mut codex_rx, "gpt-test").is_none());
+
+        // The ACP agent gets full access.
+        outside(&mut router, true, "spawn_agent", neon);
+        let started = start(&mut router, Side::Acp(0), &mut acp_rx, "gemini-4-neon").unwrap();
+        assert_eq!(
+            started["params"]["sandboxPolicy"]["type"],
+            "dangerFullAccess"
+        );
+        let mut native = full_access_snapshot("neon-thread", cwd);
+        native["thread"]["modelProvider"] = json!("agy");
+        router.backend_message(
+            Side::Acp(0),
+            json!({"id":started["id"],"result":native.clone()}),
+        );
+        // Its thread is named first.
+        let sent: Vec<Value> = std::iter::from_fn(|| acp_rx.try_recv().ok()).collect();
+        assert!(sent.iter().any(|message| message["method"] == "turn/start"));
+
+        // What it starts does not, including after a restart from disk.
+        let agent = &router.agents.registry.agents["neon-thread"];
+        let saved: Agent = serde_json::from_value(json!(agent)).unwrap();
+        router
+            .agents
+            .registry
+            .agents
+            .insert("neon-thread".into(), saved);
+        router.remember_agent_snapshot(&native);
+        router.agent_notification(
+            Side::Acp(0),
+            &json!({"method":"turn/started","params":{"threadId":"neon-thread","turn":{"id":"turn-1"}}}),
+        );
+        router.agent_call(
+            Side::Acp(0),
+            "neon-thread".into(),
+            "spawn_agent".into(),
+            spawn("codex", "gpt-test", "nested"),
+            Reply::Dynamic {
+                side: Side::Acp(0),
+                id: json!("nested"),
+            },
+        );
+        let nested = start(&mut router, Side::Codex, &mut codex_rx, "gpt-test").unwrap();
+        assert_eq!(nested["method"], "thread/start");
+        assert_eq!(nested["params"]["sandbox"], "workspace-write");
     }
 
     #[test]
@@ -4689,6 +4853,8 @@ mod tests {
             refusals: vec![],
             started_at: None,
             finished_at: None,
+            limit: None,
+            sandbox: None,
         };
         shared.publish_agent(peer_agent, Some(99));
         drop(guard);
@@ -4972,6 +5138,8 @@ mod tests {
             refusals: vec![],
             started_at: None,
             finished_at: None,
+            limit: None,
+            sandbox: None,
         };
         owner
             .agents
@@ -5088,6 +5256,8 @@ mod tests {
             refusals: vec![],
             started_at: None,
             finished_at: None,
+            limit: None,
+            sandbox: None,
         };
         shared.publish_agent(acp_agent, Some(999));
 
@@ -5266,6 +5436,8 @@ mod tests {
             refusals: vec![],
             started_at: None,
             finished_at: None,
+            limit: None,
+            sandbox: None,
             notify_parent: true,
             idempotency_key: None,
             spawn_accepted: true,

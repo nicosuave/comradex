@@ -3222,6 +3222,13 @@ impl Router {
                 _ => {}
             }
         }
+        if self.serves_external
+            && method == crate::agent_approvals::REVIEWED
+            && let Some(thread) = message["params"]["threadId"].as_str()
+            && let Some(owner) = self.external_owner(thread)
+        {
+            message["params"]["comradexAgent"] = owner;
+        }
         for outgoing in self.expand_wake_item_notification(&method, message) {
             self.send_client(outgoing);
         }

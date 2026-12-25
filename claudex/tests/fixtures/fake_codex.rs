@@ -279,6 +279,8 @@ fn main() {
     let histories: Histories = Arc::new(Mutex::new(HashMap::new()));
     let mut active = HashMap::<String, (String, Arc<AtomicBool>)>::new();
     let mut permissions = HashMap::<String, (String, String)>::new();
+    let mut closed = std::collections::HashSet::<String>::new();
+    let mut overruled = std::collections::HashSet::<String>::new();
     let mut pending_cua_elicit = HashMap::<String, Value>::new();
     let cua_enabled = std::env::var("FAKE_CODEX_CUA").as_deref() == Ok("1");
     let cua_log = std::env::var("FAKE_CODEX_CUA_LOG").ok();
@@ -615,8 +617,21 @@ fn main() {
                                 "threadId":thread_id,"turnId":turn_id,"itemId":"native-command","command":"printf fixture","cwd":effective[thread_id]["cwd"]}}),
                             );
                         } else {
+                            if text == "too risky" {
+                                emit(
+                                    json!({"method":"item/autoApprovalReview/completed","params":{
+                                    "threadId":thread_id,"turnId":turn_id,"reviewId":format!("review-{serial}"),
+                                    "targetItemId":"native-command","startedAtMs":1,"completedAtMs":2,
+                                    "decisionSource":"agent","review":{"status":"denied","riskLevel":"high",
+                                        "userAuthorization":"low","rationale":"Outside the project"},
+                                    "action":{"type":"command","source":"unifiedExec",
+                                        "command":"touch /outside","cwd":effective[thread_id]["cwd"]}}}),
+                                );
+                            }
                             let report = if text == "permission" {
                                 "Native Codex denied without prompting".to_owned()
+                            } else if text.contains("touch /outside") {
+                                format!("Overruled: {}", overruled.contains(thread_id))
                             } else if text == "report service tier" {
                                 p["serviceTierForTurn"]
                                     .as_str()
@@ -641,6 +656,14 @@ fn main() {
             }
             "thread/read" | "thread/resume" => {
                 let thread_id = p["threadId"].as_str().unwrap();
+                // Genuine Codex opens a closed thread with its configured
+                // sandbox unless told otherwise, and an open one as it is.
+                if method == "thread/resume"
+                    && closed.remove(thread_id)
+                    && let Some(settings) = effective.get_mut(thread_id)
+                {
+                    settings["sandbox"] = self::settings(p)["sandbox"].clone();
+                }
                 if method == "thread/resume"
                     && p["config"]["mcp_servers.comradex_agents"].is_object()
                 {
@@ -730,6 +753,18 @@ fn main() {
                 }
                 _ => Err("no matching native turn"),
             },
+            "thread/approveGuardianDeniedAction"
+                if closed.contains(p["threadId"].as_str().unwrap()) =>
+            {
+                Err("thread not found")
+            }
+            "thread/approveGuardianDeniedAction"
+                if p["event"]["status"] == "denied"
+                    && p["event"]["action"]["source"] == "unified_exec" =>
+            {
+                overruled.insert(p["threadId"].as_str().unwrap().into());
+                Ok(json!({}))
+            }
             "turn/steer" => {
                 let thread_id = p["threadId"].as_str().unwrap();
                 match active.get(thread_id) {
@@ -787,6 +822,7 @@ fn main() {
             "thread/unsubscribe" => {
                 unsubscribed.push(p["threadId"].as_str().unwrap_or("").to_owned());
                 closing.insert(p["threadId"].as_str().unwrap_or("").to_owned());
+                closed.insert(p["threadId"].as_str().unwrap_or("").to_owned());
                 emit(json!({"method":"thread/closed","params":{"threadId":p["threadId"]}}));
                 threads.retain(|t| t["id"] != p["threadId"] || t["fakeTurns"] != 0);
                 Ok(json!({"status": "unsubscribed"}))

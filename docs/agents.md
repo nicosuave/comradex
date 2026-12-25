@@ -102,8 +102,19 @@ website = "/Users/me/Code/website"
 - With `approvals = "ask"`, the chat answers when an agent needs to go beyond its
   access. Anyone who got hold of a chat's login could then approve their own
   requests. Use `never` to decline them all instead.
-- ACP agents need `max_sandbox = "danger-full-access"`, which lets a connected
-  chat run anything on this computer, including changing who may connect.
+- `max_sandbox = "danger-full-access"` lets a connected chat run anything on this
+  computer, including changing who may connect. Codex agents then never ask, even
+  with `approvals = "ask"`, because nothing is outside their access.
+- ACP agents, such as Antigravity, cannot be limited to a folder. To use them while
+  other agents keep to `max_sandbox`, add `acp_full_access = true`. It needs
+  `approvals` to be `ask` or `auto`, which then decide what the ACP agent may run.
+  What it asks about is up to the provider's own permission settings. Agents that
+  it starts keep to `max_sandbox`.
+- `approvals = "auto"` with `max_sandbox = "workspace-write"` gives Codex agents
+  Codex's auto-review: they work freely in the project, and Codex's own reviewer
+  decides on network access and anything else beyond it. You are asked only about
+  what the reviewer turns down. If you allow it, the agent tries exactly that
+  action again; until you answer, its task stays open.
 
 1. Run `comradex service restart`, which also stops running agents. Then run
    `comradex remote-agents --new-key` in your own terminal, not through an agent,

@@ -221,6 +221,10 @@ pub struct RemoteAgentsConfig {
     /// The most agents may do. ACP agents need danger-full-access.
     #[serde(default = "default_remote_sandbox")]
     pub max_sandbox: claude_codex_server::agent_host::Sandbox,
+    /// Let ACP agents have full access even if `max_sandbox` is narrower. They
+    /// cannot be sandboxed, but ask as their provider's own rules say.
+    #[serde(default)]
+    pub acp_full_access: bool,
     /// With `ask`, whoever holds a login also answers what goes past the sandbox.
     #[serde(default = "default_remote_approvals")]
     pub approvals: claude_codex_server::agent_host::Approvals,
@@ -240,6 +244,13 @@ impl RemoteAgentsConfig {
         }
         crate::remote_agents::PublicUrl::parse(&self.public_url)
             .context("proxy.remote_agents.public_url is not usable")?;
+        if self.acp_full_access
+            && self.approvals == claude_codex_server::agent_host::Approvals::Never
+        {
+            bail!(
+                "proxy.remote_agents.acp_full_access needs approvals = \"ask\" or \"auto\"; with \"never\", ACP agents run everything without approval"
+            )
+        }
         if self.projects.is_empty() {
             bail!("proxy.remote_agents.projects must name at least one folder")
         }

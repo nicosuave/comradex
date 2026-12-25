@@ -71,6 +71,7 @@ const ROOTS_TIMEOUT: Duration = Duration::from_secs(10);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the first call after a daemon start waits for its other services.
 const SERVICES_TIMEOUT: Duration = Duration::from_secs(5);
+const OVERRULE_TIMEOUT: Duration = Duration::from_secs(30);
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -106,6 +107,10 @@ pub struct Hello {
     pub cwd: PathBuf,
     pub session: Option<String>,
     pub sandbox: Sandbox,
+    /// Let ACP agents have full access even if `sandbox` is narrower. They
+    /// cannot be sandboxed, but ask as their provider's own rules say.
+    #[serde(default)]
+    pub acp_full_access: bool,
     pub approvals: Approvals,
     /// Hold each call until the agent finishes, for clients that run calls in
     /// the background themselves.
@@ -130,6 +135,13 @@ pub(crate) struct Config {
 struct Caller {
     session: String,
     snapshot: Value,
+}
+
+impl Caller {
+    /// Whether an automatic reviewer decides for its agents.
+    fn reviewed(&self) -> bool {
+        self.snapshot["approvalsReviewer"] == "auto_review"
+    }
 }
 
 #[derive(Clone)]
@@ -164,6 +176,34 @@ struct Pending {
     since: Instant,
 }
 
+impl Pending {
+    /// Gives the request back if the router did not say whose it is.
+    fn new(request: Request) -> Result<Self, Box<Request>> {
+        let owner = &request.params["comradexAgent"];
+        let Some(session) = owner["session"].as_str().map(str::to_owned) else {
+            return Err(Box::new(request));
+        };
+        let owners = owner["agents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|owner| {
+                Some(Owner {
+                    agent: owner["agent_id"].as_str()?.into(),
+                    name: owner["name"].as_str()?.into(),
+                    turn: owner["turn_id"].clone(),
+                })
+            })
+            .collect();
+        Ok(Self {
+            request,
+            session,
+            owners,
+            since: Instant::now(),
+        })
+    }
+}
+
 struct Question {
     pending: Pending,
     form: Value,
@@ -183,6 +223,11 @@ struct Task {
     can_ask: bool,
     questions: BTreeMap<String, Question>,
     asked: usize,
+    /// Actions the person allowed after automatic review turned them down. The
+    /// task's watcher passes them on.
+    overruled: Vec<Pending>,
+    /// The client stopped the task, so nothing may start its agent again.
+    stopping: bool,
     refusals: Vec<String>,
     changed: Arc<Notify>,
     /// Counts follow-ups that joined this task, so that a result read before
@@ -194,13 +239,15 @@ struct Task {
 struct State {
     link: Option<Link>,
     /// Replies this host waits for from Codex itself.
-    replies: HashMap<&'static str, oneshot::Sender<Value>>,
+    replies: HashMap<String, oneshot::Sender<Value>>,
     tasks: HashMap<String, Task>,
     /// Requests whose agents have no registered task yet.
     unrouted: Vec<Pending>,
     /// Files of each file change in progress; approvals do not name them.
     files: HashMap<String, Vec<String>>,
     running: HashSet<String>,
+    /// Each thread's last turn that ended.
+    ended: HashMap<String, Value>,
     idle_since: Option<Instant>,
     /// Open connections of each session, and when it last had one.
     sessions: HashMap<String, (usize, Instant)>,
@@ -309,13 +356,19 @@ fn snapshot(hello: &Hello, folders: &[PathBuf]) -> Value {
         Approvals::Never => ("never", "user"),
     };
     json!({"cwd":folders[0],"approvalPolicy":policy,"approvalsReviewer":reviewer,
-        "sandbox":sandbox,"disabledPluginIds":[],
+        "sandbox":sandbox,delegation::ACP_FULL_ACCESS:hello.acp_full_access,"disabledPluginIds":[],
         "thread":{"ephemeral":false,"projectId":null,"historyMode":null}})
 }
 
 /// The shared tools, described for a session outside Codex Desktop.
 fn tools(hello: &Hello) -> Vec<Value> {
     let access = match hello.sandbox {
+        Sandbox::ReadOnly if hello.acp_full_access => {
+            "Agents here are limited to read-only access, which only the codex harness supports, except that acp agents may have full access and ask before using it."
+        }
+        Sandbox::WorkspaceWrite if hello.acp_full_access => {
+            "Agents here may read files and write in this workspace. Only acp agents may have full access, and they ask before using it."
+        }
         Sandbox::ReadOnly => {
             "Agents here are limited to read-only access, which only the codex harness supports."
         }
@@ -446,6 +499,18 @@ impl State {
     /// refusal with the turn that asked and with the one whose task was to ask,
     /// so it is part of their results and of no others.
     fn decline(&mut self, task: Option<&str>, pending: &Pending, why: &str) {
+        if pending.request.is_denied() {
+            // The agent has its answer already; only its caller may not know.
+            if let Some(task) = task.and_then(|id| self.tasks.get_mut(id))
+                && task.refusals.len() < delegation::MAX_REFUSALS
+            {
+                task.refusals.push(format!(
+                    "{} (automatic review turned it down; {why})",
+                    pending.request.summary()
+                ));
+            }
+            return;
+        }
         let refused = format!("{} ({why})", pending.request.summary());
         let mut owners: Vec<&Owner> = pending.owners.first().into_iter().collect();
         if let Some(task) = task.and_then(|id| self.tasks.get_mut(id)) {
@@ -489,6 +554,15 @@ impl State {
             return;
         };
         let task = self.tasks.get_mut(&id).expect("the task was just found");
+        if pending.request.is_denied()
+            && task.questions.values().any(|question| {
+                let request = &question.pending.request;
+                request.is_denied() && request.params["action"] == pending.request.params["action"]
+            })
+        {
+            // The agent tried the same thing again before the person answered.
+            return;
+        }
         let why = if !task.can_ask {
             CANNOT_ASK
         } else if task.asked >= MAX_QUESTIONS {
@@ -506,6 +580,19 @@ impl State {
             "this question cannot be shown here"
         };
         self.decline(Some(&id), &pending, why);
+    }
+
+    /// Whether the person still has to answer about an action that automatic
+    /// review turned down, for a task whose agent has finished.
+    fn awaits_overruling(&self, id: &str, joined: u64) -> bool {
+        self.tasks.get(id).is_some_and(|task| {
+            task.joined == joined
+                && task.overruled.is_empty()
+                && task
+                    .questions
+                    .values()
+                    .any(|question| question.pending.request.is_denied())
+        })
     }
 
     fn drop_questions(&mut self, id: &str, why: &str, matches: impl Fn(&Question) -> bool) {
@@ -576,10 +663,22 @@ impl State {
         open.message = "Working".into();
         open.touch();
         let request = &question.pending.request;
-        self.respond(request, request.answer(response));
+        let answer = request.answer(response);
+        if !request.is_denied() {
+            self.respond(request, answer);
+        } else if answer["approved"] == true {
+            open.overruled.push(question.pending);
+        }
     }
 
     fn record(&mut self, caller: &Caller, id: &str, agent: &Value, can_ask: bool) {
+        self.open_task(caller, id, agent, can_ask);
+        if !is_running(agent) {
+            self.settle(id, agent);
+        }
+    }
+
+    fn open_task(&mut self, caller: &Caller, id: &str, agent: &Value, can_ask: bool) {
         let created = unix_time(&agent["started_at"]).unwrap_or_else(SystemTime::now);
         self.tasks.insert(
             id.to_owned(),
@@ -596,14 +695,13 @@ impl State {
                 can_ask,
                 questions: BTreeMap::new(),
                 asked: 0,
+                overruled: Vec::new(),
+                stopping: false,
                 refusals: Vec::new(),
                 changed: Arc::new(Notify::new()),
                 joined: 0,
             },
         );
-        if !is_running(agent) {
-            self.settle(id, agent);
-        }
     }
 
     /// Fail a task whose outcome the host cannot learn.
@@ -762,8 +860,9 @@ impl Host {
         {
             let mut state = self.state();
             state.link = Some(link.clone());
-            state.replies.insert(INITIALIZE_ID, ready);
-            state.replies.insert(LOGIN_ID, logged_in);
+            state.replies.clear();
+            state.replies.insert(INITIALIZE_ID.into(), ready);
+            state.replies.insert(LOGIN_ID.into(), logged_in);
             state.running.clear();
             state.unrouted.clear();
         }
@@ -944,32 +1043,18 @@ impl Host {
                     .cloned()
                     .unwrap_or_default(),
             };
-            let owner = &params["comradexAgent"];
-            let Some(session) = owner["session"].as_str() else {
-                state.respond(&request, request.decline());
-                return;
-            };
-            let owners = owner["agents"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|owner| {
-                    Some(Owner {
-                        agent: owner["agent_id"].as_str()?.into(),
-                        name: owner["name"].as_str()?.into(),
-                        turn: owner["turn_id"].clone(),
-                    })
-                })
-                .collect();
-            state.route(Pending {
-                request,
-                session: session.into(),
-                owners,
-                since: Instant::now(),
-            });
+            match Pending::new(request) {
+                Ok(pending) => state.route(pending),
+                Err(request) => state.respond(&request, request.decline()),
+            }
             return;
         }
         match method {
+            agent_approvals::REVIEWED => {
+                if let Some(Ok(pending)) = Request::denied(params).map(Pending::new) {
+                    state.route(pending);
+                }
+            }
             "serverRequest/resolved" => state.forget_request(&params["requestId"]),
             "turn/started" => {
                 if let Some(thread) = params["threadId"].as_str() {
@@ -979,6 +1064,8 @@ impl Host {
             "turn/completed" => {
                 if let Some(thread) = params["threadId"].as_str() {
                     state.running.remove(thread);
+                    let turn = params["turn"]["id"].clone();
+                    state.ended.insert(thread.into(), turn);
                 }
             }
             "item/started" if params["item"]["type"] == "fileChange" => {
@@ -1053,16 +1140,19 @@ impl Host {
                 .find(|(_, task)| task.open() && task.agent == agent_id)
                 .map(|(open, task)| {
                     task.joined += 1;
+                    task.stopping = false;
                     open.clone()
                 });
             if let Some(open) = open {
                 state.adopt(&open, can_ask);
                 return false;
             }
-            state.record(caller, &id, agent, can_ask.unwrap_or(fallback));
-            if !is_running(agent) {
+            let can_ask = can_ask.unwrap_or(fallback);
+            if !is_running(agent) && !caller.reviewed() {
+                state.record(caller, &id, agent, can_ask);
                 return true;
             }
+            state.open_task(caller, &id, agent, can_ask);
             state.reroute();
         }
         tokio::spawn(self.clone().watch(caller.clone(), id, agent_id));
@@ -1072,6 +1162,7 @@ impl Host {
     async fn watch(self: Arc<Self>, caller: Caller, id: String, agent: String) {
         let mut failures = 0;
         loop {
+            self.pass_on_overruled(&caller, &id).await;
             let arguments = json!({"agent_id":agent,"timeout_ms":POLL_INTERVAL_MS});
             let Some(joined) = self.state().tasks.get(&id).map(|task| task.joined) else {
                 return;
@@ -1094,13 +1185,23 @@ impl Host {
                     }
                 }
                 Ok(state) => {
+                    failures = 0;
+                    if caller.reviewed() {
+                        self.hear_turn_end(&agent, &state["turn_id"]).await;
+                    }
+                    // The agent may have more to do once the person answers.
+                    while self.state().awaits_overruling(&id, joined) {
+                        tokio::select! {
+                            _ = self.shutdown.cancelled() => return,
+                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        }
+                    }
                     let mut host = self.state();
                     if host
                         .tasks
                         .get(&id)
-                        .is_some_and(|task| task.joined != joined)
+                        .is_some_and(|task| task.joined != joined || !task.overruled.is_empty())
                     {
-                        failures = 0;
                         continue;
                     }
                     host.settle(&id, &state);
@@ -1115,6 +1216,88 @@ impl Host {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
+        }
+    }
+
+    /// A result can overtake what the agent's turn reported before it ended,
+    /// such as an action that was turned down. Let that arrive first.
+    async fn hear_turn_end(&self, agent: &str, turn: &Value) {
+        for _ in 0..100 {
+            if self.state().ended.get(agent) == Some(turn) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Tell agents about actions the person allowed after automatic review had
+    /// turned them down. Such an agent was told no, and may have finished since.
+    async fn pass_on_overruled(self: &Arc<Self>, caller: &Caller, id: &str) {
+        let overruled = self
+            .state()
+            .tasks
+            .get_mut(id)
+            .map(|task| std::mem::take(&mut task.overruled))
+            .unwrap_or_default();
+        for pending in overruled {
+            // The reviewer sees this approval when the agent tries again.
+            let recorded = self.overrule(&pending.request).await.is_ok();
+            let stopped = |state: &State| {
+                state
+                    .tasks
+                    .get(id)
+                    .is_none_or(|task| task.stopping || !task.open())
+            };
+            if stopped(&self.state()) {
+                return;
+            }
+            let Some(agent) = pending.owners.first() else {
+                continue;
+            };
+            let (verb, object) = pending.request.denied_action();
+            let message = format!(
+                "Automatic review turned down an action of yours. The user has now seen it and approved it. You wanted to {verb}\n{object}\n\nIf the task still needs it, do exactly that now, then finish the task and give your complete report. This approves nothing else."
+            );
+            let sent = self
+                .call(
+                    caller,
+                    "followup_task",
+                    json!({"agent_id":agent.agent,"message":message}),
+                )
+                .await;
+            // The chat of a finished agent may have been closed until now.
+            if !recorded
+                && sent.is_ok()
+                && let Err(error) = self.overrule(&pending.request).await
+            {
+                eprintln!("Could not record an approval for the reviewer: {error}");
+            }
+            if let Err(error) = sent
+                && let Some(task) = self.state().tasks.get_mut(id)
+                && task.refusals.len() < delegation::MAX_REFUSALS
+            {
+                task.refusals.push(format!(
+                    "{} (approved, but the agent could not be told: {error})",
+                    pending.request.summary()
+                ));
+            }
+        }
+    }
+
+    async fn overrule(self: &Arc<Self>, request: &Request) -> Result<()> {
+        let link = self.link().await?;
+        let id = format!("comradex-agent-host:{}", request.id);
+        let (reply, answer) = oneshot::channel();
+        self.state().replies.insert(id.clone(), reply);
+        link.input.send(
+            json!({"id":id,"method":"thread/approveGuardianDeniedAction",
+            "params":{"threadId":request.thread,"event":request.denied_event()}}),
+        )?;
+        let answer = tokio::time::timeout(OVERRULE_TIMEOUT, answer).await;
+        self.state().replies.remove(&id);
+        match answer??["error"]["message"].as_str() {
+            Some(error) => bail!("{error}"),
+            None => Ok(()),
         }
     }
 
@@ -1163,6 +1346,8 @@ impl Host {
                 return;
             };
             task.message = "Stopping".into();
+            task.stopping = true;
+            task.overruled.clear();
             task.agent.clone()
         };
         if let Err(error) = self
@@ -1183,6 +1368,7 @@ impl Host {
             // Its requests died with it; watchers restart it for open tasks.
             state.link = None;
             state.running.clear();
+            state.ended.clear();
             state.unrouted.clear();
             state.files.clear();
             for task in state.tasks.values_mut() {
@@ -2028,6 +2214,7 @@ mod tests {
             cwd: "/w".into(),
             session: None,
             sandbox,
+            acp_full_access: false,
             approvals,
             blocking: false,
             can_ask: true,

@@ -448,6 +448,72 @@ async fn outside_sessions_run_agents_as_tasks() {
 }
 
 #[tokio::test]
+async fn a_person_can_overrule_the_automatic_reviewer() {
+    let daemon = Daemon::start().await;
+    let mut claude = daemon.session("session-a", "cli", &["--approvals", "auto"]);
+    let answer = |task: &str, waiting: &Value, choice: &str| {
+        let requests = waiting["inputRequests"].as_object().unwrap();
+        assert_eq!(requests.len(), 1, "{waiting}");
+        let (key, request) = requests.iter().next().unwrap();
+        let message = request["params"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("touch /outside") && message.contains("Outside the project"),
+            "{message}"
+        );
+        json!({"taskId":task,"inputResponses":{key.as_str():{
+            "action":"accept","content":{"decision":choice}}}})
+    };
+
+    // The agent has finished by now, and goes on once the person allows it.
+    let task = claude
+        .task("spawn_agent", spawn("scout", "too risky"))
+        .await;
+    let waiting = claude.until(&task, "input_required").await;
+    let allow = answer(&task, &waiting, "Allow once");
+    claude.request("tasks/update", allow).await;
+    let done = claude.until(&task, "completed").await;
+    assert_eq!(text(&done["result"]), "Overruled: true");
+
+    // Answered only after its chat was closed, it goes on in the same sandbox.
+    let again = json!({"agent_id":"scout","message":"too risky"});
+    let task = claude.task("followup_task", again.clone()).await;
+    let waiting = claude.until(&task, "input_required").await;
+    let scout = task.split('.').nth(1).unwrap();
+    let closed = |entry: &&Value| {
+        entry["method"] == "thread/unsubscribe" && entry["params"]["threadId"] == scout
+    };
+    let before = daemon.codex_log().iter().filter(closed).count();
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while daemon.codex_log().iter().filter(closed).count() == before {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let allow = answer(&task, &waiting, "Allow once");
+    claude.request("tasks/update", allow).await;
+    let done = claude.until(&task, "completed").await;
+    let report = text(&done["result"]);
+    assert!(report.starts_with("Overruled:"), "{report}");
+
+    // Denied, its first report stands.
+    let task = claude.task("followup_task", again.clone()).await;
+    let waiting = claude.until(&task, "input_required").await;
+    let deny = answer(&task, &waiting, "Deny");
+    claude.request("tasks/update", deny).await;
+    let done = claude.until(&task, "completed").await;
+    assert_eq!(text(&done["result"]), "Codex: too risky");
+
+    // An app that cannot show the question still learns what was turned down.
+    let mut desktop = daemon.session("session-a", "claude-desktop", &["--approvals", "auto"]);
+    let task = desktop.task("followup_task", again).await;
+    let done = desktop.until(&task, "completed").await;
+    let report = text(&done["result"]);
+    assert!(
+        report.contains("run touch /outside (automatic review turned it down"),
+        "{report}"
+    );
+}
+
+#[tokio::test]
 async fn agents_have_their_own_home_and_let_go_of_finished_chats() {
     let mut daemon = Daemon::start().await;
     let own = daemon.root.path().join(".comradex/subagents");
@@ -944,6 +1010,7 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
         std::fs::create_dir(&other).unwrap();
         format!(
             "[proxy.remote_agents]\naddress = \"{address}\"\npublic_url = \"{url}\"\n\
+             acp_full_access = true\n\
              [proxy.remote_agents.projects]\nmain = {}\nother = {}\n",
             json!(path.join("project")),
             json!(other)
@@ -991,6 +1058,10 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
         schema["properties"]["project"]["enum"],
         json!(["main", "other"])
     );
+    let found = cloud.call("list_capabilities", json!({})).await;
+    let ceiling = &result(&found["result"])["caller_ceiling"];
+    assert_eq!(ceiling["sandbox"], "workspace-write", "{ceiling}");
+    assert_eq!(ceiling["acp_sandbox"], "danger-full-access", "{ceiling}");
     let missing = cloud.call("spawn_agent", spawn("scout", "hello")).await;
     assert_eq!(missing["error"]["code"], -32602, "{missing}");
 

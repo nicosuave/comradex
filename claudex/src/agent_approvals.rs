@@ -5,6 +5,8 @@ use serde_json::{Map, Value, json};
 const ALLOW_ONCE: &str = "Allow once";
 const ALLOW_SESSION: &str = "Allow for this session";
 const DENY: &str = "Deny";
+/// Sent when the automatic reviewer has decided on an agent's action.
+pub const REVIEWED: &str = "item/autoApprovalReview/completed";
 /// Claude's chats may cut a message after 4,000 characters without saying so.
 const MAX_DETAIL_CHARS: usize = 2_000;
 
@@ -28,6 +30,9 @@ enum Kind {
     Elicitation,
     /// Codex asks to use an MCP tool with an elicitation whose form is empty.
     Tool,
+    /// The automatic reviewer turned an action down. The agent already has that
+    /// answer; the person may overrule it.
+    Denied,
 }
 
 fn kind(method: &str) -> Option<Kind> {
@@ -37,6 +42,7 @@ fn kind(method: &str) -> Option<Kind> {
         "item/permissions/requestApproval" => Kind::Permissions,
         "item/tool/requestUserInput" => Kind::Questions,
         "mcpServer/elicitation/request" => Kind::Elicitation,
+        REVIEWED => Kind::Denied,
         _ => return None,
     })
 }
@@ -66,7 +72,104 @@ fn decision_schema(options: &[&str]) -> Value {
         "type":"string","title":"Decision","enum":options}},"required":["decision"]})
 }
 
+/// Text on one line, so that it cannot imitate other lines of a form.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn snake_case(name: &str) -> String {
+    let mut snake = String::new();
+    for c in name.chars() {
+        if c.is_ascii_uppercase() {
+            snake.push('_');
+        }
+        snake.push(c.to_ascii_lowercase());
+    }
+    snake
+}
+
+fn snake_case_keys(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(name, value)| (snake_case(name), snake_case_keys(value)))
+            .collect::<Map<_, _>>()
+            .into(),
+        Value::Array(items) => items.iter().map(snake_case_keys).collect(),
+        value => value.clone(),
+    }
+}
+
 impl Request {
+    /// The question for a person when the automatic reviewer turned an action
+    /// down. Reviews that ended otherwise need none.
+    pub fn denied(params: &Value) -> Option<Self> {
+        if params["review"]["status"] != "denied" {
+            return None;
+        }
+        Some(Self {
+            id: json!(format!("denied-review:{}", params["reviewId"].as_str()?)),
+            thread: params["threadId"].as_str()?.into(),
+            method: REVIEWED.into(),
+            params: params.clone(),
+            files: vec![],
+        })
+    }
+
+    pub fn is_denied(&self) -> bool {
+        self.kind() == Some(Kind::Denied)
+    }
+
+    /// What the reviewer turned down: a verb phrase and its object.
+    pub fn denied_action(&self) -> (&'static str, String) {
+        let action = &self.params["action"];
+        let text = |field: &str| {
+            action[field]
+                .as_str()
+                .unwrap_or("(not reported)")
+                .to_owned()
+        };
+        let list = |field: &str| {
+            let items = action[field].as_array().into_iter().flatten();
+            items.filter_map(Value::as_str).collect::<Vec<_>>()
+        };
+        match action["type"].as_str().unwrap_or("") {
+            "command" => ("run", text("command")),
+            // The arguments start with the program's name.
+            "execve" => (
+                "run",
+                format!("{} {}", text("program"), json!(list("argv"))),
+            ),
+            "writeStdin" => ("send input to a running command:", text("stdin")),
+            "applyPatch" => ("change", list("files").join("\n")),
+            "networkAccess" => ("connect to", text("target")),
+            "mcpToolCall" => (
+                "use the tool",
+                format!("{}/{}", text("server"), text("toolName")),
+            ),
+            "requestPermissions" => ("get the permissions", action["permissions"].to_string()),
+            _ => ("do", action.to_string()),
+        }
+    }
+
+    /// The reviewer's decision in the form that Codex takes back to overrule it.
+    pub fn denied_event(&self) -> Value {
+        let params = &self.params;
+        let mut action = snake_case_keys(&params["action"]);
+        for field in ["type", "source", "protocol"] {
+            if let Some(name) = action[field].as_str() {
+                action[field] = json!(snake_case(name));
+            }
+        }
+        json!({"id":params["reviewId"],"target_item_id":params["targetItemId"],
+            "turn_id":params["turnId"],"started_at_ms":params["startedAtMs"],
+            "completed_at_ms":params["completedAtMs"],"status":"denied",
+            "risk_level":params["review"]["riskLevel"],
+            "user_authorization":params["review"]["userAuthorization"],
+            "rationale":params["review"]["rationale"],
+            "decision_source":params["decisionSource"],"action":action})
+    }
+
     fn kind(&self) -> Option<Kind> {
         match kind(&self.method) {
             Some(Kind::Elicitation)
@@ -95,7 +198,7 @@ impl Request {
     /// One line for logs and for telling the parent what was declined.
     pub fn summary(&self) -> String {
         let line = |text: &str| {
-            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let text = one_line(text);
             let short: String = text.chars().take(200).collect();
             if short.len() < text.len() {
                 format!("{short}…")
@@ -126,6 +229,10 @@ impl Request {
                     .as_str()
                     .unwrap_or("an MCP server")
             ),
+            Some(Kind::Denied) => {
+                let (verb, object) = self.denied_action();
+                format!("{verb} {}", line(&object))
+            }
             None => self.method.clone(),
         }
     }
@@ -139,10 +246,7 @@ impl Request {
             .as_str()
             .filter(|reason| !reason.trim().is_empty())
             // The agent writes this, so keep it from imitating other lines.
-            .map(|reason| {
-                let line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-                format!("\nReason: {}", detail(&line))
-            })
+            .map(|reason| format!("\nReason: {}", detail(&one_line(reason))))
             .unwrap_or_default();
         let (message, schema) = match self.kind()? {
             Kind::Command => {
@@ -252,6 +356,23 @@ impl Request {
                     decision_schema(&[ALLOW_ONCE, DENY]),
                 )
             }
+            Kind::Denied => {
+                let (verb, object) = self.denied_action();
+                let mut message = format!(
+                    "Automatic review stopped agent \"{agent}\". It wants to {verb}\n{}",
+                    detail(&object)
+                );
+                if params["action"]["type"] == "mcpToolCall" {
+                    message.push_str("\nArguments: (not reported)");
+                }
+                if let Some(why) = params["review"]["rationale"].as_str() {
+                    message.push_str(&format!("\nReviewer: {}", detail(&one_line(why))));
+                }
+                if let Some(cwd) = params["action"]["cwd"].as_str() {
+                    message.push_str(&format!("\nFolder: {cwd}"));
+                }
+                (message, decision_schema(&[ALLOW_ONCE, DENY]))
+            }
             Kind::Elicitation => {
                 // Other approvals carry details in metadata this cannot show.
                 if params["mode"] != "form" || !params["_meta"]["codex_approval_kind"].is_null() {
@@ -306,6 +427,7 @@ impl Request {
                     .collect();
                 json!({"answers":answers})
             }
+            Some(Kind::Denied) => json!({"approved":decision == Some(ALLOW_ONCE)}),
             Some(Kind::Elicitation) if accepted => {
                 json!({"action":"accept","content":content})
             }
@@ -472,6 +594,51 @@ mod tests {
                 .form("a")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_denied_action_can_be_overruled_exactly_as_it_was() {
+        let params = json!({"threadId":"t","turnId":"u","reviewId":"r","targetItemId":null,
+            "startedAtMs":1,"completedAtMs":2,"decisionSource":"agent",
+            "review":{"status":"denied","riskLevel":"high","userAuthorization":"low",
+                "rationale":"Deletes\nFolder: /safe"},
+            "action":{"type":"command","source":"unifiedExec","command":"rm -rf ../x","cwd":"/w"}});
+        let denied = Request::denied(&params).unwrap();
+        let form = denied.form("fixer").unwrap();
+        let lines: Vec<&str> = form["message"].as_str().unwrap().lines().collect();
+        assert_eq!(
+            lines[1..],
+            [
+                "rm -rf ../x",
+                "Reviewer: Deletes Folder: /safe",
+                "Folder: /w"
+            ]
+        );
+        assert_eq!(
+            denied.denied_event(),
+            json!({"id":"r","target_item_id":null,"turn_id":"u","started_at_ms":1,
+                "completed_at_ms":2,"status":"denied","risk_level":"high",
+                "user_authorization":"low","rationale":"Deletes\nFolder: /safe",
+                "decision_source":"agent","action":{"type":"command","source":"unified_exec",
+                    "command":"rm -rf ../x","cwd":"/w"}})
+        );
+        let answer =
+            |choice: &str| denied.answer(&json!({"action":"accept","content":{"decision":choice}}));
+        assert_eq!(answer(ALLOW_ONCE)["approved"], true);
+        assert_eq!(answer(DENY)["approved"], false);
+        assert_eq!(denied.decline()["approved"], false);
+
+        let mut permissions = params.clone();
+        permissions["action"] = json!({"type":"requestPermissions",
+            "permissions":{"fileSystem":{"globScanMaxDepth":2}}});
+        assert_eq!(
+            Request::denied(&permissions).unwrap().denied_event()["action"],
+            json!({"type":"request_permissions",
+                "permissions":{"file_system":{"glob_scan_max_depth":2}}})
+        );
+        let mut approved = params;
+        approved["review"]["status"] = json!("approved");
+        assert!(Request::denied(&approved).is_none());
     }
 
     #[test]

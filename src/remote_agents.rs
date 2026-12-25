@@ -527,6 +527,7 @@ fn hello(config: &RemoteAgentsConfig, project: &str, folder: &Path) -> Hello {
         cwd: folder.to_owned(),
         session: Some(format!("remote-{project}")),
         sandbox: config.max_sandbox,
+        acp_full_access: config.acp_full_access,
         approvals: config.approvals,
         blocking: false,
         // Each request says whether its client can show a question.
@@ -617,8 +618,8 @@ async fn exchange(socket: &Path, hello: &Hello, message: &Value) -> Result<Value
 }
 
 /// What approving a chat app lets it do, for the approval page.
-fn access(sandbox: Sandbox) -> &'static str {
-    match sandbox {
+fn access(config: &RemoteAgentsConfig) -> String {
+    let access = match config.max_sandbox {
         Sandbox::ReadOnly => "run agents that can read files on this computer",
         Sandbox::WorkspaceWrite => {
             "run agents that can read files on this computer, and run commands and change files in these projects"
@@ -626,7 +627,13 @@ fn access(sandbox: Sandbox) -> &'static str {
         Sandbox::DangerFullAccess => {
             "run agents with full access to this computer: any command, any file, and the network"
         }
+    };
+    if config.acp_full_access && config.max_sandbox != Sandbox::DangerFullAccess {
+        return format!(
+            "{access}. ACP agents, such as Antigravity, can get full access to this computer when approved"
+        );
     }
+    access.to_owned()
 }
 
 #[cfg(test)]
