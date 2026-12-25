@@ -36,6 +36,13 @@ pub const REFUSED: &str = "comradexRefused";
 pub const MAX_REFUSALS: usize = 20;
 /// Asks for the result of one turn, for the agent host. Not a tool.
 pub const TURN_RESULT: &str = "comradex/turnResult";
+/// Has an agent that was stopped under its work carry it on, for the agent
+/// host. Not a tool. With `give_up`, records why it cannot instead.
+pub const CARRY_ON: &str = "comradex/carryOn";
+/// Work that was stopped longer ago is left for its session to decide on.
+const CARRY_ON_WITHIN: Duration = Duration::from_secs(86_400);
+/// Work that stops this often may itself be what stops Comradex.
+const MAX_CARRIED_ON: usize = 10;
 /// How long the result of a turn is kept after it ends.
 pub const RESULT_RETENTION: Duration = Duration::from_secs(7 * 86_400);
 pub const MAX_DEPTH: u64 = 8;
@@ -764,12 +771,38 @@ pub struct Agent {
     /// would open the chat again with the person's own default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<Value>,
+    /// Since when its work waits to be carried on, after Comradex or its
+    /// harness stopped under it. It counts as running meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<u64>,
+    /// Earlier turns of the work that `turn_id` carries on, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier_turns: Vec<String>,
+    /// What it was asked, until a turn has begun with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsent: Option<String>,
+    /// The settings of the outside session that last gave it work. Carrying
+    /// that work on is held to them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<Value>,
 }
 
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+fn process_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // ESRCH is evidence that this router owner is gone; permission errors are
+    // not evidence of death. Never interrupt another live desktop connection.
+    unsafe {
+        libc::kill(pid as i32, 0) == 0
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
 }
 
 /// A short stable mark for a turn (FNV-1a), safe in file names and task IDs.
@@ -783,10 +816,15 @@ pub fn turn_mark(turn: &str) -> String {
 impl Agent {
     pub fn begin_turn(&mut self, turn: &str) {
         if self.turn_id.as_deref() != Some(turn) {
-            self.clear_turn();
+            // Without a turn, this is the first of new work or carries on work
+            // that was set aside.
+            if self.turn_id.is_some() {
+                self.clear_turn();
+            }
             self.turn_id = Some(turn.to_owned());
-            self.started_at = Some(unix_now());
+            self.started_at.get_or_insert_with(unix_now);
         }
+        self.unsent = None;
     }
 
     /// Forget the turn that ended, before another one begins.
@@ -795,10 +833,48 @@ impl Agent {
         self.refusals.clear();
         self.started_at = None;
         self.finished_at = None;
+        self.stopped_at = None;
+        self.earlier_turns.clear();
+    }
+
+    /// Keep unfinished work to be carried on in another turn.
+    pub fn set_aside(&mut self) {
+        self.stopped_at.get_or_insert_with(unix_now);
+        self.earlier_turns.extend(self.turn_id.take());
+        self.status = "starting".into();
+    }
+
+    /// Whether nothing works on what it has not finished.
+    pub fn abandoned(&self) -> bool {
+        self.running() && (self.stopped_at.is_some() || !process_alive(self.owner_pid))
+    }
+
+    /// Why work that was set aside should not be carried on after all.
+    pub fn stale(&self) -> Option<&'static str> {
+        let stopped = self.stopped_at?;
+        if unix_now().saturating_sub(stopped) > CARRY_ON_WITHIN.as_secs() {
+            Some("that was too long ago")
+        } else if self.earlier_turns.len() > MAX_CARRIED_ON {
+            Some("it had been carried on too often")
+        } else {
+            None
+        }
+    }
+
+    /// Whether `mark` is that of the current work.
+    fn has_turn(&self, mark: &str) -> bool {
+        self.turns().any(|turn| turn_mark(turn) == mark)
+    }
+
+    /// The turns of the current work, oldest first.
+    fn turns(&self) -> impl Iterator<Item = &String> {
+        self.earlier_turns.iter().chain(&self.turn_id)
     }
 
     pub fn note_finished(&mut self) {
         if !self.running() {
+            self.stopped_at = None;
+            self.unsent = None;
             self.finished_at.get_or_insert_with(unix_now);
         }
     }
@@ -869,6 +945,11 @@ impl Agent {
         if self.serves_external() {
             // The agent host tells one task's result from the next by turn.
             value["turn_id"] = json!(self.turn_id);
+            // Work keeps its task when another turn carries it on.
+            value["task_turn"] = json!(self.turns().next());
+            if self.stopped_at.is_some() {
+                value["set_aside"] = json!(true);
+            }
             value["started_at"] = json!(self.started_at);
             value["finished_at"] = json!(self.finished_at);
         }
@@ -1028,17 +1109,16 @@ impl Registry {
             return Ok(());
         };
         // First, so that no later turn replaces a result that was not kept.
-        if agent.serves_external()
-            && !agent.running()
-            && let Some(turn) = &agent.turn_id
-        {
+        if agent.serves_external() && !agent.running() {
             let results = directory.join(RESULTS);
-            fs::create_dir_all(&results)?;
-            let path = Self::result_path(directory, &agent.id, &turn_mark(turn));
-            let new = !path.exists();
-            Self::write(&results, &path, &serde_json::to_vec(&agent.state())?)?;
-            if new {
-                Self::prune_results(&results);
+            for turn in agent.turns() {
+                fs::create_dir_all(&results)?;
+                let path = Self::result_path(directory, &agent.id, &turn_mark(turn));
+                let new = !path.exists();
+                Self::write(&results, &path, &serde_json::to_vec(&agent.state())?)?;
+                if new {
+                    Self::prune_results(&results);
+                }
             }
         }
         Self::write(
@@ -1072,11 +1152,7 @@ impl Registry {
     /// turn. `None` if it had no such turn or the result is no longer kept.
     pub fn turn_state(&self, id: &str, mark: &str) -> Option<Value> {
         let agent = self.agents.get(id)?;
-        if agent
-            .turn_id
-            .as_deref()
-            .is_some_and(|turn| turn_mark(turn) == mark)
-        {
+        if agent.has_turn(mark) {
             return Some(agent.state());
         }
         if mark.len() != 16 || !mark.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -1150,6 +1226,19 @@ impl Registry {
         self.agents
             .values()
             .find(|agent| agent.parent == caller && agent.name == name)
+    }
+    /// What the outside session that an agent works for allowed it, or allowed
+    /// the agent that started it.
+    pub fn access<'a>(&'a self, agent: &'a Agent) -> Option<&'a Value> {
+        let mut current = Some(agent);
+        for _ in 0..=MAX_DEPTH {
+            let agent = current?;
+            if agent.access.is_some() {
+                return agent.access.as_ref();
+            }
+            current = self.agents.get(&agent.parent);
+        }
+        None
     }
     pub fn related(&self, agent: &Agent, ancestor: &str, any_depth: bool) -> bool {
         if !any_depth {

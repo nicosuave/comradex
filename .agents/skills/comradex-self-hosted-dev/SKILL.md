@@ -31,6 +31,9 @@ regardless of the CLI's `--config` argument.
 - For live protocol tests, run the candidate with `--config <test-config> serve`.
   Use separate config, state, control socket, logs, listener ports, and secrets.
   Set `agents_home` too; its default is shared with the installed service.
+- A test daemon copies an enabled remote-control registration from its
+  `plugin_home`. When that is the real `~/.codex`, first put a
+  `remote-control.json` with `"enabled": false` in the test root.
 - Point only test client processes at that daemon. Keep the working agent and
   normal client settings on the serving relay.
 - Use inbound accounts when they cover the behavior. Managed-account tests need

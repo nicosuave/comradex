@@ -108,6 +108,37 @@ fn complete(thread: &str, turn: &str, text: &str, status: &str, histories: &Hist
     emit(json!({"method":"turn/completed","params":{"threadId":thread,"turn":turn}}));
 }
 
+/// Genuine Codex keeps threads on disk. Only tests that restart it need that.
+struct Disk(Option<std::path::PathBuf>);
+
+impl Disk {
+    fn new(log: Option<&std::ffi::OsStr>, home: Option<&str>) -> Self {
+        Self(log.map(|log| {
+            let home = home.unwrap_or_default().replace('/', "-");
+            std::path::PathBuf::from(format!("{}{home}.threads", log.to_string_lossy()))
+        }))
+    }
+
+    fn load(&self) -> Option<Value> {
+        serde_json::from_slice(&std::fs::read(self.0.as_ref()?).ok()?).ok()
+    }
+
+    fn save(
+        &self,
+        serial: u64,
+        threads: &[Value],
+        effective: &HashMap<String, Value>,
+        histories: &Histories,
+    ) {
+        if let Some(path) = &self.0 {
+            let histories = &*histories.lock().unwrap();
+            let state = json!({"serial":serial,"threads":threads,"effective":effective,
+                "histories":histories});
+            std::fs::write(path, state.to_string()).unwrap();
+        }
+    }
+}
+
 fn substitute(value: &mut Value, agent: &str) {
     match value {
         Value::String(text) if text == "$agent" => *text = agent.into(),
@@ -290,6 +321,21 @@ fn main() {
     let home = std::env::var("CODEX_HOME").ok();
     let mut renewals = HashMap::<String, (String, String)>::new();
     let mut closing = std::collections::HashSet::<String>::new();
+    let disk = Disk::new(log.as_deref(), home.as_deref());
+    if let Some(saved) = disk.load() {
+        serial = saved["serial"].as_u64().unwrap();
+        threads = saved["threads"].as_array().unwrap().clone();
+        effective = serde_json::from_value(saved["effective"].clone()).unwrap();
+        let mut kept: HashMap<String, Vec<Value>> =
+            serde_json::from_value(saved["histories"].clone()).unwrap();
+        for turn in kept.values_mut().flatten() {
+            if turn["status"] == "inProgress" {
+                turn["status"] = json!("interrupted");
+            }
+        }
+        *histories.lock().unwrap() = kept;
+        closed.extend(threads.iter().map(|t| t["id"].as_str().unwrap().to_owned()));
+    }
     for line in io::stdin().lock().lines() {
         let line = match line {
             Ok(line) => line,
@@ -303,6 +349,7 @@ fn main() {
             }
             Err(error) => panic!("read fake codex stdin: {error}"),
         };
+        disk.save(serial, &threads, &effective, &histories);
         let message: Value = serde_json::from_str(&line).unwrap();
         let Some(method) = message["method"].as_str() else {
             if let Some(call_id) = pending_cua_elicit.remove(message["id"].as_str().unwrap_or("")) {
@@ -573,6 +620,7 @@ fn main() {
                             .entry(thread_id.into())
                             .or_default()
                             .push(turn.clone());
+                        disk.save(serial, &threads, &effective, &histories);
                         emit(json!({"id": id, "result": {"turn": turn}}));
                         emit(
                             json!({"method": "turn/started", "params": {"threadId": thread_id, "turn": turn}}),

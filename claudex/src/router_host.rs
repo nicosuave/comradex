@@ -334,6 +334,8 @@ pub struct HostConfig<'a> {
         Option<tokio::sync::watch::Receiver<crate::orchestrator::PoolPressureSnapshot>>,
     pub remote_control: Option<RemoteControlSeed>,
     pub agent_home: crate::agent_home::AgentHome,
+    /// The sessions of chats over the network, as configured now.
+    pub remote_sessions: Arc<[crate::agent_host::Hello]>,
 }
 
 struct ClientContext {
@@ -376,6 +378,7 @@ pub async fn serve(config: HostConfig<'_>, shutdown: CancellationToken) -> Resul
         pool_pressure,
         remote_control,
         agent_home,
+        remote_sessions,
     } = config;
     let (remote, _remote_guard) = bind_private_socket(&remote_socket(root)).await?;
     let (local, _local_guard) = bind_private_socket(&socket(root)).await?;
@@ -401,6 +404,7 @@ pub async fn serve(config: HostConfig<'_>, shutdown: CancellationToken) -> Resul
             agents: agents.clone(),
             pool_pressure: pool_pressure.clone(),
             shared_orchestration: shared_orchestration.clone(),
+            remote_sessions,
         },
         agent_home,
         shutdown.child_token(),
@@ -816,6 +820,7 @@ mod tests {
                         pool_pressure: None,
                         remote_control: None,
                         agent_home: crate::agent_home::AgentHome::fixture(&root),
+                        remote_sessions: Arc::default(),
                     },
                     shutdown,
                 )

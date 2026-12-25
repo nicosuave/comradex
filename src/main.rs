@@ -801,13 +801,14 @@ async fn remote_agents(config_path: &Path, new_key: bool, revoke_all: bool) -> R
             (&config.proxy.remote_agents, &config.proxy.codex_app_server)
         else {
             bail!(
-                "Agents that chats started may still be running, because the configuration no longer has them; run `comradex service restart` to stop all agents"
+                "Agents that chats started may still be running, because the configuration no longer has them; run `comradex service restart` to stop them"
             )
         };
         let socket = claude_codex_server::agent_host::socket(&host.root);
-        let stopped = remote_agents::stop_agents(remote, &socket).await.context(
-            "Agents may still be running; run `comradex service restart` to stop all agents",
-        )?;
+        let facades = desktop_service::agent_facades(host);
+        let stopped = remote_agents::stop_agents(remote, &socket, &facades)
+            .await
+            .context("Agents may still be running; try again, or stop them from a chat")?;
         println!("Stopped {stopped} agent(s)");
         return Ok(());
     }
@@ -934,15 +935,22 @@ async fn serve(path: &Path) -> Result<()> {
         claude_codex_server::orchestrator::PoolPressureSnapshot::default(),
     );
     #[cfg(unix)]
-    let desktop_config = load_config(path)?
-        .proxy
-        .codex_app_server
-        .filter(|config| !config.paused);
+    let proxy = load_config(path)?.proxy;
+    #[cfg(unix)]
+    let remote_sessions = proxy
+        .remote_agents
+        .as_ref()
+        .map(comradex::remote_agents::sessions)
+        .unwrap_or_default()
+        .into();
+    #[cfg(unix)]
+    let desktop_config = proxy.codex_app_server.filter(|config| !config.paused);
     #[cfg(unix)]
     if let Some(desktop) = desktop_config.clone() {
         desktop_tasks.spawn(desktop_service::serve(
             desktop,
             Some(pool_pressure_rx),
+            remote_sessions,
             shutdown.child_token(),
         ));
     }

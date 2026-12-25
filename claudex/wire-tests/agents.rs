@@ -105,6 +105,11 @@ impl Daemon {
     }
 
     async fn restart(&mut self) {
+        self.stop().await;
+        self.process = Self::serve(self.root.path()).await;
+    }
+
+    async fn stop(&mut self) {
         assert_eq!(
             unsafe { libc::kill(self.process.id().unwrap() as _, libc::SIGTERM) },
             0
@@ -116,7 +121,30 @@ impl Daemon {
                 .unwrap()
                 .success()
         );
-        self.process = Self::serve(self.root.path()).await;
+    }
+
+    /// The saved record of an agent.
+    fn record(&self, task: &str) -> Value {
+        serde_json::from_slice(&std::fs::read(self.record_path(task)).unwrap()).unwrap()
+    }
+
+    fn record_path(&self, task: &str) -> std::path::PathBuf {
+        let id = task.split('.').nth(1).unwrap();
+        self.root.path().join(format!(
+            ".comradex/subagents/sockets/app-server-control.agents/{id}.json"
+        ))
+    }
+
+    async fn recorded(&self, task: &str, status: &str) -> Value {
+        let deadline = tokio::time::Instant::now() + DEADLINE;
+        loop {
+            let record = self.record(task);
+            if record["status"] == status {
+                return record;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{record:#}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     fn session(&self, id: &str, entrypoint: &str, args: &[&str]) -> Session {
@@ -226,6 +254,9 @@ impl Session {
         }
     }
 }
+
+/// How the fake Codex reports a turn that carries on earlier work.
+const CARRIED_ON: &str = "Codex: Comradex restarted while you were working";
 
 fn text(result: &Value) -> &str {
     result["content"][0]["text"].as_str().unwrap()
@@ -432,7 +463,7 @@ async fn outside_sessions_run_agents_as_tasks() {
         let reply = claude.request("tasks/get", json!({"taskId":sixth})).await;
         assert!(reply.get("error").is_none(), "{reply}");
         if reply["result"]["status"] != "working" {
-            assert_ne!(reply["result"]["status"], "completed", "{reply}");
+            assert_eq!(reply["result"]["status"], "completed", "{reply}");
             break;
         }
         assert!(tokio::time::Instant::now() < deadline, "{reply}");
@@ -651,6 +682,189 @@ async fn a_session_without_an_id_keeps_its_agents_across_a_restart() {
     assert_eq!(text(&done["result"]), "Codex: hello");
     let listed = result(&claude.call("list_agents", json!({})).await);
     assert_eq!(listed["agents"][0]["name"], "scout", "{listed}");
+}
+
+#[tokio::test]
+async fn agents_carry_on_after_a_restart() {
+    let mut daemon = Daemon::start().await;
+    let mut claude = daemon.session("session-a", "cli", &["--max-sandbox", "read-only"]);
+    let task = claude.task("spawn_agent", spawn("scout", "hang")).await;
+    let stopped = claude.task("spawn_agent", spawn("stopped", "hang")).await;
+    claude
+        .request("tasks/cancel", json!({"taskId":stopped}))
+        .await;
+    claude.until(&stopped, "cancelled").await;
+
+    // Nobody has to be connected for the agent to carry on.
+    drop(claude);
+    daemon.stop().await;
+    let record = daemon.record(&task);
+    assert_eq!(record["status"], "starting", "{record:#}");
+    assert!(record["stopped_at"].is_u64(), "{record:#}");
+    let before = daemon.codex_log().len();
+    daemon.process = Daemon::serve(daemon.root.path()).await;
+    daemon.recorded(&task, "completed").await;
+
+    // It got the same chat and access, and one more turn.
+    let log = daemon.codex_log().split_off(before);
+    let asked = |method: &str| -> Vec<&Value> {
+        log.iter()
+            .filter(|entry| entry["method"] == method)
+            .collect()
+    };
+    let opened = asked("thread/resume");
+    assert_eq!(opened.len(), 1, "{log:#?}");
+    assert_eq!(opened[0]["params"]["sandbox"], "read-only", "{log:#?}");
+    assert_eq!(asked("turn/start").len(), 1, "{log:#?}");
+    assert_eq!(asked("thread/start").len(), 0, "{log:#?}");
+
+    // The task from before has the result, also once the agent did other work.
+    let mut claude = daemon.session("session-a", "cli", &["--max-sandbox", "read-only"]);
+    let done = claude.until(&task, "completed").await;
+    assert!(text(&done["result"]).starts_with(CARRIED_ON), "{done}");
+    let again = json!({"agent_id":"scout","message":"again"});
+    let next = claude.task("followup_task", again).await;
+    assert_ne!(next, task);
+    let other = claude.until(&next, "completed").await;
+    assert_eq!(text(&other["result"]), "Codex: again");
+    daemon.restart().await;
+    assert_eq!(claude.until(&task, "completed").await, done);
+    claude.until(&stopped, "cancelled").await;
+}
+
+#[tokio::test]
+async fn a_whole_tree_of_agents_carries_on() {
+    let mut daemon = Daemon::start().await;
+    let mut claude = daemon.session("session-a", "cli", &[]);
+    let script = json!([
+        {"tool":"spawn_agent","arguments":{
+            "name":"nested","harness":"claude","model":"opus","message":"hang"}},
+        {"tool":"wait_agent","arguments":{"agent_id":"$agent"}}
+    ]);
+    let script = format!("delegate-script:{script}");
+    let lead = claude.task("spawn_agent", spawn("lead", &script)).await;
+    let nested = loop {
+        let listed = result(&claude.call("list_agents", json!({})).await);
+        let agents = listed["agents"].as_array().unwrap().clone();
+        let running = |agent: &Value| agent["name"] == "nested" && agent["status"] == "running";
+        if let Some(agent) = agents.into_iter().find(running) {
+            break agent["agent_id"].as_str().unwrap().to_owned();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let before = daemon.record(&format!("nested.{nested}."))["turn_id"].clone();
+    daemon.restart().await;
+    let done = claude.until(&lead, "completed").await;
+    assert!(text(&done["result"]).starts_with(CARRIED_ON), "{done}");
+    let record = daemon
+        .recorded(&format!("nested.{nested}."), "completed")
+        .await;
+    assert_eq!(record["earlier_turns"], json!([before]), "{record:#}");
+    assert!(
+        record["report"]
+            .as_str()
+            .unwrap()
+            .contains("Comradex restarted"),
+        "{record:#}"
+    );
+}
+
+#[tokio::test]
+async fn agents_carry_on_when_codex_or_the_service_crashes() {
+    let mut daemon = Daemon::start().await;
+    let mut claude = daemon.session("session-a", "cli", &[]);
+    let task = claude.task("spawn_agent", spawn("scout", "hang")).await;
+    let codex = daemon.record(&task)["owner_pid"].as_i64().unwrap();
+    assert_eq!(unsafe { libc::kill(codex as _, libc::SIGKILL) }, 0);
+    let done = claude.until(&task, "completed").await;
+    assert!(text(&done["result"]).starts_with(CARRIED_ON), "{done}");
+
+    let hang = json!({"agent_id":"scout","message":"hang"});
+    let task = claude.task("followup_task", hang).await;
+    daemon.process.kill().await.unwrap();
+    daemon.process = Daemon::serve(daemon.root.path()).await;
+    let done = claude.until(&task, "completed").await;
+    assert!(text(&done["result"]).starts_with(CARRIED_ON), "{done}");
+}
+
+#[tokio::test]
+async fn acp_agents_know_their_task_after_a_restart() {
+    let mut daemon = Daemon::start_with(|path| {
+        let mut acp = Facade::fake_acp(path, "agy");
+        acp.model = "fake-a".into();
+        acp.include_models.clear();
+        let config = claude_codex_server::local_acp::LocalAcp::config_path(path);
+        std::fs::write(config, serde_json::to_vec(&acp).unwrap()).unwrap();
+        String::new()
+    })
+    .await;
+    let mut claude = daemon.session("session-a", "cli", &["--max-sandbox", "danger-full-access"]);
+    let start =
+        |message: &str| json!({"name":message,"harness":"acp","model":"fake-a","message":message});
+    let working = claude.task("spawn_agent", start("hang")).await;
+    let silent = claude.task("spawn_agent", start("hang-silently")).await;
+    let store = daemon.root.path().join("native-acp");
+    let sessions = || -> Vec<Value> {
+        std::fs::read_dir(&store)
+            .into_iter()
+            .flatten()
+            .map(|file| std::fs::read(file.unwrap().path()).unwrap())
+            .filter_map(|session| serde_json::from_slice(&session).ok())
+            .collect()
+    };
+    let has = |session: &Value, message: &str| {
+        let prompts = session["prompts"].as_array().unwrap();
+        let blocks = prompts.iter().flat_map(|p| p.as_array().unwrap());
+        blocks.filter(|block| block["text"] == message).count() == 1
+    };
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while !sessions().iter().any(|session| has(session, "hang")) {
+        assert!(tokio::time::Instant::now() < deadline, "{:#?}", sessions());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Let the facade read what the agent did.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    daemon.restart().await;
+
+    for (task, original) in [(working, "hang"), (silent, "hang-silently")] {
+        let done = claude.until(&task, "completed").await;
+        assert_eq!(done["result"]["isError"], false, "{done}");
+        let report = text(&done["result"]);
+        assert!(
+            report.starts_with("Echo: Comradex restarted while you were working"),
+            "{report}"
+        );
+        // Its session has the task, once, before the request to carry on.
+        let known = sessions()
+            .iter()
+            .filter(|session| session["replies"].as_array().unwrap().len() == 1)
+            .filter(|session| has(session, original))
+            .count();
+        assert_eq!(known, 1, "{original}: {:#?}", sessions());
+    }
+}
+
+#[tokio::test]
+async fn work_that_cannot_be_carried_on_says_why() {
+    let mut daemon = Daemon::start().await;
+    let mut claude = daemon.session("session-a", "cli", &[]);
+    let task = claude.task("spawn_agent", spawn("scout", "hang")).await;
+    daemon.stop().await;
+    let mut record = daemon.record(&task);
+    record["stopped_at"] = json!(1);
+    std::fs::write(daemon.record_path(&task), record.to_string()).unwrap();
+    daemon.process = Daemon::serve(daemon.root.path()).await;
+    let done = claude.until(&task, "completed").await;
+    assert_eq!(done["result"]["isError"], true, "{done}");
+    let why = text(&done["result"]);
+    assert!(
+        why.contains("Comradex restarted") && why.contains("too long ago"),
+        "{why}"
+    );
+    let again = json!({"agent_id":"scout","message":"again"});
+    let next = claude.task("followup_task", again).await;
+    let done = claude.until(&next, "completed").await;
+    assert_eq!(text(&done["result"]), "Codex: again");
 }
 
 #[tokio::test]
@@ -1028,11 +1242,13 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
     };
     ready().await;
     let config = daemon.root.path().join("comradex.toml");
+    let daemon_home = &daemon.root.path().to_owned();
     let command = async |option: &str| {
         let output = Command::new(env!("CARGO_BIN_EXE_comradex"))
             .arg("--config")
             .arg(&config)
             .args(["remote-agents", option])
+            .env("HOME", daemon_home)
             .output()
             .await
             .unwrap();
@@ -1216,4 +1432,18 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
     assert_ne!(new_key(&revoked), key);
     let cloud = Remote::connect(&url, &new_key(&revoked)).await;
     cloud.until(&hanging, "cancelled").await;
+
+    // Nor is their work carried on if the service was not running meanwhile.
+    let started = cloud
+        .call("spawn_agent", within(spawn("late", "hang"), "main"))
+        .await;
+    let late = started["result"]["taskId"].as_str().unwrap().to_owned();
+    daemon.stop().await;
+    let revoked = command("--revoke-all").await;
+    assert!(revoked.contains("Stopped 1 "), "{revoked}");
+    assert_eq!(daemon.record(&late)["status"], "interrupted");
+    daemon.process = Daemon::serve(daemon.root.path()).await;
+    let done = local.until(&kept, "completed").await;
+    assert!(text(&done["result"]).starts_with(CARRIED_ON), "{done}");
+    assert_eq!(daemon.record(&late)["status"], "interrupted");
 }
