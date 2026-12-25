@@ -340,6 +340,7 @@ fn native_profile_preserves_configured_authentication() {
         &dir.path().join("state"),
         dir.path(),
         &uuid::Uuid::new_v4().to_string(),
+        None,
     )
     .unwrap();
     let executable = std::env::var_os("CLAUDE_BINARY").unwrap_or_else(|| "claude".into());

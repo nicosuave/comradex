@@ -73,6 +73,7 @@ fn pending_history_search_leaves_the_facade_free_to_serve_requests() {
                     extra_args: vec![],
                     initialize_timeout: Duration::from_secs(3),
                     protocol: Default::default(),
+                    home: None,
                 },
                 default_cwd: dir.path().into(),
                 default_model: "opus".into(),

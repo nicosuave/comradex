@@ -5,6 +5,10 @@
 //! host is an MCP server: work runs as MCP tasks where the client supports
 //! them. All sessions share one router connection, so agents keep running when
 //! a session or its relay ends.
+//!
+//! Agents work in a home of their own, out of the person's chat lists. An
+//! agent the person wants to open in the Codex app is started in the usual
+//! home instead, over a second connection.
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
@@ -32,6 +36,7 @@ use tokio_util::{
 
 use crate::{
     agent_approvals::{self, Request},
+    agent_home::{self, AgentHome},
     delegation,
     local_acp::{HostedAcp, LocalAcp},
     router::{self, Connection, ExternalCall, NativeEnvironment},
@@ -45,6 +50,10 @@ const INVALID_PARAMS: i64 = -32602;
 const METHOD_NOT_FOUND: i64 = -32601;
 const UNAVAILABLE: i64 = -32000;
 const INITIALIZE_ID: &str = "comradex-agent-host-initialize";
+const LOGIN_ID: &str = "comradex-agent-host-login";
+const RENEW_LOGIN: &str = "account/chatgptAuthTokens/refresh";
+/// Asks for an agent the person can open in the Codex app.
+const SHOW: &str = "show_in_codex";
 const MAX_LINE: usize = 4 * 1024 * 1024;
 const MAX_CLIENTS: usize = 256;
 /// Clients ignore further questions on the same task.
@@ -184,7 +193,8 @@ struct Task {
 #[derive(Default)]
 struct State {
     link: Option<Link>,
-    initialized: Option<oneshot::Sender<Value>>,
+    /// Replies this host waits for from Codex itself.
+    replies: HashMap<&'static str, oneshot::Sender<Value>>,
     tasks: HashMap<String, Task>,
     /// Requests whose agents have no registered task yet.
     unrouted: Vec<Pending>,
@@ -198,6 +208,9 @@ struct State {
 
 struct Host {
     config: Config,
+    /// Where these agents live, unless in the person's own homes.
+    home: Option<AgentHome>,
+    services: tokio::sync::Mutex<JoinSet<Result<()>>>,
     state: Mutex<State>,
     starting: tokio::sync::Mutex<()>,
     clients: AtomicUsize,
@@ -324,6 +337,8 @@ fn tools(hello: &Hello) -> Vec<Value> {
                     .expect("tool schemas have properties");
                 properties.remove("notify_parent");
                 properties.remove("idempotency_key");
+                properties.insert(SHOW.into(), json!({"type":"boolean","description":
+                    "Set only when the person asks for a chat they can open and continue in the Codex app. Agents stay out of the app's chat list otherwise."}));
                 properties["name"]["description"] = json!(
                     "Short unique name for the agent. Use it to address the agent in the other tools."
                 );
@@ -721,6 +736,12 @@ impl Host {
         {
             return Ok(link);
         }
+        let mut codex_args = agent_home::codex_args([]);
+        if let Some(home) = &self.home {
+            self.open_home(home).await?;
+            codex_args = home.codex_args();
+        }
+        let codex_home = self.home.as_ref().map(AgentHome::codex_home);
         let mut services = vec![self.config.facade.clone()];
         if let Some(root) = LocalAcp::root_for_socket(&self.config.facade) {
             services.extend(self.config.agents.iter().map(|agent| agent.socket(root)));
@@ -737,10 +758,12 @@ impl Host {
             closed: CancellationToken::new(),
         };
         let (ready, initialized) = oneshot::channel();
+        let (logged_in, login_reply) = oneshot::channel();
         {
             let mut state = self.state();
             state.link = Some(link.clone());
-            state.initialized = Some(ready);
+            state.replies.insert(INITIALIZE_ID, ready);
+            state.replies.insert(LOGIN_ID, logged_in);
             state.running.clear();
             state.unrouted.clear();
         }
@@ -751,7 +774,7 @@ impl Host {
             let result = router::run_connection(
                 Connection {
                     codex: &config.codex,
-                    args: &["app-server".into()],
+                    args: &codex_args,
                     claude_socket: Some(config.facade.clone()),
                     codex_connection: None,
                     codex_ws_socket: None,
@@ -763,6 +786,7 @@ impl Host {
                     native_environment: Some(NativeEnvironment {
                         cwd: &config.cwd,
                         path: config.path.as_deref(),
+                        codex_home: codex_home.as_deref(),
                     }),
                     hosted_agents: Some(&config.agents),
                     pool_pressure: config.pool_pressure.clone(),
@@ -807,10 +831,31 @@ impl Host {
                     "clientInfo":{"name":delegation::EXTERNAL_CLIENT,"title":"Comradex Agents",
                         "version":env!("CARGO_PKG_VERSION")},
                     "capabilities":{"experimentalApi":true}}}))?;
-            let response = initialized.await?;
-            if let Some(error) = response["error"]["message"].as_str() {
+            let login = async {
+                match &self.home {
+                    Some(home) => Some(home.login(false).await),
+                    None => None,
+                }
+            };
+            let (response, login) = tokio::join!(initialized, login);
+            if let Some(error) = response?["error"]["message"].as_str() {
                 bail!("{error}");
             }
+            // Codex may use a provider that needs no sign-in, so go on without.
+            match login {
+                Some(Ok(login)) => {
+                    link.input.send(
+                        json!({"id":LOGIN_ID,"method":"account/login/start","params":login}),
+                    )?;
+                    if let Some(error) = login_reply.await?["error"]["message"].as_str() {
+                        eprintln!("Codex agents have no sign-in: {error}");
+                    }
+                }
+                Some(Err(error)) => eprintln!("Codex agents have no sign-in: {error:#}"),
+                None => {}
+            }
+            // Signing in reloads Codex's settings, which fails what the router
+            // asks for as soon as the connection is initialized.
             link.input.send(json!({"method":"initialized"}))?;
             Ok(())
         };
@@ -828,16 +873,57 @@ impl Host {
         Ok(link)
     }
 
-    fn router_message(&self, message: Value) {
+    /// Serve Claude and ACP agents from their own home, once it is needed.
+    async fn open_home(&self, home: &AgentHome) -> Result<()> {
+        let mut services = self.services.lock().await;
+        let mut stopped = services.is_empty();
+        while let Some(result) = services.try_join_next() {
+            stopped = true;
+            eprintln!("A service for agents stopped: {result:?}");
+        }
+        home.prepare().context("Prepare the agents' home")?;
+        if stopped {
+            services.shutdown().await;
+            *services = home.serve(&self.shutdown);
+        }
+        Ok(())
+    }
+
+    /// The person's own Codex renews the sign-in; agents only borrow it.
+    async fn renew_login(self: Arc<Self>, id: Value) {
+        let login = match &self.home {
+            Some(home) => home.login(true).await,
+            None => Err(anyhow::anyhow!("these agents use the person's own home")),
+        };
+        self.state().send(match login {
+            Ok(mut login) => {
+                login
+                    .as_object_mut()
+                    .expect("login parameters")
+                    .remove("type");
+                json!({"id":id,"result":login})
+            }
+            Err(error) => {
+                json!({"id":id,"error":{"code":UNAVAILABLE,"message":format!("{error:#}")}})
+            }
+        });
+    }
+
+    fn router_message(self: &Arc<Self>, message: Value) {
         let mut state = self.state();
         let Some(method) = message["method"].as_str() else {
-            if message["id"] == INITIALIZE_ID
-                && let Some(ready) = state.initialized.take()
-            {
-                let _ = ready.send(message);
+            let waiting = message["id"]
+                .as_str()
+                .and_then(|id| state.replies.remove(id));
+            if let Some(waiting) = waiting {
+                let _ = waiting.send(message);
             }
             return;
         };
+        if method == RENEW_LOGIN {
+            tokio::spawn(self.clone().renew_login(message["id"].clone()));
+            return;
+        }
         let params = &message["params"];
         if let Some(id) = message.get("id") {
             if !agent_approvals::supported(method) {
@@ -1148,6 +1234,76 @@ impl Host {
         }
     }
 
+    /// The agents recorded here, also before anything has used them.
+    fn registry(&self) -> delegation::Registry {
+        let directory = self.config.facade.with_extension("agents");
+        if !directory.is_dir() {
+            return delegation::Registry::default();
+        }
+        delegation::Registry::open(directory).unwrap_or_else(|error| {
+            eprintln!("Cannot read agents: {error:#}");
+            delegation::Registry::default()
+        })
+    }
+
+    fn has_agent(&self, session: &str, target: &str) -> bool {
+        let registry = self.registry();
+        registry.target(session, target).is_ok() || registry.named(session, target).is_some()
+    }
+}
+
+/// Both places an outside session's agents can be.
+struct Hosts {
+    agents: Arc<Host>,
+    /// Agents the person sees as chats in the Codex app, and those from before
+    /// agents had a home of their own.
+    chats: Arc<Host>,
+}
+
+impl Hosts {
+    fn all(&self) -> [&Arc<Host>; 2] {
+        [&self.agents, &self.chats]
+    }
+
+    fn with(&self, session: &str, target: &str) -> &Arc<Host> {
+        if self.chats.has_agent(session, target) {
+            &self.chats
+        } else {
+            &self.agents
+        }
+    }
+
+    /// The host for a tool call. Takes out what only this choice needs.
+    fn choose(
+        &self,
+        session: &str,
+        name: &str,
+        arguments: &mut Value,
+    ) -> Result<&Arc<Host>, String> {
+        if name != "spawn_agent" {
+            return Ok(self.with(session, arguments["agent_id"].as_str().unwrap_or("")));
+        }
+        let show = match arguments.as_object_mut().and_then(|a| a.remove(SHOW)) {
+            None => false,
+            Some(Value::Bool(show)) => show,
+            Some(_) => return Err(format!("{SHOW} must be true or false")),
+        };
+        let (host, other) = if show {
+            (&self.chats, &self.agents)
+        } else {
+            (&self.agents, &self.chats)
+        };
+        // A name means one agent, wherever it is.
+        if let Some(agent) = arguments["name"].as_str()
+            && other.has_agent(session, agent)
+        {
+            return Err(format!(
+                "This session already has an agent named \"{agent}\". Use followup_task to give it more work, or choose another name."
+            ));
+        }
+        Ok(host)
+    }
+
     async fn client(self: Arc<Self>, stream: UnixStream) -> Result<()> {
         let (read, mut write) = stream.into_split();
         let mut lines = FramedRead::new(read, LinesCodec::new_with_max_length(MAX_LINE));
@@ -1182,7 +1338,7 @@ impl Host {
             folders: Mutex::default(),
             tools: tools(&hello),
             hello,
-            host: self,
+            hosts: self,
             out,
             answers: Mutex::default(),
             calls: Mutex::default(),
@@ -1191,17 +1347,17 @@ impl Host {
             has_roots: AtomicBool::new(false),
         });
         let session = format!("{}{}", delegation::EXTERNAL_PREFIX, client.session);
-        client
-            .host
-            .state()
-            .sessions
-            .entry(session.clone())
-            .or_insert((0, Instant::now()))
-            .0 += 1;
+        for host in client.hosts.all() {
+            host.state()
+                .sessions
+                .entry(session.clone())
+                .or_insert((0, Instant::now()))
+                .0 += 1;
+        }
         loop {
             // A read error ends the session like a close, with its cleanup.
             let line = tokio::select! {
-                _ = client.host.shutdown.cancelled() => break,
+                _ = client.hosts.agents.shutdown.cancelled() => break,
                 line = lines.next() => match line {
                     Some(Ok(line)) => line,
                     _ => break,
@@ -1216,9 +1372,11 @@ impl Host {
         writer.abort();
         let _ = writer.await;
         client.answers().clear();
-        if let Some((open, last)) = client.host.state().sessions.get_mut(&session) {
-            *open -= 1;
-            *last = Instant::now();
+        for host in client.hosts.all() {
+            if let Some((open, last)) = host.state().sessions.get_mut(&session) {
+                *open -= 1;
+                *last = Instant::now();
+            }
         }
         Ok(())
     }
@@ -1226,7 +1384,7 @@ impl Host {
 
 /// One connected session.
 struct Client {
-    host: Arc<Host>,
+    hosts: Arc<Hosts>,
     hello: Hello,
     session: String,
     /// Workspace folders of each conversation, fixed once known: an agent only
@@ -1458,18 +1616,20 @@ impl Client {
             .await
             .map_err(|error| (INVALID_PARAMS, error))?;
         let id = params["taskId"].as_str().unwrap_or("");
-        match self.host.find_task(&caller, id, mode.can_ask).await {
+        let agent = task_turn(id).map_or("", |(agent, _)| agent);
+        let host = self.hosts.with(&caller.session, agent);
+        match host.find_task(&caller, id, mode.can_ask).await {
             Ok(true) => {}
             Ok(false) => return Err((INVALID_PARAMS, "Unknown task".into())),
             Err(error) => return Err((UNAVAILABLE, error)),
         }
         if method == "tasks/cancel" {
-            self.host.cancel_task(&caller, id).await;
+            host.cancel_task(&caller, id).await;
             return Ok(json!({}));
         }
         // Under one lock with the answer below, so that an app that cannot show
         // a question is never told that its task waits for an answer.
-        let mut state = self.host.state();
+        let mut state = host.state();
         state.adopt(id, mode.can_ask);
         Ok(match method {
             "tasks/update" => {
@@ -1497,15 +1657,30 @@ impl Client {
             Err(error) => return tool_text(error, true),
         };
         let name = params["name"].as_str().unwrap_or("");
-        let arguments = params
+        let mut arguments = params
             .get("arguments")
             .filter(|arguments| !arguments.is_null())
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let result = match self.host.call(&caller, name, arguments).await {
+        let host = match self.hosts.choose(&caller.session, name, &mut arguments) {
+            Ok(host) => host,
+            Err(error) => return tool_text(error, true),
+        };
+        let mut result = match host.call(&caller, name, arguments).await {
             Ok(result) => result,
             Err(error) => return tool_text(error, true),
         };
+        if name == "list_agents"
+            && let Some(listed) = result["agents"].as_array_mut()
+        {
+            let chats = self.hosts.chats.registry();
+            let chats = chats.agents.values();
+            listed.extend(
+                chats
+                    .filter(|agent| agent.root == caller.session)
+                    .map(delegation::Agent::state),
+            );
+        }
         if !matches!(name, "spawn_agent" | "followup_task") {
             return tool_text(result.to_string(), false);
         }
@@ -1519,12 +1694,9 @@ impl Client {
             );
         }
         let id = task_id(&result);
-        if !self
-            .host
-            .track(&caller, id.clone(), &result, mode.can_ask, false)
-        {
+        if !host.track(&caller, id.clone(), &result, mode.can_ask, false) {
             let finished = |task: &Task| !task.open();
-            let text = if self.host.state().tasks.get(&id).is_some_and(finished) {
+            let text = if host.state().tasks.get(&id).is_some_and(finished) {
                 format!(
                     "Agent \"{agent_name}\" finished its task while this message was on its way. Read that task's result before deciding whether to send it again."
                 )
@@ -1536,8 +1708,7 @@ impl Client {
             return tool_text(text, false);
         }
         if mode.tasks {
-            let mut task = self
-                .host
+            let mut task = host
                 .state()
                 .tasks
                 .get(&id)
@@ -1550,14 +1721,21 @@ impl Client {
             task["resultType"] = json!("task");
             return task;
         }
-        self.hold(caller, &id, &params["_meta"]["progressToken"], cancelled)
-            .await
+        self.hold(
+            host,
+            caller,
+            &id,
+            &params["_meta"]["progressToken"],
+            cancelled,
+        )
+        .await
     }
 
     /// Keep a call open until its agent finishes, passing along progress and
     /// questions meanwhile.
     async fn hold(
         self: &Arc<Self>,
+        host: &Arc<Host>,
         caller: Caller,
         id: &str,
         progress: &Value,
@@ -1570,7 +1748,7 @@ impl Client {
         let (answer, mut answered) = mpsc::channel::<(String, Value)>(MAX_QUESTIONS);
         loop {
             let (changed, message, questions) = {
-                let state = self.host.state();
+                let state = host.state();
                 let Some(task) = state.tasks.get(id) else {
                     return tool_text("The agent's task is gone", true);
                 };
@@ -1615,36 +1793,66 @@ impl Client {
             tokio::select! {
                 _ = changed => {}
                 Some((key, response)) = answered.recv() => {
-                    self.host.state().answer(id, &key, &response);
+                    host.state().answer(id, &key, &response);
                 }
                 _ = cancelled.cancelled(), if !stopping => {
                     stopping = true;
-                    self.host.cancel_task(&caller, id).await;
+                    host.cancel_task(&caller, id).await;
                 }
             }
         }
     }
 }
 
-pub(crate) async fn serve(listener: UnixListener, config: Config, shutdown: CancellationToken) {
-    let host = Arc::new(Host {
-        config,
-        state: Mutex::default(),
-        starting: tokio::sync::Mutex::new(()),
-        clients: AtomicUsize::new(0),
-        shutdown: shutdown.clone(),
+pub(crate) async fn serve(
+    listener: UnixListener,
+    config: Config,
+    home: AgentHome,
+    shutdown: CancellationToken,
+) {
+    let host = |config, home| {
+        Arc::new(Host {
+            config,
+            home,
+            services: tokio::sync::Mutex::default(),
+            state: Mutex::default(),
+            starting: tokio::sync::Mutex::new(()),
+            clients: AtomicUsize::new(0),
+            shutdown: shutdown.clone(),
+        })
+    };
+    let agents = Config {
+        codex: config.codex.clone(),
+        facade: home.facade(),
+        cwd: config.cwd.clone(),
+        path: config.path.clone(),
+        agents: home.agents().into(),
+        pool_pressure: config.pool_pressure.clone(),
+        // The app's own connections have no use for these agents.
+        shared_orchestration: crate::orchestrator::SharedOrchestration::new(),
+    };
+    let hosts = Arc::new(Hosts {
+        agents: host(agents, Some(home)),
+        chats: host(config, None),
     });
+    let count = |clients: usize| {
+        for host in hosts.all() {
+            host.clients.store(clients, Ordering::Relaxed);
+        }
+    };
     let mut clients = JoinSet::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         let stream = tokio::select! {
             _ = shutdown.cancelled() => break,
             _ = clients.join_next(), if !clients.is_empty() => {
-                host.clients.store(clients.len(), Ordering::Relaxed);
+                count(clients.len());
                 continue;
             }
             _ = tick.tick() => {
-                host.tick();
+                for host in hosts.all() {
+                    host.tick();
+                }
                 continue;
             }
             client = listener.accept() => match client {
@@ -1663,20 +1871,28 @@ pub(crate) async fn serve(listener: UnixListener, config: Config, shutdown: Canc
         if !same_user || clients.len() >= MAX_CLIENTS {
             continue;
         }
-        let host_client = host.clone();
+        let hosts = hosts.clone();
         clients.spawn(async move {
-            if let Err(error) = host_client.client(stream).await {
+            if let Err(error) = hosts.client(stream).await {
                 eprintln!("Agent session closed: {error:#}");
             }
         });
-        host.clients.store(clients.len(), Ordering::Relaxed);
+        count(clients.len());
     }
     while clients.join_next().await.is_some() {}
     // Let the router stop its agents before the daemon exits.
-    let closed = host.state().link.as_ref().map(|link| link.closed.clone());
-    if let Some(closed) = closed {
-        let _ = tokio::time::timeout(Duration::from_secs(10), closed.cancelled()).await;
-    }
+    let stop = hosts.all().map(async |host| {
+        let closed = host.state().link.as_ref().map(|link| link.closed.clone());
+        if let Some(closed) = closed {
+            closed.cancelled().await;
+        }
+        while host.services.lock().await.join_next().await.is_some() {}
+    });
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures_util::future::join_all(stop),
+    )
+    .await;
 }
 
 /// Connect a client's stdio to the host, reconnecting if the daemon restarts.

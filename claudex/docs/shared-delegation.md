@@ -195,14 +195,25 @@ These parents have no native thread, so their agents differ in a few ways:
 
 - Agents are addressed by name or ID, and a name is required and unique within
   the session.
-- They appear in ordinary chat lists, because there is no parent chat to show
-  them under.
+- They run in homes of their own, because there is no parent chat to show them
+  under and they would fill the person's chat lists. `show_in_codex` starts one
+  in the person's own home instead.
 - `spawn_agent` and `followup_task` return an MCP task to clients that support
   the tasks extension. With `--blocking` the call stays open until the agent
   finishes. Otherwise the client uses `wait_agent`.
 - Approval requests and questions become MCP elicitations, including those from
   nested agents. A request that cannot be shown is declined and named in the
   agent's report.
+
+`src/agent_home.rs` prepares those homes. They link to the person's settings,
+skills and plugins. The person's own Codex home keeps the sign-in: agents get its
+current access token in memory and ask for a new one when Codex needs it. Claude
+uses its usual credential storage. The host has one router connection for these
+agents and another for those in the person's home, each with its own records.
+
+Codex locks a chat while any app-server has it loaded. The router unsubscribes
+from an outside agent's chat soon after its work ends, and resumes it for a
+follow-up.
 
 Cancelling a task interrupts the work and keeps the agent. Task IDs contain the
 agent's ID and its turn, so a client can still collect a result after the daemon

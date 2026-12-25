@@ -7,6 +7,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use claude_codex_server::{
     acp::AcpAgent,
+    agent_home::AgentHome,
     auto_review::ReviewerConfig,
     backend::{BackendConfig, BackendProtocol},
     codex_plugins,
@@ -65,6 +66,7 @@ pub async fn install_picker(
                     codex,
                     plugin_executable: Some(plugin_executable),
                     plugin_home,
+                    agents_home: previous.as_ref().and_then(|host| host.agents_home.clone()),
                     path: path_override,
                     isolated_auth: auth_session == AuthSession::Isolated,
                     paused: false,
@@ -523,6 +525,7 @@ pub async fn serve(
             extra_args: Vec::new(),
             initialize_timeout: Duration::from_secs(60),
             protocol: BackendProtocol::Claude,
+            home: None,
         },
         default_cwd: cwd.clone(),
         default_model: "opus".into(),
@@ -532,6 +535,35 @@ pub async fn serve(
         reviewer: None,
         path: config.path.clone(),
         codex_plugins: Some(plugins.clone()),
+    };
+    let reviewer = ReviewerConfig {
+        executable: config.claude.clone(),
+        model: "sonnet".into(),
+        timeout: Duration::from_secs(90),
+    };
+    let agent_home = AgentHome {
+        root: config
+            .agents_home
+            .clone()
+            .unwrap_or_else(|| AgentHome::default_root(&cwd)),
+        service_root: config.root.clone(),
+        codex: codex_plugins::Config {
+            executable: config.codex.clone(),
+            ..plugins.clone()
+        },
+        claude: facade.clone(),
+        acp: agents
+            .iter()
+            .map(|agent| {
+                let (server, provider) = agent.clone().server(
+                    cwd.clone(),
+                    reviewer.clone(),
+                    config.path.clone(),
+                    Some(plugins.clone()),
+                );
+                (agent.clone(), server, provider)
+            })
+            .collect(),
     };
     let mut servers = JoinSet::new();
     let endpoint = format!("unix://{}", socket.display());
@@ -545,11 +577,7 @@ pub async fn serve(
             private_directory(root)?;
             private_directory(&root.join("sockets"))?;
         }
-        let reviewer = ReviewerConfig {
-            executable: config.claude.clone(),
-            model: "sonnet".into(),
-            timeout: Duration::from_secs(90),
-        };
+        let reviewer = reviewer.clone();
         let root = config.root.clone();
         let default_cwd = cwd.clone();
         let path = config.path.clone();
@@ -574,6 +602,7 @@ pub async fn serve(
                 agents: agents.into(),
                 pool_pressure,
                 remote_control: Some(remote_control_seed),
+                agent_home,
             },
             stop,
         )

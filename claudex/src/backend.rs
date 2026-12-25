@@ -69,6 +69,8 @@ pub struct BackendConfig {
     pub extra_args: Vec<String>,
     pub initialize_timeout: Duration,
     pub protocol: BackendProtocol,
+    /// Keeps Claude's conversations here instead of in the person's own home.
+    pub home: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -138,6 +140,7 @@ fn prepare_launch(config: &BackendConfig, options: &SessionOptions) -> Result<Pr
             &options.state_dir,
             &options.cwd,
             &options.session_id,
+            config.home.as_deref(),
         )?)
     } else {
         None
@@ -206,6 +209,11 @@ fn prepare_launch(config: &BackendConfig, options: &SessionOptions) -> Result<Pr
     }
     if let Some(profile) = &profile {
         cmd.envs(&profile.environment);
+    } else if let Some(home) = &config.home {
+        #[cfg(unix)]
+        cmd.envs(crate::agent_home::claude_environment(home)?);
+        #[cfg(not(unix))]
+        bail!("Separate Claude homes require Unix: {}", home.display());
     }
     if let Some(source) = &options.fork_from {
         cmd.arg(format!("--resume={source}"))
@@ -1347,6 +1355,7 @@ mod tests {
             extra_args: vec!["-c".into(), script.into()],
             initialize_timeout: Duration::from_secs(2),
             protocol: BackendProtocol::Claude,
+            home: None,
         }
     }
 

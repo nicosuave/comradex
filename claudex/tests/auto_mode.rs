@@ -374,6 +374,7 @@ async fn native_workspace_boundary_and_file_approval() {
         ],
         initialize_timeout: Duration::from_secs(30),
         protocol: Default::default(),
+        home: None,
     };
     let options = SessionOptions {
         state_dir: parent.path().join("state"),

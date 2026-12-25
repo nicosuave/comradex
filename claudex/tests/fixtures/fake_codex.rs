@@ -283,6 +283,11 @@ fn main() {
     let cua_enabled = std::env::var("FAKE_CODEX_CUA").as_deref() == Ok("1");
     let cua_log = std::env::var("FAKE_CODEX_CUA_LOG").ok();
     let mut held_searches = HashMap::<(String, String), Value>::new();
+    // Every request of every fake Codex in a daemon, with the home it used.
+    let log = std::env::var_os("FAKE_CODEX_LOG");
+    let home = std::env::var("CODEX_HOME").ok();
+    let mut renewals = HashMap::<String, (String, String)>::new();
+    let mut closing = std::collections::HashSet::<String>::new();
     for line in io::stdin().lock().lines() {
         let line = match line {
             Ok(line) => line,
@@ -312,6 +317,11 @@ fn main() {
                 }));
                 continue;
             }
+            if let Some((thread, turn)) = renewals.remove(message["id"].as_str().unwrap_or("")) {
+                let report = message["result"].to_string();
+                complete(&thread, &turn, &report, "completed", &histories);
+                continue;
+            }
             if let Some((thread, turn)) = permissions.remove(message["id"].as_str().unwrap_or("")) {
                 let allowed = message["result"]["decision"] == "accept"
                     || message["result"]["decision"] == "acceptForSession";
@@ -334,7 +344,31 @@ fn main() {
         };
         requests.push(method.to_owned());
         let p = &message["params"];
+        if let Some(path) = &log {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap();
+            let entry = json!({"home":home,"args":args,"method":method,"params":p});
+            file.write_all(format!("{entry}\n").as_bytes()).unwrap();
+        }
         let result = match method {
+            "getAuthStatus" => {
+                use base64::Engine as _;
+                let claims = json!({"renewed":p["refreshToken"],
+                    "https://api.openai.com/auth":{"chatgpt_account_id":"fixture-account"}});
+                let claims =
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+                Ok(json!({"authMethod":"chatgpt","authToken":format!("fixture.{claims}.token")}))
+            }
+            "account/login/start" => Ok(json!({"type":p["type"]})),
+            // As in Codex, a chat that was let go cannot be resumed until it closed.
+            "thread/resume"
+                if log.is_some() && closing.remove(p["threadId"].as_str().unwrap_or("")) =>
+            {
+                Err("thread is closing; retry thread/resume after the thread is closed")
+            }
             "initialize" => {
                 notify_settings = p["capabilities"]["optOutNotificationMethods"]
                     .as_array()
@@ -561,6 +595,13 @@ fn main() {
                         } else if text == "provider error" {
                             let error = "The model provider refused the request";
                             complete(thread_id, &turn_id, error, "failed", &histories);
+                        } else if text == "renew login" {
+                            let request = format!("renew-login-{serial}");
+                            renewals.insert(request.clone(), (thread_id.into(), turn_id));
+                            emit(
+                                json!({"id":request,"method":"account/chatgptAuthTokens/refresh",
+                                "params":{"reason":"unauthorized"}}),
+                            );
                         } else if text == "hang" {
                             // Await native steering or interruption from the router.
                         } else if text == "permission"
@@ -745,6 +786,7 @@ fn main() {
             },
             "thread/unsubscribe" => {
                 unsubscribed.push(p["threadId"].as_str().unwrap_or("").to_owned());
+                closing.insert(p["threadId"].as_str().unwrap_or("").to_owned());
                 emit(json!({"method":"thread/closed","params":{"threadId":p["threadId"]}}));
                 threads.retain(|t| t["id"] != p["threadId"] || t["fakeTurns"] != 0);
                 Ok(json!({"status": "unsubscribed"}))
