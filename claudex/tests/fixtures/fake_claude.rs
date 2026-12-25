@@ -451,6 +451,11 @@ fn main() {
                         emit(json!({"type":"stream_event","session_id":session,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}));
                         emit(json!({"type":"stream_event","session_id":session,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Working"}}}));
                     }
+                    "transcripts" => {
+                        let home = std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_default();
+                        let projects = std::path::Path::new(&home).join("projects").canonicalize().unwrap_or_default();
+                        finish(session, projects.to_str().unwrap(), false);
+                    }
                     "process-info" => finish(session, &format!("process {} prompt {prompts}", std::process::id()), false),
                     "live-state" => finish(session, &json!({
                         "pid":std::process::id(),

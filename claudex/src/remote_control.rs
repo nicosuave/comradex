@@ -2664,6 +2664,7 @@ impl RemoteSessionManager {
                     native_environment: Some(NativeEnvironment {
                         cwd: &cwd,
                         path: path.as_deref(),
+                        codex_home: None,
                     }),
                     hosted_agents: Some(&agents),
                     pool_pressure,

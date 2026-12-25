@@ -379,6 +379,7 @@ mod tests {
             extra_args: vec!["-c".into(), script.into()],
             initialize_timeout: Duration::from_secs(5),
             protocol: BackendProtocol::Claude,
+            home: None,
         };
         let options = SessionOptions {
             cwd: std::env::temp_dir(),

@@ -176,6 +176,7 @@ pub(super) enum Step {
         parent: String,
         attempt_id: u64,
     },
+    Released,
 }
 
 #[derive(Default)]
@@ -235,7 +236,16 @@ pub(super) struct State {
     /// Parents of the harnesses' own subagents, to attribute their approvals.
     native_parents: HashMap<String, String>,
     recovered: bool,
+    /// Agents whose chats Codex holds open, and so locked, for this router;
+    /// and since when nothing has needed them.
+    held_open: HashMap<String, Option<Instant>>,
+    /// Follow-ups to agents whose chats are still closing.
+    reopen: Vec<(Instant, String, String)>,
 }
+
+/// How long a finished agent's chat stays open for what comes right after.
+const RELEASE_AFTER: Duration = Duration::from_secs(2);
+const REOPEN_RETRY: Duration = Duration::from_millis(250);
 
 /// A tool call from a session outside the router, such as Claude Code. The
 /// daemon supplies `snapshot` from the user's settings; the caller cannot.
@@ -855,7 +865,12 @@ impl Router {
                 .on_wake_failed(&dispatch.parent, dispatch.attempt_id, now);
             return;
         }
-        if side != Side::Codex && !self.facade_loaded.contains(&dispatch.parent) {
+        let loaded = if side == Side::Codex {
+            !self.serves_external || self.agents.held_open.contains_key(&dispatch.parent)
+        } else {
+            self.facade_loaded.contains(&dispatch.parent)
+        };
+        if !loaded {
             self.agents
                 .mailbox
                 .mark_wake_resuming(&dispatch.parent, dispatch.attempt_id);
@@ -1744,6 +1759,7 @@ impl Router {
                     self.agents.attached.insert(agent.id.clone());
                 }
                 self.threads.insert(agent.id.clone(), side);
+                self.hold_open(side, &agent.id);
                 if side != Side::Codex {
                     self.facade_loaded.insert(agent.id.clone());
                     self.cua_remember_thread(&agent.id, None, &snapshot);
@@ -1941,10 +1957,16 @@ impl Router {
                         if let Some(scope) = scope {
                             self.agents.bridges.remove(&scope);
                         }
+                        if side == Side::Codex && error.contains("is closing") {
+                            let retry = Instant::now() + REOPEN_RETRY;
+                            self.agents.reopen.push((retry, call, child));
+                            return;
+                        }
                         self.finish_agent_call(&call, Err(error));
                         return;
                     }
                 };
+                self.hold_open(side, &child);
                 let parent_snapshot = self.caller_snapshot(&call).map(|snapshot| {
                     let agents = &self.agents;
                     let harness = agents.registry.agents.get(&child).map(|a| a.harness);
@@ -2043,6 +2065,7 @@ impl Router {
             }
             Step::Recovered { child } => match result {
                 Ok(snapshot) => {
+                    self.hold_open(side, &child);
                     let turn = snapshot["thread"]["turns"]
                         .as_array()
                         .and_then(|turns| turns.last());
@@ -2084,6 +2107,7 @@ impl Router {
                     if side != Side::Codex {
                         self.facade_loaded.insert(parent.clone());
                     }
+                    self.hold_open(side, &parent);
                     let parent_active = self.agents.active.contains_key(&parent);
                     if let Some(message) = self.agents.mailbox.prepare_resumed_wake(
                         &parent,
@@ -2108,6 +2132,11 @@ impl Router {
                     );
                 }
             },
+            Step::Released => {
+                if let Err(error) = result {
+                    note!("Could not release an agent's chat: {error}");
+                }
+            }
             Step::WakeStarted { parent, attempt_id } => match result {
                 Ok(result) => {
                     let turn_id = result["turn"]["id"].as_str().map(str::to_owned);
@@ -3685,6 +3714,64 @@ impl Router {
         for dispatch in dispatches {
             self.dispatch_wake(Some(dispatch));
         }
+        self.release_finished_agents(now);
+        let (due, waiting) = std::mem::take(&mut self.agents.reopen)
+            .into_iter()
+            .partition(|(at, _, _)| *at <= now);
+        self.agents.reopen = waiting;
+        for (_, call, child) in due {
+            if self.agents.pending.contains_key(&call) {
+                self.resume_child_for_followup(call, child, Side::Codex);
+            }
+        }
+    }
+
+    /// Codex locks a chat against every other app while it has it open.
+    fn hold_open(&mut self, side: Side, thread: &str) {
+        if self.serves_external && side == Side::Codex {
+            self.agents.held_open.insert(thread.to_owned(), None);
+        }
+    }
+
+    /// Let go of the chats of agents that are done, so that they can be opened
+    /// elsewhere. A follow-up opens them again. The Codex app shows its own
+    /// agents over this same connection, so only outside sessions do this.
+    fn release_finished_agents(&mut self, now: Instant) {
+        let mut busy: HashSet<&str> = self.agents.active.keys().map(String::as_str).collect();
+        busy.extend(self.agents.in_flight_followups.iter().map(String::as_str));
+        for call in self.agents.pending.values() {
+            busy.extend(call.child.as_deref());
+            busy.extend(call.arguments["agent_id"].as_str());
+        }
+        // An agent is woken when one it started finishes.
+        for agent in self.agents.registry.agents.values() {
+            if agent.running() {
+                let mut current = Some(agent);
+                for _ in 0..=delegation::MAX_DEPTH {
+                    let Some(agent) = current else { break };
+                    busy.insert(&agent.id);
+                    current = self.agents.registry.agents.get(&agent.parent);
+                }
+            }
+        }
+        let mut done = Vec::new();
+        for (thread, idle) in &mut self.agents.held_open {
+            if busy.contains(thread.as_str()) {
+                *idle = None;
+            } else if now.duration_since(*idle.get_or_insert(now)) >= RELEASE_AFTER {
+                done.push(thread.clone());
+            }
+        }
+        for thread in done {
+            self.agents.held_open.remove(&thread);
+            self.agent_thread_unloaded(&thread);
+            self.agent_request(
+                Side::Codex,
+                "thread/unsubscribe",
+                json!({"threadId":thread}),
+                Step::Released,
+            );
+        }
     }
 
     pub(super) fn agent_backend_failed(&mut self, side: Side) {
@@ -3764,6 +3851,7 @@ impl Router {
         self.agents.collab_items.remove(thread);
         self.agents.logs.remove(thread);
         self.agents.native_parents.remove(thread);
+        self.agents.held_open.remove(thread);
         // Shared listings would otherwise keep showing a deleted delegate.
         if let Some(agent) = self.agents.registry.agents.get(thread).cloned()
             && !agent.running()

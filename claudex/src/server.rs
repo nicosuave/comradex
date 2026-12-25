@@ -815,8 +815,8 @@ impl Server {
         // expendable cache entries. Closing the chat releases it.
         // Subagents keep their own isolated warm pool so follow-up tasks reuse
         // their process and prompt cache without ever evicting top-level user
-        // threads (and vice versa). Claude subagents use a smaller cap and
-        // 5-minute TTL matching Anthropic's prompt cache window.
+        // threads (and vice versa). Fewer Claude subagents are kept, but for as
+        // long: their processes also get Claude's one-hour prompt cache.
         let acp_resumable = !self.acp()
             || !self.acp_lacks("resume")
             || self
@@ -827,13 +827,6 @@ impl Server {
             self.config.max_idle_sessions.min(4)
         } else {
             self.config.max_idle_sessions
-        };
-        let idle_timeout = if !self.acp() && is_subagent {
-            self.config
-                .idle_session_timeout
-                .min(Duration::from_secs(300))
-        } else {
-            self.config.idle_session_timeout
         };
         let evictable = |parked: &crate::warm::Parked| {
             parked.running_background() == 0
@@ -868,7 +861,7 @@ impl Server {
             session_id,
             is_subagent,
             session,
-            (!ephemeral).then_some(idle_timeout),
+            (!ephemeral).then_some(self.config.idle_session_timeout),
             wake,
             turn_ended,
         );

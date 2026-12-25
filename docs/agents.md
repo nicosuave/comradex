@@ -4,8 +4,8 @@
 
 Claude Code and Antigravity can start agents that run in Codex, Claude or a
 configured ACP provider such as Antigravity. The agents run in the Comradex
-service with your existing sign-ins, and appear as ordinary chats in the Codex
-Desktop model picker setup.
+service with your existing sign-ins, settings and skills. Their chats are kept
+[apart from yours](#where-their-chats-are), so they do not fill your chat lists.
 
 ## Set up
 
@@ -60,6 +60,19 @@ Comradex declines it. Resume in the terminal to answer it; the desktop app canno
 show it, so Comradex declines it there.
 
 In Antigravity, the call runs in the background and returns the report.
+
+### Where their chats are
+
+Agents keep their chats in `~/.comradex/subagents`, in `codex`, `claude` and
+`agy`. Set `agents_home` under `[proxy.codex_app_server]` in `comradex.toml` to
+use another folder. A tool that searches your chat history needs these folders
+added to find agents' work.
+
+To continue an agent's work yourself, ask for an agent that you can open in the
+Codex app. That one is an ordinary chat in your Codex sidebar. Codex lets one app
+use a chat at a time, so open it after the agent finishes.
+
+Agents started before this version keep their chats where they are.
 
 ## Use from cloud chats
 

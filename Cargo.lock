@@ -320,6 +320,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
+ "toml",
  "uuid",
  "webpki-roots",
 ]

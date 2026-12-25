@@ -517,6 +517,7 @@ async fn run(
                     extra_args: agent.args,
                     initialize_timeout: Duration::from_secs(args.initialize_timeout_seconds),
                     protocol: BackendProtocol::Acp,
+                    home: None,
                 },
                 agent
                     .model
@@ -533,6 +534,7 @@ async fn run(
                 extra_args: args.claude_arg,
                 initialize_timeout: Duration::from_secs(args.initialize_timeout_seconds),
                 protocol: BackendProtocol::Claude,
+                home: None,
             },
             args.model.unwrap_or_else(|| "sonnet".into()),
             claude_codex_server::protocol::Provider::default(),

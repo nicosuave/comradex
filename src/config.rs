@@ -183,6 +183,10 @@ pub struct CodexAppServerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_executable: Option<PathBuf>,
     pub plugin_home: PathBuf,
+    /// Where agents started by other agents keep their conversations.
+    /// Defaults to `~/.comradex/subagents`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents_home: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default)]
@@ -405,6 +409,7 @@ impl Config {
             if [&host.root, &host.claude, &host.codex, &host.plugin_home]
                 .into_iter()
                 .chain(host.plugin_executable.iter())
+                .chain(host.agents_home.iter())
                 .any(|path| !path.is_absolute())
             {
                 bail!("proxy.codex_app_server requires absolute paths");

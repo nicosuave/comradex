@@ -217,6 +217,17 @@ impl HostedAcp {
     ) -> Result<()> {
         let state = self.state(root);
         let endpoint = format!("unix://{}", self.socket(root).display());
+        let (config, provider) = self.server(default_cwd, reviewer, path, codex_plugins);
+        transport::serve_facade(&endpoint, state, config, provider, shutdown).await
+    }
+
+    pub fn server(
+        self,
+        default_cwd: PathBuf,
+        reviewer: ReviewerConfig,
+        path: Option<String>,
+        codex_plugins: Option<crate::codex_plugins::Config>,
+    ) -> (ServerConfig, Provider) {
         let default_model = if self.dedicated_root.is_some() {
             self.agent.model
         } else {
@@ -232,6 +243,7 @@ impl HostedAcp {
                 extra_args: self.agent.args,
                 initialize_timeout: Duration::from_secs(self.agent.initialize_timeout_seconds),
                 protocol: BackendProtocol::Acp,
+                home: None,
             },
             default_cwd,
             default_model,
@@ -242,7 +254,7 @@ impl HostedAcp {
             path,
             codex_plugins,
         };
-        transport::serve_facade(&endpoint, state, config, provider, shutdown).await
+        (config, provider)
     }
 }
 
