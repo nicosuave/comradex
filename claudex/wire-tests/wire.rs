@@ -1739,6 +1739,9 @@ async fn queue_mutations_persist_and_start_consumes_only_on_success() {
         entries[0]["id"]
     );
     let active = client.start(&thread, "hang").await;
+    client
+        .until(|v| v["method"] == "item/agentMessage/delta" && v["params"]["delta"] == "Working")
+        .await;
     assert!(
         client
             .request("thread/queue/start", json!({"threadId":thread}))
