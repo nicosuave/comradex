@@ -1417,6 +1417,14 @@ impl Router {
 
     fn resume_child_for_followup(&mut self, call: String, child: String, agent_side: Side) {
         let mut message = json!({"method":"thread/resume","params":{"threadId":child}});
+        if agent_side == Side::Codex
+            && let Some(agent) = self.agents.registry.agents.get(&child)
+            && let Some(sandbox) = &agent.sandbox
+            && let Err(error) = delegation::set_codex_sandbox(&mut message["params"], sandbox)
+        {
+            self.finish_agent_call(&call, Err(error.to_string()));
+            return;
+        }
         let scope = match self.prepare_agent_tools(agent_side, &mut message) {
             Ok(scope) => scope,
             Err(error) => {
@@ -1751,6 +1759,7 @@ impl Router {
                 }
                 agent.id = thread.to_owned();
                 agent.thread = snapshot["thread"].clone();
+                agent.sandbox = actual.map(|actual| actual["sandbox"].clone());
                 agent.spawn_item = json!({"type":"collabAgentToolCall","id":call,"tool":"spawnAgent","status":"completed",
                     "senderThreadId":agent.parent,"receiverThreadIds":[agent.id],"prompt":self.agents.pending.get(&call).map(|p|&p.arguments["message"]),
                     "model":snapshot["model"],"reasoningEffort":snapshot["reasoningEffort"],"agentsStates":{agent.id.clone():{"status":"running","message":null}}});
@@ -2269,6 +2278,7 @@ impl Router {
             started_at: None,
             finished_at: None,
             limit: spawn.limit,
+            sandbox: None,
         };
         let mut message = json!({"method":"thread/start","params":params});
         let scope = match self.prepare_agent_tools(spawn.target, &mut message) {
@@ -4330,6 +4340,7 @@ mod tests {
                 started_at: None,
                 finished_at: None,
                 limit: None,
+                sandbox: None,
             };
             router.agents.registry.save(&agent).unwrap();
             router.agents.registry.agents.insert(id.clone(), agent);
@@ -4843,6 +4854,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             limit: None,
+            sandbox: None,
         };
         shared.publish_agent(peer_agent, Some(99));
         drop(guard);
@@ -5127,6 +5139,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             limit: None,
+            sandbox: None,
         };
         owner
             .agents
@@ -5244,6 +5257,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             limit: None,
+            sandbox: None,
         };
         shared.publish_agent(acp_agent, Some(999));
 
@@ -5423,6 +5437,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             limit: None,
+            sandbox: None,
             notify_parent: true,
             idempotency_key: None,
             spawn_accepted: true,

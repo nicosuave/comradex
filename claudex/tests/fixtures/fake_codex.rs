@@ -279,6 +279,7 @@ fn main() {
     let histories: Histories = Arc::new(Mutex::new(HashMap::new()));
     let mut active = HashMap::<String, (String, Arc<AtomicBool>)>::new();
     let mut permissions = HashMap::<String, (String, String)>::new();
+    let mut closed = std::collections::HashSet::<String>::new();
     let mut overruled = std::collections::HashSet::<String>::new();
     let mut pending_cua_elicit = HashMap::<String, Value>::new();
     let cua_enabled = std::env::var("FAKE_CODEX_CUA").as_deref() == Ok("1");
@@ -655,6 +656,14 @@ fn main() {
             }
             "thread/read" | "thread/resume" => {
                 let thread_id = p["threadId"].as_str().unwrap();
+                // Genuine Codex opens a closed thread with its configured
+                // sandbox unless told otherwise, and an open one as it is.
+                if method == "thread/resume"
+                    && closed.remove(thread_id)
+                    && let Some(settings) = effective.get_mut(thread_id)
+                {
+                    settings["sandbox"] = self::settings(p)["sandbox"].clone();
+                }
                 if method == "thread/resume"
                     && p["config"]["mcp_servers.comradex_agents"].is_object()
                 {
@@ -745,6 +754,11 @@ fn main() {
                 _ => Err("no matching native turn"),
             },
             "thread/approveGuardianDeniedAction"
+                if closed.contains(p["threadId"].as_str().unwrap()) =>
+            {
+                Err("thread not found")
+            }
+            "thread/approveGuardianDeniedAction"
                 if p["event"]["status"] == "denied"
                     && p["event"]["action"]["source"] == "unified_exec" =>
             {
@@ -808,6 +822,7 @@ fn main() {
             "thread/unsubscribe" => {
                 unsubscribed.push(p["threadId"].as_str().unwrap_or("").to_owned());
                 closing.insert(p["threadId"].as_str().unwrap_or("").to_owned());
+                closed.insert(p["threadId"].as_str().unwrap_or("").to_owned());
                 emit(json!({"method":"thread/closed","params":{"threadId":p["threadId"]}}));
                 threads.retain(|t| t["id"] != p["threadId"] || t["fakeTurns"] != 0);
                 Ok(json!({"status": "unsubscribed"}))

@@ -474,8 +474,27 @@ async fn a_person_can_overrule_the_automatic_reviewer() {
     let done = claude.until(&task, "completed").await;
     assert_eq!(text(&done["result"]), "Overruled: true");
 
-    // Denied, its first report stands.
+    // Answered only after its chat was closed, it goes on in the same sandbox.
     let again = json!({"agent_id":"scout","message":"too risky"});
+    let task = claude.task("followup_task", again.clone()).await;
+    let waiting = claude.until(&task, "input_required").await;
+    let scout = task.split('.').nth(1).unwrap();
+    let closed = |entry: &&Value| {
+        entry["method"] == "thread/unsubscribe" && entry["params"]["threadId"] == scout
+    };
+    let before = daemon.codex_log().iter().filter(closed).count();
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while daemon.codex_log().iter().filter(closed).count() == before {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let allow = answer(&task, &waiting, "Allow once");
+    claude.request("tasks/update", allow).await;
+    let done = claude.until(&task, "completed").await;
+    let report = text(&done["result"]);
+    assert!(report.starts_with("Overruled:"), "{report}");
+
+    // Denied, its first report stands.
     let task = claude.task("followup_task", again.clone()).await;
     let waiting = claude.until(&task, "input_required").await;
     let deny = answer(&task, &waiting, "Deny");

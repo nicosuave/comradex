@@ -402,6 +402,27 @@ pub fn child_params(
 
 /// Translate an effective native snapshot with optional permission narrowing and
 /// isolated worktree cwd override.
+/// Ask Codex to start or open a thread with this effective sandbox policy.
+pub fn set_codex_sandbox(params: &mut Value, sandbox: &Value) -> Result<()> {
+    let mode = match sandbox["type"].as_str() {
+        Some("dangerFullAccess") => "danger-full-access",
+        Some("workspaceWrite") => "workspace-write",
+        Some("readOnly") => "read-only",
+        _ => bail!("Codex cannot reproduce the child's sandbox policy"),
+    };
+    params["sandbox"] = json!(mode);
+    if mode == "workspace-write" {
+        params["config"] = json!({"sandbox_workspace_write":{
+            "writable_roots":sandbox["writableRoots"].as_array().cloned().unwrap_or_default(),
+            "network_access":sandbox["networkAccess"].as_bool().unwrap_or(false),
+            "exclude_slash_tmp":sandbox["excludeSlashTmp"].as_bool().unwrap_or(false),
+            "exclude_tmpdir_env_var":sandbox["excludeTmpdirEnvVar"].as_bool().unwrap_or(false)}});
+    } else if mode == "read-only" && sandbox["networkAccess"] == true {
+        bail!("Read-only network access cannot be inherited by this Codex start contract");
+    }
+    Ok(())
+}
+
 pub fn child_params_with_options(
     snapshot: &Value,
     harness: Harness,
@@ -480,22 +501,7 @@ pub fn child_params_with_options(
             }
         }
         Harness::Codex => {
-            let mode = match sandbox["type"].as_str() {
-                Some("dangerFullAccess") => "danger-full-access",
-                Some("workspaceWrite") => "workspace-write",
-                Some("readOnly") => "read-only",
-                _ => bail!("Codex cannot reproduce the child's sandbox policy"),
-            };
-            params["sandbox"] = json!(mode);
-            if mode == "workspace-write" {
-                params["config"] = json!({"sandbox_workspace_write":{
-                    "writable_roots":sandbox["writableRoots"].as_array().cloned().unwrap_or_default(),
-                    "network_access":sandbox["networkAccess"].as_bool().unwrap_or(false),
-                    "exclude_slash_tmp":sandbox["excludeSlashTmp"].as_bool().unwrap_or(false),
-                    "exclude_tmpdir_env_var":sandbox["excludeTmpdirEnvVar"].as_bool().unwrap_or(false)}});
-            } else if mode == "read-only" && sandbox["networkAccess"] == true {
-                bail!("Read-only network access cannot be inherited by this Codex start contract");
-            }
+            set_codex_sandbox(&mut params, &sandbox)?;
             if let Some(effort) = options.effort {
                 params["config"]["model_reasoning_effort"] = json!(effort);
             }
@@ -754,6 +760,10 @@ pub struct Agent {
     /// let past it. Agents that this one starts are held to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<Value>,
+    /// The sandbox it started with. Codex does not keep it with a chat, and
+    /// would open the chat again with the person's own default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<Value>,
 }
 
 fn unix_now() -> u64 {
