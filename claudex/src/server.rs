@@ -4639,6 +4639,11 @@ impl Server {
             }
         }
         record.lock_initial_prompt_snapshot();
+        let unseen = record.unseen_input();
+        if !unseen.is_empty() {
+            // Claude refuses to start another session under an id it has used.
+            record.session_id = uuid::Uuid::new_v4().to_string();
+        }
         let options = self.session_options(
             &record,
             p.get("outputSchema").filter(|v| !v.is_null()).cloned(),
@@ -4675,6 +4680,11 @@ impl Server {
                 .rev()
             {
                 claude_input.insert(0, json!({"type":"text","text":text}));
+            }
+            if !unseen.is_empty() {
+                let (_, mut input) = translate::user_input(&json!(unseen)).await?;
+                input.append(&mut claude_input);
+                claude_input = input;
             }
         }
         let turn_id = protocol::id();
@@ -4879,8 +4889,13 @@ impl Server {
                 {
                     self.acp_agent = Some(message["acp"].clone());
                 }
+                // An ACP agent sends whole messages only once its turn ends, but
+                // its session holds the prompt as soon as it works on it.
+                let working = message["type"] == "acp"
+                    && !crate::acp::is_quiet_update(message["update"]["sessionUpdate"].as_str());
                 if message["type"] == "assistant"
                     || (message["type"] == "result" && message["subtype"] == "success")
+                    || working
                 {
                     self.records.get_mut(id).unwrap().has_session = true;
                 }
@@ -4970,12 +4985,12 @@ impl Server {
                         error,
                     )
                     .await;
-                } else if message["type"] == "assistant" || message["type"] == "user" {
+                } else {
                     // Which native session to resume must survive a crash at once.
                     let record = &self.records[id];
                     if identity != (record.session_id.clone(), record.has_session) {
                         self.persist_now(id);
-                    } else {
+                    } else if message["type"] == "assistant" || message["type"] == "user" {
                         self.persist_soon(id);
                     }
                 }

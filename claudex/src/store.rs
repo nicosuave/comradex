@@ -458,6 +458,22 @@ impl Record {
         })
         .to_string()
     }
+    /// What the user sent in turns that ended before the backend had a session
+    /// to continue. The thread shows it, but the next session has not seen it.
+    pub fn unseen_input(&self) -> Vec<Value> {
+        if self.has_session || self.fork_from.is_some() {
+            return Vec::new();
+        }
+        self.turns
+            .iter()
+            .filter_map(|turn| turn["items"].as_array())
+            .flatten()
+            .filter(|item| item["type"] == "userMessage")
+            .filter_map(|item| item["content"].as_array())
+            .flatten()
+            .cloned()
+            .collect()
+    }
     /// Populate the snapshot baseline on legacy records before applying a
     /// settings mutation so we can detect whether effective instructions changed.
     pub fn ensure_prompt_snapshot_baseline(&mut self) {

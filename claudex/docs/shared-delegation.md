@@ -223,7 +223,9 @@ turn is held to the access the session last gave, saved with the agent, or for
 chats over the network to what the configuration allows now. The host retries
 for about two minutes, then ends the work with the reason. Task IDs of all turns
 of the same work lead to the same result. An agent that was asked to stop is not
-carried on.
+carried on. If a Claude or ACP agent was cut off before its
+session held the task, the facade sends the task again together with the next
+message.
 
 Cancelling a task interrupts the work and keeps the agent. Task IDs contain the
 agent's ID and its turn, so a client can still collect a result after the daemon

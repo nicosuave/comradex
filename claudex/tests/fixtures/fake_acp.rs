@@ -947,6 +947,21 @@ fn run_prompt(
             );
             "counted".into()
         }
+        "hang" | "hang-silently" => {
+            if command == "hang" {
+                // Like real agents, keep the prompt before the turn is over.
+                let mut started = session.clone();
+                started.prompts.push(prompt.clone());
+                save_session(&agent.flags.store, session_id, &started);
+                agent.update(
+                    session_id,
+                    tool("call-hang", "execute", "Run sleep", json!({})),
+                );
+            }
+            agent.wait_for_cancel(Duration::from_secs(60));
+            agent.cancelled = false;
+            return ("cancelled", String::new(), None);
+        }
         "slow" => {
             if agent.wait_for_cancel(Duration::from_secs(20)) {
                 agent.cancelled = false;

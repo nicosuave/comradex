@@ -1954,6 +1954,7 @@ async fn interruption_crash_and_malformed_backend_are_terminal() {
         ("crash", "fake backend crashed deliberately"),
         ("malformed", "malformed Claude JSON frame"),
     ] {
+        let thread = client.thread().await;
         let turn = client.start(&thread, text).await;
         let completed = client.completed(&turn).await;
         assert_eq!(completed["status"], "failed");
@@ -1967,10 +1968,11 @@ async fn interruption_crash_and_malformed_backend_are_terminal() {
         assert!(client.history.iter().any(|value| value["method"] == "error"
             && value["params"]["turnId"] == turn
             && value["params"]["willRetry"] == false));
+        // Claude never saw that message, so it comes with the next one.
+        let recovery = client.start(&thread, "recovered").await;
+        client.completed(&recovery).await;
+        assert_echo_lifecycle(&client, &recovery, &format!("Echo: {text}\nrecovered"));
     }
-    let recovery = client.start(&thread, "recovered").await;
-    client.completed(&recovery).await;
-    assert_echo_lifecycle(&client, &recovery, "Echo: recovered");
     client.close().await;
 }
 

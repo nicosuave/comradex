@@ -788,6 +788,63 @@ async fn agents_carry_on_when_codex_or_the_service_crashes() {
 }
 
 #[tokio::test]
+async fn acp_agents_know_their_task_after_a_restart() {
+    let mut daemon = Daemon::start_with(|path| {
+        let mut acp = Facade::fake_acp(path, "agy");
+        acp.model = "fake-a".into();
+        acp.include_models.clear();
+        let config = claude_codex_server::local_acp::LocalAcp::config_path(path);
+        std::fs::write(config, serde_json::to_vec(&acp).unwrap()).unwrap();
+        String::new()
+    })
+    .await;
+    let mut claude = daemon.session("session-a", "cli", &["--max-sandbox", "danger-full-access"]);
+    let start =
+        |message: &str| json!({"name":message,"harness":"acp","model":"fake-a","message":message});
+    let working = claude.task("spawn_agent", start("hang")).await;
+    let silent = claude.task("spawn_agent", start("hang-silently")).await;
+    let store = daemon.root.path().join("native-acp");
+    let sessions = || -> Vec<Value> {
+        std::fs::read_dir(&store)
+            .into_iter()
+            .flatten()
+            .map(|file| std::fs::read(file.unwrap().path()).unwrap())
+            .filter_map(|session| serde_json::from_slice(&session).ok())
+            .collect()
+    };
+    let has = |session: &Value, message: &str| {
+        let prompts = session["prompts"].as_array().unwrap();
+        let blocks = prompts.iter().flat_map(|p| p.as_array().unwrap());
+        blocks.filter(|block| block["text"] == message).count() == 1
+    };
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while !sessions().iter().any(|session| has(session, "hang")) {
+        assert!(tokio::time::Instant::now() < deadline, "{:#?}", sessions());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Let the facade read what the agent did.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    daemon.restart().await;
+
+    for (task, original) in [(working, "hang"), (silent, "hang-silently")] {
+        let done = claude.until(&task, "completed").await;
+        assert_eq!(done["result"]["isError"], false, "{done}");
+        let report = text(&done["result"]);
+        assert!(
+            report.starts_with("Echo: Comradex restarted while you were working"),
+            "{report}"
+        );
+        // Its session has the task, once, before the request to carry on.
+        let known = sessions()
+            .iter()
+            .filter(|session| session["replies"].as_array().unwrap().len() == 1)
+            .filter(|session| has(session, original))
+            .count();
+        assert_eq!(known, 1, "{original}: {:#?}", sessions());
+    }
+}
+
+#[tokio::test]
 async fn work_that_cannot_be_carried_on_says_why() {
     let mut daemon = Daemon::start().await;
     let mut claude = daemon.session("session-a", "cli", &[]);
