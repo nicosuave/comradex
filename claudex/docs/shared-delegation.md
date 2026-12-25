@@ -215,6 +215,16 @@ Codex locks a chat while any app-server has it loaded. The router unsubscribes
 from an outside agent's chat soon after its work ends, and resumes it for a
 follow-up.
 
+When the daemon or Codex stops under an outside agent, the router keeps the
+work instead of recording an interruption: `stopped_at` is set, and the turn
+moves to `earlier_turns`. The next router leaves such agents to the host, which
+has each one carry on in a new turn of the same chat (`comradex/carryOn`). The
+turn is held to the access the session last gave, saved with the agent, or for
+chats over the network to what the configuration allows now. The host retries
+for about two minutes, then ends the work with the reason. Task IDs of all turns
+of the same work lead to the same result. An agent that was asked to stop is not
+carried on.
+
 Cancelling a task interrupts the work and keeps the agent. Task IDs contain the
 agent's ID and its turn, so a client can still collect a result after the daemon
 restarts. Each finished turn's result is kept beside the agent records for seven

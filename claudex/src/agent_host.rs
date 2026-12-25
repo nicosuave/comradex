@@ -74,6 +74,11 @@ const SERVICES_TIMEOUT: Duration = Duration::from_secs(5);
 const OVERRULE_TIMEOUT: Duration = Duration::from_secs(30);
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+/// The sessions of chats over the network, whose access the daemon sets.
+pub const REMOTE_SESSION: &str = "remote-";
+/// How often to try to carry on an agent's work, waiting longer each time.
+const CARRY_ON_ATTEMPTS: u32 = 8;
+const CARRY_ON_MAX_DELAY: Duration = Duration::from_secs(30);
 
 pub fn socket(root: &Path) -> PathBuf {
     root.join("sockets/agents.sock")
@@ -128,6 +133,8 @@ pub(crate) struct Config {
     pub pool_pressure:
         Option<tokio::sync::watch::Receiver<crate::orchestrator::PoolPressureSnapshot>>,
     pub shared_orchestration: crate::orchestrator::SharedOrchestration,
+    /// The sessions of chats over the network, as configured now.
+    pub remote_sessions: Arc<[Hello]>,
 }
 
 /// The session a call acts for and the most its agents may do.
@@ -251,6 +258,8 @@ struct State {
     idle_since: Option<Instant>,
     /// Open connections of each session, and when it last had one.
     sessions: HashMap<String, (usize, Instant)>,
+    /// Agents whose work is being carried on.
+    carrying_on: HashSet<String>,
 }
 
 struct Host {
@@ -328,7 +337,8 @@ fn task_id(agent: &Value) -> String {
 }
 
 fn turn_mark(agent: &Value) -> String {
-    delegation::turn_mark(agent["turn_id"].as_str().unwrap_or(""))
+    let turn = agent["task_turn"].as_str().or(agent["turn_id"].as_str());
+    delegation::turn_mark(turn.unwrap_or(""))
 }
 
 /// The agent and the turn mark in a task ID.
@@ -969,7 +979,142 @@ impl Host {
             self.state().link = None;
             return Err(error.context("Start Codex for agents"));
         }
+        // The router before this one took down whatever is recorded as running.
+        self.carry_on_unfinished(delegation::Agent::running);
         Ok(link)
+    }
+
+    /// Start the router if a stop of the daemon left agents with work to do.
+    /// Starting it has them carry on.
+    async fn recover(self: Arc<Self>) {
+        for attempt in 0..CARRY_ON_ATTEMPTS {
+            if self.unfinished(delegation::Agent::running).is_empty() {
+                return;
+            }
+            let Err(error) = self.link().await else {
+                return;
+            };
+            eprintln!("Cannot carry on agents' work yet: {error:#}");
+            if !self.pause(attempt).await {
+                return;
+            }
+        }
+    }
+
+    /// Wait before another attempt. Returns false if the daemon stops.
+    async fn pause(&self, attempt: u32) -> bool {
+        let delay = Duration::from_secs(1 << attempt.min(16)).min(CARRY_ON_MAX_DELAY);
+        tokio::select! {
+            _ = self.shutdown.cancelled() => false,
+            _ = tokio::time::sleep(delay) => true,
+        }
+    }
+
+    /// Agents of outside sessions that were stopped under their work, each with
+    /// the session it works for or why its work cannot be carried on.
+    fn unfinished(
+        &self,
+        stopped: fn(&delegation::Agent) -> bool,
+    ) -> Vec<(delegation::Agent, Result<Caller, String>)> {
+        let registry = self.registry();
+        let agents = registry.agents.values();
+        agents
+            .filter(|agent| agent.serves_external() && stopped(agent))
+            .map(|agent| (agent.clone(), self.carrier(&registry, agent)))
+            .collect()
+    }
+
+    fn carrier(
+        &self,
+        registry: &delegation::Registry,
+        agent: &delegation::Agent,
+    ) -> Result<Caller, String> {
+        if let Some(why) = agent.stale() {
+            return Err(why.into());
+        }
+        let session = agent.root.clone();
+        let name = session.trim_start_matches(delegation::EXTERNAL_PREFIX);
+        let snapshot = if name.starts_with(REMOTE_SESSION) {
+            // Restarting is how a change to what these may do takes effect.
+            let hello = self
+                .config
+                .remote_sessions
+                .iter()
+                .find(|hello| hello.session.as_deref() == Some(name))
+                .ok_or("its project is no longer open to chats over the network")?;
+            let folder = hello.cwd.canonicalize();
+            snapshot(hello, &[folder.unwrap_or_else(|_| hello.cwd.clone())])
+        } else {
+            registry
+                .access(agent)
+                .cloned()
+                .ok_or("its session's settings are not known")?
+        };
+        Ok(Caller { session, snapshot })
+    }
+
+    /// Have every agent that was stopped under its work carry it on.
+    fn carry_on_unfinished(self: &Arc<Self>, stopped: fn(&delegation::Agent) -> bool) {
+        for (agent, caller) in self.unfinished(stopped) {
+            if self.state().carrying_on.insert(agent.id.clone()) {
+                let this = self.clone();
+                tokio::spawn(async move {
+                    this.carry_on(&agent, caller).await;
+                    this.state().carrying_on.remove(&agent.id);
+                });
+            }
+        }
+    }
+
+    async fn carry_on(self: &Arc<Self>, agent: &delegation::Agent, caller: Result<Caller, String>) {
+        let id = &agent.id;
+        let (caller, mut why) = match caller {
+            Ok(caller) => (caller, None),
+            Err(why) => {
+                let session = agent.root.clone();
+                let snapshot = Value::Null;
+                (Caller { session, snapshot }, Some(why))
+            }
+        };
+        if why.is_none() {
+            // Before the agent works again, so that its questions have a task:
+            // its own, or that of a working agent that started it.
+            let state = agent.state();
+            let parent = self.registry().agents.remove(&agent.parent);
+            let asks_itself = parent.is_none_or(|parent| !parent.running());
+            let tracked = self
+                .state()
+                .tasks
+                .values()
+                .any(|task| task.open() && task.agent == *id);
+            if asks_itself && !tracked && state["task_turn"].is_string() {
+                self.track(&caller, task_id(&state), &state, None, true);
+            }
+            for attempt in 0..CARRY_ON_ATTEMPTS {
+                let arguments = json!({"agent_id":id});
+                match self.call(&caller, delegation::CARRY_ON, arguments).await {
+                    Ok(_) => return,
+                    Err(error) => why = Some(error),
+                }
+                if !self.pause(attempt).await {
+                    return;
+                }
+            }
+        }
+        let report = format!(
+            "Comradex restarted while this agent was working, and its work was not carried on: {}. Its chat and edits remain, and followup_task continues it.",
+            why.unwrap_or_default().trim_end_matches('.')
+        );
+        for attempt in 0..CARRY_ON_ATTEMPTS {
+            let arguments = json!({"agent_id":id,"give_up":report});
+            let Err(error) = self.call(&caller, delegation::CARRY_ON, arguments).await else {
+                return;
+            };
+            eprintln!("Could not end the work of agent {id}: {error}");
+            if !self.pause(attempt).await {
+                return;
+            }
+        }
     }
 
     /// Serve Claude and ACP agents from their own home, once it is needed.
@@ -1174,6 +1319,10 @@ impl Host {
             match result {
                 Ok(state) if is_running(&state) => {
                     failures = 0;
+                    if state["set_aside"] == true {
+                        self.carry_on_unfinished(delegation::Agent::abandoned);
+                        tokio::time::sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
+                    }
                     let mut host = self.state();
                     let Some(task) = host.tasks.get_mut(&id) else {
                         return;
@@ -2016,11 +2165,15 @@ pub(crate) async fn serve(
         pool_pressure: config.pool_pressure.clone(),
         // The app's own connections have no use for these agents.
         shared_orchestration: crate::orchestrator::SharedOrchestration::new(),
+        remote_sessions: config.remote_sessions.clone(),
     };
     let hosts = Arc::new(Hosts {
         agents: host(agents, Some(home)),
         chats: host(config, None),
     });
+    for host in hosts.all() {
+        tokio::spawn(host.clone().recover());
+    }
     let count = |clients: usize| {
         for host in hosts.all() {
             host.clients.store(clients, Ordering::Relaxed);
@@ -2079,6 +2232,31 @@ pub(crate) async fn serve(
         futures_util::future::join_all(stop),
     )
     .await;
+}
+
+/// Leave the work that agents of chats over the network have not finished, for
+/// when no daemon runs that could be asked. `facades` are the sockets beside
+/// which agents are recorded. Returns how many there were.
+pub fn abandon_remote(facades: &[PathBuf]) -> Result<usize> {
+    let mut left = 0;
+    for facade in facades {
+        let directory = facade.with_extension("agents");
+        if !directory.is_dir() {
+            continue;
+        }
+        let registry = delegation::Registry::open(directory)?;
+        let remote = format!("{}{REMOTE_SESSION}", delegation::EXTERNAL_PREFIX);
+        for agent in registry.agents.values() {
+            if agent.running() && agent.root.starts_with(&remote) {
+                let mut agent = agent.clone();
+                agent.status = "interrupted".into();
+                agent.note_finished();
+                registry.save(&agent)?;
+                left += 1;
+            }
+        }
+    }
+    Ok(left)
 }
 
 /// Connect a client's stdio to the host, reconnecting if the daemon restarts.
@@ -2148,7 +2326,7 @@ pub async fn relay(socket: &Path, mut hello: Hello) -> Result<()> {
                     waiting.push((id.to_string(), id, line));
                 } else if message["method"] == "tools/call" {
                     let error = json!({"jsonrpc":"2.0","id":id,"error":{"code":UNAVAILABLE,
-                        "message":"Comradex restarted during this call. Use list_agents to see what is running before trying again."}});
+                        "message":"Comradex restarted during this call. Agents carry on with their work. Use list_agents to see what is running before trying again."}});
                     stdout.write_all(format!("{error}\n").as_bytes()).await?;
                 } else {
                     replay.push(line.clone());

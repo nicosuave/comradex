@@ -116,7 +116,7 @@ website = "/Users/me/Code/website"
   what the reviewer turns down. If you allow it, the agent tries exactly that
   action again; until you answer, its task stays open.
 
-1. Run `comradex service restart`, which also stops running agents. Then run
+1. Run `comradex service restart`. Then run
    `comradex remote-agents --new-key` in your own terminal, not through an agent,
    and keep the owner key it prints in a password manager. Comradex stores only a
    hash of it.
@@ -142,6 +142,10 @@ If a login or the owner key may have leaked, run
 `comradex remote-agents --revoke-all`. It disconnects every app, stops the agents
 they started and replaces the owner key. If you changed `projects` since the
 service started, run `comradex service restart` too.
+
+Restart the service for a change to these settings to take effect. Agents then
+carry on only in projects that are still listed, and only if their access still
+fits `max_sandbox` and `approvals`.
 
 Any app can ask to connect, but none gets access without your owner key. The
 approval page shows the app's name, which the app chooses, and the address the
@@ -191,5 +195,9 @@ The model cannot answer these questions itself.
 - A session sees only its own agents. Cloud chats share theirs.
 - At most 10 agents run at once in one session, or in one project from cloud chats.
 - The result of finished work is kept for a week.
-- Restarting the Comradex service stops running agents. Their chats and edits
-  remain, and a follow-up continues them.
+- Restarting or updating Comradex cuts off what running agents are doing. When the
+  service is back, each agent carries on with its task by itself, and the task
+  reports its result as usual. A command that was running then may run again. An
+  agent whose work cannot be carried on, or that was cut off more than a day ago,
+  reports why. Its chat and edits remain, and a follow-up continues it. Agents
+  that you start from a chat in the Codex app do not carry on by themselves.

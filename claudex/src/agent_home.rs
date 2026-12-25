@@ -87,7 +87,11 @@ impl AgentHome {
     }
 
     pub fn facade(&self) -> PathBuf {
-        self.root.join("sockets/app-server-control.sock")
+        Self::facade_in(&self.root)
+    }
+
+    pub fn facade_in(root: &Path) -> PathBuf {
+        root.join("sockets/app-server-control.sock")
     }
 
     pub fn codex_home(&self) -> PathBuf {

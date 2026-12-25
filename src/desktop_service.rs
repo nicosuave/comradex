@@ -1,6 +1,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -8,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use claude_codex_server::{
     acp::AcpAgent,
     agent_home::AgentHome,
+    agent_host::Hello,
     auto_review::ReviewerConfig,
     backend::{BackendConfig, BackendProtocol},
     codex_plugins,
@@ -498,11 +500,22 @@ pub async fn wait_ready(config: &CodexAppServerConfig) -> Result<()> {
     .context("Wait for the model picker app-server and router")
 }
 
+/// The sockets beside which outside sessions' agents are recorded.
+pub fn agent_facades(config: &CodexAppServerConfig) -> [PathBuf; 2] {
+    let home = std::env::var_os("HOME").map_or_else(|| config.root.clone(), PathBuf::from);
+    let agents = config
+        .agents_home
+        .clone()
+        .unwrap_or_else(|| AgentHome::default_root(&home));
+    [facade_socket(&config.root), AgentHome::facade_in(&agents)]
+}
+
 pub async fn serve(
     config: CodexAppServerConfig,
     pool_pressure: Option<
         tokio::sync::watch::Receiver<claude_codex_server::orchestrator::PoolPressureSnapshot>,
     >,
+    remote_sessions: Arc<[Hello]>,
     shutdown: CancellationToken,
 ) -> Result<()> {
     let socket = facade_socket(&config.root);
@@ -603,6 +616,7 @@ pub async fn serve(
                 pool_pressure,
                 remote_control: Some(remote_control_seed),
                 agent_home,
+                remote_sessions,
             },
             stop,
         )

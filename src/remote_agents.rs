@@ -17,7 +17,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use claude_codex_server::agent_host::{Hello, Sandbox};
+use claude_codex_server::agent_host::{self, Hello, REMOTE_SESSION, Sandbox};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode,
@@ -525,7 +525,7 @@ impl Server {
 fn hello(config: &RemoteAgentsConfig, project: &str, folder: &Path) -> Hello {
     Hello {
         cwd: folder.to_owned(),
-        session: Some(format!("remote-{project}")),
+        session: Some(format!("{REMOTE_SESSION}{project}")),
         sandbox: config.max_sandbox,
         acp_full_access: config.acp_full_access,
         approvals: config.approvals,
@@ -535,16 +535,29 @@ fn hello(config: &RemoteAgentsConfig, project: &str, folder: &Path) -> Hello {
     }
 }
 
-/// Stop the work of every agent that chats started. Returns how many there were.
-pub async fn stop_agents(config: &RemoteAgentsConfig, socket: &Path) -> Result<usize> {
-    // A service that is not running has no running agents.
+/// The sessions of all projects, for agents whose work outlives a restart.
+pub fn sessions(config: &RemoteAgentsConfig) -> Vec<Hello> {
+    let projects = config.projects.iter();
+    projects
+        .map(|(project, folder)| hello(config, project, folder))
+        .collect()
+}
+
+/// Stop the work of every agent that chats started. `facades` are the sockets
+/// beside which agents are recorded. Returns how many there were.
+pub async fn stop_agents(
+    config: &RemoteAgentsConfig,
+    socket: &Path,
+    facades: &[PathBuf],
+) -> Result<usize> {
+    // A service that is not running would have their work carried on later.
     if let Err(error) = UnixStream::connect(socket).await
         && matches!(
             error.kind(),
             ErrorKind::NotFound | ErrorKind::ConnectionRefused
         )
     {
-        return Ok(0);
+        return agent_host::abandon_remote(facades);
     }
     tokio::time::timeout(READ_TIMEOUT, async {
         let mut stopped = BTreeSet::new();

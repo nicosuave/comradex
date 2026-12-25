@@ -223,6 +223,10 @@ pub(super) struct State {
     seen_shared_agents_version: u64,
     seen_revisions: HashMap<String, u64>,
     shutting_down: HashSet<String>,
+    /// This router is ending, which stops its agents.
+    stopping: bool,
+    /// Agents that its ending stopped, not somebody's request.
+    cut_off: HashSet<String>,
     dynamic_replies: VecDeque<(Side, Value, Value)>,
     /// Native `collabAgentToolCall` items synthesized for non-spawn delegation
     /// calls (`wait`, `sendMessage`, `followupTask`, `interruptAgent`, `listAgents`),
@@ -245,7 +249,19 @@ pub(super) struct State {
 
 /// How long a finished agent's chat stays open for what comes right after.
 const RELEASE_AFTER: Duration = Duration::from_secs(2);
+const CARRY_ON_TIMEOUT: Duration = Duration::from_secs(120);
 const REOPEN_RETRY: Duration = Duration::from_millis(250);
+
+const CARRY_ON_PROMPT: &str = "Comradex restarted while you were working, and that ended your turn. Nobody asked you to stop. Carry on with the same task from where you were. A command or tool call that was running may have been cut off or have taken effect only in part, so check before you repeat it.";
+const STOPPED_REPORT: &str = "Comradex, or the app this agent ran under, stopped or restarted while it was working. Nobody asked the agent to stop. Its chat and edits remain, and followup_task continues it.";
+
+fn stopped_report(text: &str) -> String {
+    [text, STOPPED_REPORT]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
 
 /// A tool call from a session outside the router, such as Claude Code. The
 /// daemon supplies `snapshot` from the user's settings; the caller cannot.
@@ -464,6 +480,10 @@ impl Router {
             self.agent_reply(reply, Ok(json!(state)));
             return;
         }
+        if call.name == delegation::CARRY_ON {
+            self.carry_on_agent(call.parent, call.snapshot, &arguments, reply);
+            return;
+        }
         // Outside sessions address agents by name, so a name means one agent.
         if call.name == "spawn_agent" {
             let Some(name) = arguments["name"].as_str() else {
@@ -508,6 +528,127 @@ impl Router {
             reply,
             Some(call.snapshot),
         );
+    }
+
+    /// Whether this router serves the agent to an outside session, and so keeps
+    /// its work when something other than a request to stop ends its turn.
+    fn keeps_work(&self, agent: &Agent) -> bool {
+        self.serves_external && agent.serves_external() && agent.status != "interrupting"
+    }
+
+    /// Keep an agent's unfinished work until the host has it carried on.
+    fn set_agent_aside(&mut self, id: &str) {
+        let Some(agent) = self.agents.registry.agents.get_mut(id) else {
+            return;
+        };
+        agent.set_aside();
+        agent.owner_pid = self.owner_pid;
+        sync_spawn_item_state(agent);
+        let snapshot = agent.clone();
+        if let Err(error) = self.agents.registry.save(&snapshot) {
+            note!("Cannot persist delegation state: {error:#}");
+        }
+        self.publish_agent_update(snapshot, true);
+        self.agents.active.remove(id);
+        self.agents.shared.release_launch(id);
+        self.agents.mailbox.clear_thread_requests(id);
+    }
+
+    /// Start a turn that carries on the work of an agent that was set aside.
+    /// This is a follow-up that belongs to the same work.
+    fn carry_on_agent(&mut self, parent: String, snapshot: Value, arguments: &Value, reply: Reply) {
+        let id = arguments["agent_id"].as_str().unwrap_or("");
+        let agent = match self.agents.registry.target(&parent, id) {
+            Ok(agent) => agent.clone(),
+            Err(error) => {
+                self.agent_reply(reply, Err(error.to_string()));
+                return;
+            }
+        };
+        if !self.agents.recovered {
+            self.agent_reply(reply, Err("Codex is still starting".into()));
+            return;
+        }
+        if agent.stopped_at.is_none() {
+            self.agent_reply(reply, Ok(self.agent_state(&agent)));
+            return;
+        }
+        if let Some(why) = arguments["give_up"].as_str() {
+            self.mark_agent(&agent.id, "errored", Some(why.into()));
+            let state = self
+                .agents
+                .registry
+                .agents
+                .get(&agent.id)
+                .map(|agent| self.agent_state(agent));
+            self.agent_reply(reply, Ok(json!(state)));
+            return;
+        }
+        let Some(side) = self.recorded_agent_side(&agent) else {
+            let error = "This agent's ACP provider is not configured";
+            self.agent_reply(reply, Err(error.into()));
+            return;
+        };
+        if side != Side::Codex && !self.facade_available(side) {
+            self.agent_reply(reply, Err(format!("{} is reconnecting", side.service())));
+            return;
+        }
+        let message = agent.unsent.as_deref().unwrap_or(CARRY_ON_PROMPT);
+        let call = uuid::Uuid::new_v4().to_string();
+        self.agents.pending.insert(
+            call.clone(),
+            Call {
+                parent,
+                parent_turn: "external".into(),
+                parent_root: "external".into(),
+                side,
+                name: delegation::CARRY_ON.into(),
+                arguments: json!({"agent_id":agent.id,"message":message}),
+                reply,
+                deadline: Instant::now() + CARRY_ON_TIMEOUT,
+                child: None,
+                queued_count: 0,
+                collab_started_ms: None,
+                snapshot: Some(snapshot),
+                phase: CallPhase::Simple,
+            },
+        );
+        if self.reserve_followup(&call, &agent) {
+            self.resume_child_for_followup(call, agent.id, side);
+        }
+    }
+
+    /// Whether an agent that was set aside needs no further turn, going by what
+    /// its reopened chat says about the last one.
+    fn settled_before_carrying_on(
+        &mut self,
+        side: Side,
+        child: &str,
+        snapshot: &Value,
+    ) -> Option<Result<Value, String>> {
+        let agent = self.agents.registry.agents.get_mut(child)?;
+        if agent.stopped_at.is_none() {
+            // It was stopped on request meanwhile.
+            let agent = agent.clone();
+            return Some(Ok(self.agent_state(&agent)));
+        }
+        let turn = snapshot["thread"]["turns"].as_array()?.last()?;
+        let last = agent.earlier_turns.last()?;
+        if turn["id"] != *last {
+            return None;
+        }
+        if turn["status"] == "completed" {
+            agent.turn_id = agent.earlier_turns.pop();
+            self.mark_agent(child, "completed", Some(turn_report(turn)));
+            let agent = self.agents.registry.agents.get(child)?;
+            return Some(Ok(self.agent_state(agent)));
+        }
+        if turn["status"] == "inProgress" && snapshot["thread"]["status"]["type"] == "active" {
+            let params = json!({"threadId":child,"turnId":last});
+            self.internal_request(side, "turn/interrupt", params, Continuation::Ignore);
+            return Some(Err("Its last turn is still stopping".into()));
+        }
+        None
     }
 
     /// The outside session behind a request from `thread`, and the agents it
@@ -1361,36 +1502,9 @@ impl Router {
                 },
             );
         } else {
-            if !self.agents.in_flight_followups.insert(agent.id.clone()) {
-                self.finish_agent_call(
-                    &id,
-                    Err("A follow-up turn is already starting for this agent; wait or steer it instead".into()),
-                );
+            if !self.reserve_followup(&id, &agent) {
                 return;
             }
-            let pool = self.current_pool_pressure();
-            let launch_guard = match self.agents.shared.try_reserve_launch(
-                LaunchRequest {
-                    connection_id: self.agents.connection_id,
-                    reservation_id: &agent.id,
-                    root: &agent.root,
-                    harness: agent.harness.into(),
-                    max_tree: delegation::MAX_RUNNING,
-                },
-                &pool,
-                std::time::Instant::now(),
-            ) {
-                Ok(guard) => guard,
-                Err(reason) => {
-                    self.agents.in_flight_followups.remove(&agent.id);
-                    self.finish_agent_call(&id, Err(reason));
-                    return;
-                }
-            };
-            self.agents.pending.get_mut(&id).unwrap().phase = CallPhase::Followup {
-                child: agent.id.clone(),
-                launch_guard: Some(launch_guard),
-            };
             if self.caller_snapshot(&id).is_none() {
                 if side != Side::Codex {
                     self.agent_request(
@@ -1413,6 +1527,45 @@ impl Router {
             }
             self.resume_child_for_followup(id, agent.id, agent_side);
         }
+    }
+
+    /// Claim the one follow-up an agent can start at a time. Fails the call and
+    /// returns false if it cannot start now.
+    fn reserve_followup(&mut self, call: &str, agent: &Agent) -> bool {
+        if !self.agents.in_flight_followups.insert(agent.id.clone()) {
+            self.finish_agent_call(
+                call,
+                Err(
+                    "A follow-up turn is already starting for this agent; wait or steer it instead"
+                        .into(),
+                ),
+            );
+            return false;
+        }
+        let pool = self.current_pool_pressure();
+        let launch_guard = match self.agents.shared.try_reserve_launch(
+            LaunchRequest {
+                connection_id: self.agents.connection_id,
+                reservation_id: &agent.id,
+                root: &agent.root,
+                harness: agent.harness.into(),
+                max_tree: delegation::MAX_RUNNING,
+            },
+            &pool,
+            std::time::Instant::now(),
+        ) {
+            Ok(guard) => guard,
+            Err(reason) => {
+                self.agents.in_flight_followups.remove(&agent.id);
+                self.finish_agent_call(call, Err(reason));
+                return false;
+            }
+        };
+        self.agents.pending.get_mut(call).unwrap().phase = CallPhase::Followup {
+            child: agent.id.clone(),
+            launch_guard: Some(launch_guard),
+        };
+        true
     }
 
     fn resume_child_for_followup(&mut self, call: String, child: String, agent_side: Side) {
@@ -1976,6 +2129,16 @@ impl Router {
                     }
                 };
                 self.hold_open(side, &child);
+                let carries_on = self.agents.pending[&call].name == delegation::CARRY_ON;
+                if carries_on
+                    && let Some(settled) = self.settled_before_carrying_on(side, &child, &snapshot)
+                {
+                    if let Some(scope) = scope {
+                        self.agents.bridges.remove(&scope);
+                    }
+                    self.finish_agent_call(&call, settled);
+                    return;
+                }
                 let parent_snapshot = self.caller_snapshot(&call).map(|snapshot| {
                     let agents = &self.agents;
                     let harness = agents.registry.agents.get(&child).map(|a| a.harness);
@@ -2027,10 +2190,19 @@ impl Router {
                 let mut messages = agent.queued.clone();
                 pending.queued_count = messages.len();
                 pending.child = Some(child.clone());
-                messages.push(pending.arguments["message"].as_str().unwrap().to_owned());
+                let message = pending.arguments["message"].as_str().unwrap().to_owned();
+                messages.push(message.clone());
                 agent.status = "starting".into();
                 agent.report = None;
-                agent.clear_turn();
+                if carries_on {
+                    agent.stopped_at = None;
+                } else {
+                    agent.clear_turn();
+                }
+                agent.unsent = Some(message);
+                if pending.snapshot.is_some() {
+                    agent.access.clone_from(&pending.snapshot);
+                }
                 agent.owner_pid = self.owner_pid;
                 sync_spawn_item_state(agent);
                 let updated = agent.clone();
@@ -2095,7 +2267,17 @@ impl Router {
                             } else {
                                 "interrupted"
                             };
-                            self.mark_agent(&child, status, Some(turn_report(turn)));
+                            let mut report = turn_report(turn);
+                            let asked = self
+                                .agents
+                                .registry
+                                .agents
+                                .get(&child)
+                                .is_some_and(|agent| agent.status == "interrupting");
+                            if status == "interrupted" && !asked {
+                                report = stopped_report(&report);
+                            }
+                            self.mark_agent(&child, status, Some(report));
                         }
                     } else {
                         self.mark_agent(
@@ -2279,6 +2461,10 @@ impl Router {
             finished_at: None,
             limit: spawn.limit,
             sandbox: None,
+            stopped_at: None,
+            earlier_turns: vec![],
+            unsent: pending.arguments["message"].as_str().map(str::to_owned),
+            access: pending.snapshot.clone(),
         };
         let mut message = json!({"method":"thread/start","params":params});
         let scope = match self.prepare_agent_tools(spawn.target, &mut message) {
@@ -2698,6 +2884,7 @@ impl Router {
             }
             Some("turn/completed") => {
                 self.agents.shutting_down.remove(thread);
+                let cut_off = self.agents.cut_off.remove(thread);
                 let turn_id = p["turn"]["id"].as_str();
                 let turn_status = p["turn"]["status"].as_str().unwrap_or("errored");
                 let active_matches = match (self.agents.active.get(thread), turn_id) {
@@ -2710,7 +2897,24 @@ impl Router {
                     self.agents.remote_turns.remove(thread);
                     self.agents.roots.remove(thread);
                 }
-                if self.agents.owned.contains(thread)
+                // Work that was set aside is not over, unless it finished in
+                // the same moment.
+                let set_aside = self
+                    .agents
+                    .registry
+                    .agents
+                    .get_mut(thread)
+                    .filter(|agent| agent.stopped_at.is_some())
+                    .is_some_and(|agent| {
+                        let last = agent.earlier_turns.last().map(String::as_str);
+                        if turn_status != "completed" || turn_id.is_none() || last != turn_id {
+                            return true;
+                        }
+                        agent.turn_id = agent.earlier_turns.pop();
+                        false
+                    });
+                if !set_aside
+                    && self.agents.owned.contains(thread)
                     && let Some(agent) = self.agents.registry.agents.get(thread)
                 {
                     let agent_turn_matches = match (agent.turn_id.as_deref(), turn_id) {
@@ -2732,6 +2936,8 @@ impl Router {
                             .collect();
                         let report = if status == "errored" {
                             p["turn"]["error"]["message"].as_str().map(str::to_owned)
+                        } else if status == "interrupted" && cut_off {
+                            Some(stopped_report(&text.join("\n\n")))
                         } else {
                             Some(text.join("\n\n"))
                         };
@@ -3556,6 +3762,13 @@ impl Router {
         if !agent.running() {
             return;
         }
+        if agent.stopped_at.is_some() {
+            // No turn is running, so there is only work not to carry on.
+            if !self.agents.stopping {
+                self.mark_agent(id, "interrupted", None);
+            }
+            return;
+        }
         let Some(ref turn) = agent.turn_id else {
             return;
         };
@@ -3801,12 +4014,19 @@ impl Router {
             .map(|agent| agent.id.clone())
             .collect();
         for id in affected {
+            self.agents.shutting_down.remove(&id);
+            let agent = &self.agents.registry.agents[&id];
+            if self.keeps_work(agent) {
+                if agent.stopped_at.is_none() {
+                    self.set_agent_aside(&id);
+                }
+                continue;
+            }
             self.mark_agent(
                 &id,
                 "errored",
                 Some("Native harness disconnected; work was not replayed".into()),
             );
-            self.agents.shutting_down.remove(&id);
         }
         let calls: Vec<String> = self
             .agents
@@ -3822,6 +4042,7 @@ impl Router {
 
     pub(super) fn stop_agents(&mut self) {
         self.agents.mailbox.enter_shutdown();
+        self.agents.stopping = true;
         let running: Vec<String> = self
             .agents
             .owned
@@ -3836,10 +4057,39 @@ impl Router {
             .cloned()
             .collect();
         for id in running {
-            self.agents.shutting_down.insert(id.clone());
-            self.interrupt_agent_native(&id);
+            let agent = self.agents.registry.agents[&id].clone();
+            if !self.keeps_work(&agent) {
+                self.agents.shutting_down.insert(id.clone());
+                if agent.status != "interrupting" {
+                    self.agents.cut_off.insert(id.clone());
+                }
+                self.interrupt_agent_native(&id);
+            } else if agent.stopped_at.is_none() {
+                self.set_agent_aside(&id);
+                if let Some(turn) = &agent.turn_id
+                    && let Some(side) = self.recorded_agent_side(&agent)
+                {
+                    self.agents.shutting_down.insert(id.clone());
+                    let params = json!({"threadId":id,"turnId":turn});
+                    self.internal_request(side, "turn/interrupt", params, Continuation::Ignore);
+                }
+            }
         }
-        let pending: Vec<String> = self.agents.pending.keys().cloned().collect();
+        // An agent that will carry on should not act on a failed call before its
+        // turn has ended.
+        let agents = &self.agents.registry.agents;
+        let carries_on = |parent: &str| {
+            agents
+                .get(parent)
+                .is_some_and(|agent| agent.stopped_at.is_some())
+        };
+        let pending: Vec<String> = self
+            .agents
+            .pending
+            .iter()
+            .filter(|(_, call)| !carries_on(&call.parent))
+            .map(|(id, _)| id.clone())
+            .collect();
         for id in pending {
             self.finish_agent_call(&id, Err("Desktop router stopped".into()));
         }
@@ -4028,8 +4278,15 @@ impl Router {
         self.agents.recovered = true;
         let agents: Vec<Agent> = self.agents.registry.agents.values().cloned().collect();
         for agent in agents {
+            // One router at a time serves outside sessions, so nothing else can
+            // be running their agents.
+            let abandoned = agent.abandoned() || (self.keeps_work(&agent) && agent.running());
+            if abandoned && agent.serves_external() && !self.serves_external {
+                // The agent host has these carried on.
+                continue;
+            }
             let Some(side) = self.recorded_agent_side(&agent) else {
-                if agent.running() && !process_alive(agent.owner_pid) {
+                if abandoned {
                     let report =
                         "Comradex restarted, and this agent's ACP provider is no longer configured";
                     self.mark_agent(&agent.id, "errored", Some(report.into()));
@@ -4037,8 +4294,12 @@ impl Router {
                 continue;
             };
             self.threads.insert(agent.id.clone(), side);
-            if agent.running() && !process_alive(agent.owner_pid) {
+            if abandoned {
                 self.agents.owned.insert(agent.id.clone());
+                if self.keeps_work(&agent) {
+                    self.set_agent_aside(&agent.id);
+                    continue;
+                }
                 self.agent_request(
                     side,
                     "thread/resume",
@@ -4171,18 +4432,6 @@ fn turn_report(turn: &Value) -> String {
         .filter_map(|item| item["text"].as_str())
         .collect::<Vec<_>>()
         .join("\n\n")
-}
-
-fn process_alive(pid: u32) -> bool {
-    if pid == 0 || pid > i32::MAX as u32 {
-        return false;
-    }
-    // ESRCH is evidence that this router owner is gone; permission errors are
-    // not evidence of death. Never interrupt another live desktop connection.
-    unsafe {
-        libc::kill(pid as i32, 0) == 0
-            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-    }
 }
 
 fn collab_tool_name(name: &str) -> Option<&'static str> {
@@ -4341,6 +4590,10 @@ mod tests {
                 finished_at: None,
                 limit: None,
                 sandbox: None,
+                stopped_at: None,
+                earlier_turns: vec![],
+                unsent: None,
+                access: None,
             };
             router.agents.registry.save(&agent).unwrap();
             router.agents.registry.agents.insert(id.clone(), agent);
@@ -4855,6 +5108,10 @@ mod tests {
             finished_at: None,
             limit: None,
             sandbox: None,
+            stopped_at: None,
+            earlier_turns: vec![],
+            unsent: None,
+            access: None,
         };
         shared.publish_agent(peer_agent, Some(99));
         drop(guard);
@@ -5140,6 +5397,10 @@ mod tests {
             finished_at: None,
             limit: None,
             sandbox: None,
+            stopped_at: None,
+            earlier_turns: vec![],
+            unsent: None,
+            access: None,
         };
         owner
             .agents
@@ -5258,6 +5519,10 @@ mod tests {
             finished_at: None,
             limit: None,
             sandbox: None,
+            stopped_at: None,
+            earlier_turns: vec![],
+            unsent: None,
+            access: None,
         };
         shared.publish_agent(acp_agent, Some(999));
 
@@ -5438,6 +5703,10 @@ mod tests {
             finished_at: None,
             limit: None,
             sandbox: None,
+            stopped_at: None,
+            earlier_turns: vec![],
+            unsent: None,
+            access: None,
             notify_parent: true,
             idempotency_key: None,
             spawn_accepted: true,
