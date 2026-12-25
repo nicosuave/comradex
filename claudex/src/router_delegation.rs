@@ -4499,7 +4499,9 @@ mod tests {
             Side::Acp(0),
             json!({"id":started["id"],"result":native.clone()}),
         );
-        assert_eq!(acp_rx.try_recv().unwrap()["method"], "turn/start");
+        // Its thread is named first.
+        let sent: Vec<Value> = std::iter::from_fn(|| acp_rx.try_recv().ok()).collect();
+        assert!(sent.iter().any(|message| message["method"] == "turn/start"));
 
         // What it starts does not, including after a restart from disk.
         let agent = &router.agents.registry.agents["neon-thread"];
