@@ -533,8 +533,12 @@ impl State {
     }
 
     /// The client that last asked about a task is the one that answers its
-    /// questions. A session can move to an app that cannot show them.
-    fn adopt(&mut self, id: &str, can_ask: bool) {
+    /// questions. A session can move to an app that cannot show them. A request
+    /// that does not say leaves the task as it is.
+    fn adopt(&mut self, id: &str, can_ask: Option<bool>) {
+        let Some(can_ask) = can_ask else {
+            return;
+        };
         let Some(task) = self.tasks.get_mut(id).filter(|task| task.open()) else {
             return;
         };
@@ -1027,7 +1031,16 @@ impl Host {
     /// Track an agent's current work. Returns false if a task already does, or
     /// did until just now: the agent can finish before a message to it is
     /// acknowledged.
-    fn track(self: &Arc<Self>, caller: &Caller, id: String, agent: &Value, can_ask: bool) -> bool {
+    /// `can_ask` is what the request says; a new task takes `fallback` if it
+    /// does not say.
+    fn track(
+        self: &Arc<Self>,
+        caller: &Caller,
+        id: String,
+        agent: &Value,
+        can_ask: Option<bool>,
+        fallback: bool,
+    ) -> bool {
         let agent_id = agent["agent_id"].as_str().unwrap_or("").to_owned();
         {
             let mut state = self.state();
@@ -1046,7 +1059,7 @@ impl Host {
                 state.adopt(&open, can_ask);
                 return false;
             }
-            state.record(caller, &id, agent, can_ask);
+            state.record(caller, &id, agent, can_ask.unwrap_or(fallback));
             if !is_running(agent) {
                 return true;
             }
@@ -1111,7 +1124,7 @@ impl Host {
         self: &Arc<Self>,
         caller: &Caller,
         id: &str,
-        can_ask: bool,
+        can_ask: Option<bool>,
     ) -> Result<bool, String> {
         if let Some(task) = self.state().tasks.get(id) {
             return Ok(task.session == caller.session);
@@ -1127,12 +1140,14 @@ impl Host {
             return Ok(false);
         }
         if is_running(&state) {
-            self.track(caller, id.into(), &state, can_ask);
+            // How the task was started is no longer known. A question that
+            // waits is better than one declined unseen.
+            self.track(caller, id.into(), &state, can_ask, true);
         } else {
             // The agent may be doing other work by now, which has its own task.
             let mut host = self.state();
             if !host.tasks.contains_key(id) {
-                host.record(caller, id, &state, can_ask);
+                host.record(caller, id, &state, false);
             }
         }
         Ok(self.state().tasks.contains_key(id))
@@ -1392,7 +1407,11 @@ struct Client {
 struct Mode {
     modern: bool,
     tasks: bool,
-    can_ask: bool,
+    /// Whether the client can show the person a question. `None` if this
+    /// request does not declare it. A call that starts work then gets no
+    /// questions, but a running task keeps its own setting: a cloud chat can
+    /// have a separate service check on the task while it shows the question.
+    can_ask: Option<bool>,
 }
 
 type Answer = Result<Value, (i64, String)>;
@@ -1460,7 +1479,11 @@ impl Client {
         Mode {
             modern,
             tasks: !self.hello.blocking && capabilities["extensions"][TASKS].is_object(),
-            can_ask: self.hello.can_ask && elicits,
+            can_ask: match (self.hello.can_ask, elicits) {
+                (false, _) => Some(false),
+                (true, true) => Some(true),
+                (true, false) => None,
+            },
         }
     }
 
@@ -1604,8 +1627,8 @@ impl Client {
             host.cancel_task(&caller, id).await;
             return Ok(json!({}));
         }
-        // Under one lock with the answer below, so that a client that cannot
-        // ask is never told that its task waits for an answer.
+        // Under one lock with the answer below, so that an app that cannot show
+        // a question is never told that its task waits for an answer.
         let mut state = host.state();
         state.adopt(id, mode.can_ask);
         Ok(match method {
@@ -1671,7 +1694,7 @@ impl Client {
             );
         }
         let id = task_id(&result);
-        if !host.track(&caller, id.clone(), &result, mode.can_ask) {
+        if !host.track(&caller, id.clone(), &result, mode.can_ask, false) {
             let finished = |task: &Task| !task.open();
             let text = if host.state().tasks.get(&id).is_some_and(finished) {
                 format!(

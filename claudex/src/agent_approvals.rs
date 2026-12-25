@@ -5,7 +5,8 @@ use serde_json::{Map, Value, json};
 const ALLOW_ONCE: &str = "Allow once";
 const ALLOW_SESSION: &str = "Allow for this session";
 const DENY: &str = "Deny";
-const MAX_DETAIL_CHARS: usize = 4_000;
+/// Claude's chats may cut a message after 4,000 characters without saying so.
+const MAX_DETAIL_CHARS: usize = 2_000;
 
 /// A native server request waiting for an answer.
 #[derive(Clone, Debug)]

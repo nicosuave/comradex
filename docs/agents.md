@@ -77,7 +77,7 @@ Agents started before this version keep their chats where they are.
 ## Use from cloud chats
 
 Comradex can also serve agents to chats that do not run on this computer, such
-as Claude cloud sessions and claude.ai. The chat calls a remote MCP server in
+as Claude cloud sessions, claude.ai and ChatGPT. The chat calls a remote MCP server in
 the Comradex service, through a tunnel or HTTPS proxy that you run.
 
 This puts something that can run commands on your computer on the internet, behind
@@ -113,13 +113,16 @@ website = "/Users/me/Code/website"
    not only for `/mcp`. To share a host with another service, see
    [below](#share-a-host).
 3. In Claude, add a custom connector with the URL
-   `https://agents.example.com/mcp` and no client ID.
+   `https://agents.example.com/mcp` and no client ID. In ChatGPT, add a custom
+   MCP server with the same URL and OAuth authentication.
 4. The connector opens an approval page. Enter the owner key.
    Approve only a connection you just started.
 
 Each piece of work is an MCP task there too. With `ask`, the chat shows an
-agent's question as a form. Cowork and scheduled runs cannot show one, and an
-app that cannot may stop the task instead; use `auto` or `never` for those.
+agent's question as a form. The agent waits until you answer, so if you closed the
+form or see none, ask Claude to show the question again. Cowork and scheduled runs
+cannot show one. There Comradex declines the request, or the app stops the task;
+use `auto` or `never` for those.
 
 All connected chats share each project's agents. Your local sessions have their
 own. `comradex remote-agents` lists the connected apps.
@@ -129,8 +132,9 @@ If a login or the owner key may have leaked, run
 they started and replaces the owner key. If you changed `projects` since the
 service started, run `comradex service restart` too.
 
-Only Claude and apps on the computer you approve from may ask to connect. To let
-another app ask, add its callback URL to `allowed_redirects`.
+Any app can ask to connect, but none gets access without your owner key. The
+approval page shows the app's name, which the app chooses, and the address the
+access goes to.
 
 ### Share a host
 

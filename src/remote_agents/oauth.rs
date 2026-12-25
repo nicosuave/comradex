@@ -26,7 +26,6 @@ use super::{
 };
 use crate::config::RemoteAgentsConfig;
 
-const CLAUDE_CALLBACK: &str = "https://claude.ai/api/mcp/auth_callback";
 const SCOPE: &str = "agents";
 const MAX_WAITING: usize = 256;
 
@@ -54,7 +53,6 @@ struct Waiting {
 
 pub(super) struct OAuth {
     public: PublicUrl,
-    allowed_redirects: Vec<String>,
     access: &'static str,
     projects: Vec<String>,
     store: Arc<Store>,
@@ -76,6 +74,17 @@ fn same_redirect(registered: &str, requested: &str) -> bool {
         && registered.set_port(None).is_ok()
         && requested.set_port(None).is_ok()
         && registered == requested
+}
+
+/// Any app may ask to connect; the owner decides on the approval page, which
+/// shows where the access would go.
+fn usable_callback(redirect: &str) -> bool {
+    Url::parse(redirect).is_ok_and(|url| {
+        (url.scheme() == "https" || (url.scheme() == "http" && is_loopback(&url)))
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+    })
 }
 
 fn parse_form(bytes: &[u8]) -> Option<Form> {
@@ -140,7 +149,6 @@ impl OAuth {
     pub(super) fn new(config: &RemoteAgentsConfig, public: PublicUrl, store: Store) -> Self {
         Self {
             public,
-            allowed_redirects: config.allowed_redirects.clone(),
             access: super::access(config.max_sandbox),
             projects: config
                 .projects
@@ -246,20 +254,6 @@ impl OAuth {
         }
     }
 
-    /// Only known apps may ask. Otherwise a stranger's link could show a
-    /// genuine approval page that sends the access to them.
-    fn may_register(&self, redirect: &str) -> bool {
-        redirect == CLAUDE_CALLBACK
-            || self.allowed_redirects.iter().any(|own| own == redirect)
-            || Url::parse(redirect).is_ok_and(|url| {
-                url.scheme() == "http"
-                    && is_loopback(&url)
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.fragment().is_none()
-            })
-    }
-
     async fn register(&self, body: &[u8]) -> Reply {
         let request: Value = serde_json::from_slice(body).unwrap_or_default();
         let redirects: Option<Vec<String>> = request["redirect_uris"]
@@ -274,12 +268,12 @@ impl OAuth {
         let Some(redirects) = redirects else {
             return invalid("redirect_uris must have 1 to 16 callbacks");
         };
-        if let Some(refused) = redirects.iter().find(|uri| !self.may_register(uri)) {
-            info!(callback = %refused, "remote agents refused an app; add it to allowed_redirects to let it ask");
+        if let Some(refused) = redirects.iter().find(|uri| !usable_callback(uri)) {
+            info!(callback = %refused, "remote agents refused an app's callback");
             return error(
                 StatusCode::BAD_REQUEST,
                 "invalid_redirect_uri",
-                "This callback is not in allowed_redirects",
+                "Callbacks must use HTTPS, or HTTP on this computer",
             );
         }
         let name: String = request["client_name"]
@@ -315,12 +309,10 @@ impl OAuth {
             Err(error) => return failed(error),
         };
         let redirect = query.remove("redirect_uri").unwrap_or_default();
-        // Checked again in case the configuration has changed.
-        if !self.may_register(&redirect)
-            || !app
-                .redirects
-                .iter()
-                .any(|registered| same_redirect(registered, &redirect))
+        if !app
+            .redirects
+            .iter()
+            .any(|registered| same_redirect(registered, &redirect))
         {
             return invalid("The callback is not registered");
         }
@@ -531,9 +523,29 @@ mod tests {
         assert!(!same_redirect(local, "http://localhost:3118/other"));
         assert!(!same_redirect(local, "http://127.0.0.1:3118/callback"));
         assert!(!same_redirect(
-            CLAUDE_CALLBACK,
+            "https://claude.ai/api/mcp/auth_callback",
             "https://claude.ai:444/api/mcp/auth_callback"
         ));
+    }
+
+    #[test]
+    fn callbacks_use_https_or_this_computer() {
+        for usable in [
+            "https://claude.ai/api/mcp/auth_callback",
+            "https://chatgpt.com/connector_platform_oauth_redirect",
+            "http://localhost:3118/callback",
+        ] {
+            assert!(usable_callback(usable), "{usable}");
+        }
+        for refused in [
+            "http://example.com/callback",
+            "https://me@example.com/callback",
+            "https://example.com/callback#part",
+            "javascript:alert(1)",
+            "callback",
+        ] {
+            assert!(!usable_callback(refused), "{refused}");
+        }
     }
 
     #[test]
