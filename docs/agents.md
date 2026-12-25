@@ -99,7 +99,9 @@ website = "/Users/me/Code/website"
   it starts keep to `max_sandbox`.
 - `approvals = "auto"` with `max_sandbox = "workspace-write"` gives Codex agents
   Codex's auto-review: they work freely in the project, and Codex's own reviewer
-  decides on network access and anything else beyond it.
+  decides on network access and anything else beyond it. You are asked only about
+  what the reviewer turns down. If you allow it, the agent tries exactly that
+  action again; until you answer, its task stays open.
 
 1. Run `comradex service restart`, which also stops running agents. Then run
    `comradex remote-agents --new-key` in your own terminal, not through an agent,

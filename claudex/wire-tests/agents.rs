@@ -422,6 +422,53 @@ async fn outside_sessions_run_agents_as_tasks() {
 }
 
 #[tokio::test]
+async fn a_person_can_overrule_the_automatic_reviewer() {
+    let daemon = Daemon::start().await;
+    let mut claude = daemon.session("session-a", "cli", &["--approvals", "auto"]);
+    let answer = |task: &str, waiting: &Value, choice: &str| {
+        let requests = waiting["inputRequests"].as_object().unwrap();
+        assert_eq!(requests.len(), 1, "{waiting}");
+        let (key, request) = requests.iter().next().unwrap();
+        let message = request["params"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("touch /outside") && message.contains("Outside the project"),
+            "{message}"
+        );
+        json!({"taskId":task,"inputResponses":{key.as_str():{
+            "action":"accept","content":{"decision":choice}}}})
+    };
+
+    // The agent has finished by now, and goes on once the person allows it.
+    let task = claude
+        .task("spawn_agent", spawn("scout", "too risky"))
+        .await;
+    let waiting = claude.until(&task, "input_required").await;
+    let allow = answer(&task, &waiting, "Allow once");
+    claude.request("tasks/update", allow).await;
+    let done = claude.until(&task, "completed").await;
+    assert_eq!(text(&done["result"]), "Overruled: true");
+
+    // Denied, its first report stands.
+    let again = json!({"agent_id":"scout","message":"too risky"});
+    let task = claude.task("followup_task", again.clone()).await;
+    let waiting = claude.until(&task, "input_required").await;
+    let deny = answer(&task, &waiting, "Deny");
+    claude.request("tasks/update", deny).await;
+    let done = claude.until(&task, "completed").await;
+    assert_eq!(text(&done["result"]), "Codex: too risky");
+
+    // An app that cannot show the question still learns what was turned down.
+    let mut desktop = daemon.session("session-a", "claude-desktop", &["--approvals", "auto"]);
+    let task = desktop.task("followup_task", again).await;
+    let done = desktop.until(&task, "completed").await;
+    let report = text(&done["result"]);
+    assert!(
+        report.contains("run touch /outside (automatic review turned it down"),
+        "{report}"
+    );
+}
+
+#[tokio::test]
 async fn a_message_that_crosses_with_the_result_starts_no_second_task() {
     let daemon = Daemon::start().await;
     let mut claude = daemon.session("session-a", "cli", &[]);
