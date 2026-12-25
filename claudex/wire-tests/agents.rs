@@ -874,10 +874,31 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
         .next()
         .unwrap();
     assert_eq!(request["method"], "elicitation/create");
-    let answer = json!({"taskId":task,"inputResponses":{question.as_str():{
-        "action":"accept","content":{"decision":"Allow once"}}}});
-    cloud.request("tasks/update", answer).await;
+    let answer = |task: &str, question: &str| {
+        json!({"taskId":task,"inputResponses":{question:{
+            "action":"accept","content":{"decision":"Allow once"}}}})
+    };
+    cloud.request("tasks/update", answer(&task, question)).await;
     let done = cloud.until(&task, "completed").await;
+    assert_eq!(text(&done["result"]), "Native Codex approved");
+
+    // The checks on a task may come from a service that does not declare
+    // questions. The chat that started it still gets to answer.
+    let asking = cloud.meta.clone();
+    let mut polling = asking.clone();
+    polling["io.modelcontextprotocol/clientCapabilities"] = json!({"extensions":{TASKS:{}}});
+    let again = json!({"agent_id":"scout","message":"permission","project":"main"});
+    let started = cloud.call("followup_task", again.clone()).await;
+    let polled = started["result"]["taskId"].as_str().unwrap().to_owned();
+    cloud.meta = polling.clone();
+    let waiting = cloud.until(&polled, "input_required").await;
+    let question = waiting["inputRequests"].as_object().unwrap().keys().next();
+    let still = cloud.until(&polled, "input_required").await;
+    assert_eq!(still["inputRequests"], waiting["inputRequests"]);
+    cloud
+        .request("tasks/update", answer(&polled, question.unwrap()))
+        .await;
+    let done = cloud.until(&polled, "completed").await;
     assert_eq!(text(&done["result"]), "Native Codex approved");
 
     // Each project has its own agents, and local sessions do not see them.
@@ -898,9 +919,7 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
     assert_eq!(refused["result"]["isError"], true, "{refused}");
 
     // A chat that cannot show a question has it declined, not left hanging.
-    let asking = cloud.meta.clone();
-    cloud.meta["io.modelcontextprotocol/clientCapabilities"] = json!({"extensions":{TASKS:{}}});
-    let again = json!({"agent_id":"scout","message":"permission","project":"main"});
+    cloud.meta = polling;
     let started = cloud.call("followup_task", again).await;
     let mute = started["result"]["taskId"].as_str().unwrap().to_owned();
     let done = cloud.until(&mute, "completed").await;
