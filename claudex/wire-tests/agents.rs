@@ -804,6 +804,7 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
         std::fs::create_dir(&other).unwrap();
         format!(
             "[proxy.remote_agents]\naddress = \"{address}\"\npublic_url = \"{url}\"\n\
+             acp_full_access = true\n\
              [proxy.remote_agents.projects]\nmain = {}\nother = {}\n",
             json!(path.join("project")),
             json!(other)
@@ -851,6 +852,10 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
         schema["properties"]["project"]["enum"],
         json!(["main", "other"])
     );
+    let found = cloud.call("list_capabilities", json!({})).await;
+    let ceiling = &result(&found["result"])["caller_ceiling"];
+    assert_eq!(ceiling["sandbox"], "workspace-write", "{ceiling}");
+    assert_eq!(ceiling["acp_sandbox"], "danger-full-access", "{ceiling}");
     let missing = cloud.call("spawn_agent", spawn("scout", "hello")).await;
     assert_eq!(missing["error"]["code"], -32602, "{missing}");
 

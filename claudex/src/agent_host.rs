@@ -97,6 +97,10 @@ pub struct Hello {
     pub cwd: PathBuf,
     pub session: Option<String>,
     pub sandbox: Sandbox,
+    /// Let ACP agents have full access even if `sandbox` is narrower. They
+    /// cannot be sandboxed, but ask as their provider's own rules say.
+    #[serde(default)]
+    pub acp_full_access: bool,
     pub approvals: Approvals,
     /// Hold each call until the agent finishes, for clients that run calls in
     /// the background themselves.
@@ -296,13 +300,19 @@ fn snapshot(hello: &Hello, folders: &[PathBuf]) -> Value {
         Approvals::Never => ("never", "user"),
     };
     json!({"cwd":folders[0],"approvalPolicy":policy,"approvalsReviewer":reviewer,
-        "sandbox":sandbox,"disabledPluginIds":[],
+        "sandbox":sandbox,delegation::ACP_FULL_ACCESS:hello.acp_full_access,"disabledPluginIds":[],
         "thread":{"ephemeral":false,"projectId":null,"historyMode":null}})
 }
 
 /// The shared tools, described for a session outside Codex Desktop.
 fn tools(hello: &Hello) -> Vec<Value> {
     let access = match hello.sandbox {
+        Sandbox::ReadOnly if hello.acp_full_access => {
+            "Agents here are limited to read-only access, which only the codex harness supports, except that acp agents may have full access and ask before using it."
+        }
+        Sandbox::WorkspaceWrite if hello.acp_full_access => {
+            "Agents here may read files and write in this workspace. Only acp agents may have full access, and they ask before using it."
+        }
         Sandbox::ReadOnly => {
             "Agents here are limited to read-only access, which only the codex harness supports."
         }
@@ -1812,6 +1822,7 @@ mod tests {
             cwd: "/w".into(),
             session: None,
             sandbox,
+            acp_full_access: false,
             approvals,
             blocking: false,
             can_ask: true,

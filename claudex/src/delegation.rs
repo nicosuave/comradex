@@ -357,6 +357,31 @@ fn resolve_target_sandbox(
     }
 }
 
+/// In a caller's snapshot: its ACP agents may have full access although its
+/// sandbox is narrower. ACP agents cannot be sandboxed, only asked about.
+pub const ACP_FULL_ACCESS: &str = "acpFullAccess";
+
+/// What a caller may give an agent of `harness`. `limit` is the caller's own
+/// [`Agent::limit`]: an ACP agent let past its session's sandbox must not pass
+/// that on, because Codex and Claude run commands without asking at full access.
+/// Also returns the limit for the new agent.
+pub fn access_for(
+    snapshot: &Value,
+    limit: Option<&Value>,
+    harness: Harness,
+) -> (Value, Option<Value>) {
+    let mut snapshot = snapshot.clone();
+    if let Some(limit) = limit {
+        snapshot["sandbox"] = limit.clone();
+        snapshot[ACP_FULL_ACCESS] = json!(true);
+    }
+    if harness != Harness::Acp || snapshot[ACP_FULL_ACCESS] != true {
+        return (snapshot, None);
+    }
+    let limit = std::mem::replace(&mut snapshot["sandbox"], json!({"type":"dangerFullAccess"}));
+    (snapshot, Some(limit))
+}
+
 /// Translate an effective native snapshot, never guessed defaults or model arguments.
 pub fn child_params(
     snapshot: &Value,
@@ -725,6 +750,10 @@ pub struct Agent {
     pub started_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<u64>,
+    /// The sandbox its session is otherwise held to, for an ACP agent that was
+    /// let past it. Agents that this one starts are held to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Value>,
 }
 
 fn unix_now() -> u64 {

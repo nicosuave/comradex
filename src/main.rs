@@ -775,6 +775,7 @@ async fn agents_mcp(
             .map_or_else(std::env::current_dir, |path| Ok(path.into()))?,
         session: present("CLAUDE_CODE_SESSION_ID"),
         sandbox,
+        acp_full_access: false,
         approvals,
         blocking,
         can_ask,
