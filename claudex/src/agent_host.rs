@@ -169,10 +169,10 @@ struct Pending {
 
 impl Pending {
     /// Gives the request back if the router did not say whose it is.
-    fn new(request: Request) -> Result<Self, Request> {
+    fn new(request: Request) -> Result<Self, Box<Request>> {
         let owner = &request.params["comradexAgent"];
         let Some(session) = owner["session"].as_str().map(str::to_owned) else {
-            return Err(request);
+            return Err(Box::new(request));
         };
         let owners = owner["agents"]
             .as_array()
