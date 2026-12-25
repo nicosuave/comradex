@@ -220,9 +220,9 @@ pub struct RemoteAgentsConfig {
     /// With `ask`, whoever holds a login also answers what goes past the sandbox.
     #[serde(default = "default_remote_approvals")]
     pub approvals: claude_codex_server::agent_host::Approvals,
-    /// Callbacks of other MCP clients that may ask to connect. Claude's own
-    /// and those on this computer always may.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// No longer used: any app may ask to connect. Still accepted so that a
+    /// configuration written for 0.21 loads.
+    #[serde(default, skip_serializing)]
     pub allowed_redirects: Vec<String>,
 }
 

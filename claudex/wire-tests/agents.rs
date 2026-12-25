@@ -666,8 +666,10 @@ impl Remote {
                 .json(&json!({"client_name":"<b>Claude</b>","redirect_uris":[callback]}))
                 .send()
         };
-        let stranger = register("https://evil.example/callback").await.unwrap();
-        assert_eq!(stranger.status(), 400);
+        let insecure = register("http://chat.example/callback").await.unwrap();
+        assert_eq!(insecure.status(), 400);
+        let other = register("https://chat.example/callback").await.unwrap();
+        assert_eq!(other.status(), 201);
         let registered: Value = register(CALLBACK).await.unwrap().json().await.unwrap();
         let client = registered["client_id"].as_str().unwrap().to_owned();
 
