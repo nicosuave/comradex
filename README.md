@@ -1,10 +1,96 @@
 # Comradex
 
-Comradex is an alternate Codex app-server implementation and a local
-account-pooling relay in one Rust binary. It routes Codex Desktop sessions to
-native Codex, Claude Code, or an ACP harness such as Antigravity (`agy`).
-The relay pools ChatGPT subscriptions for Codex and Claude subscriptions for
-Claude Code.
+Comradex lets your coding agents work together. Run Codex, Claude Code and
+Antigravity on your own machine, using your existing subscriptions, tools and
+settings.
+
+- **Cross-harness agents via MCP.** Delegate work between coding agents, or run
+  them from ChatGPT and Claude.
+- **One desktop, multiple harnesses.** Use Claude Code, Antigravity and local
+  models alongside Codex in Codex Desktop.
+- **Subscription pooling.** Route requests across multiple ChatGPT and Claude
+  subscriptions based on remaining quota and reset times.
+
+## Run coding agents from anywhere
+
+Comradex is an MCP server that lets other agents and chat applications run
+coding agents on your computer.
+
+**In Claude Code**
+
+> Have Codex review my changes while you write the tests.
+
+**In Codex**
+
+> Have Claude and Gemini independently investigate this regression. Compare
+> their findings before making changes.
+
+**In ChatGPT on your phone**
+
+> Have Claude Code implement the migration in my website project, then have
+> Codex review it.
+
+```mermaid
+flowchart LR
+    codex["Codex"] --> server
+    claude["Claude Code"] --> server
+    agy["Antigravity"] --> server
+    chatgpt["ChatGPT"] -->|Remote MCP| server
+    cloud["Claude.ai"] -->|Remote MCP| server
+
+    subgraph machine["Your computer"]
+        server["Comradex"] --> c["Codex"]
+        server --> cc["Claude Code"]
+        server --> a["Antigravity / ACP"]
+    end
+```
+
+Each agent runs in its native harness with its own conversation, tools, skills
+and sign-in. Agents can work in parallel, report back when finished and
+continue where they left off.
+
+The calling agent can inspect work in progress, send instructions, interrupt
+a task or ask the same agent to follow up.
+
+### From your coding agent
+
+On macOS, install Comradex and enable the service.
+
+```sh
+brew install nicosuave/tap/comradex
+comradex enable-model-picker
+```
+
+**Codex Desktop** includes cross-harness delegation automatically when using
+Comradex.
+
+In **Claude Code**, install the Comradex plugin.
+
+```text
+/plugin install comradex-agents --marketplace nicosuave/comradex
+```
+
+For **Antigravity**, install the plugin from a checkout of this repository.
+
+```sh
+agy plugin install plugins/antigravity
+```
+
+See [agent setup and permissions](docs/agents.md) for configuration and
+approval settings.
+
+### From ChatGPT or Claude
+
+Expose Comradex through your own HTTPS proxy or tunnel and connect it as a
+remote MCP server.
+
+Your agents run on your computer, with access to your local development
+environment. You configure which projects are available, how much access
+agents receive and which actions require approval.
+
+Remote access is disabled by default. A connected chat can run commands on
+your machine, so review the [remote MCP setup and security considerations](docs/agents.md#use-from-cloud-chats)
+before enabling it.
 
 ## Desktop Apps, Harnesses, and Inference Providers
 
@@ -135,7 +221,7 @@ open -a ComradexMenu
 ```
 
 <p>
-  <img src="docs/screenshots/menu-bar.png" alt="Comradex menu showing Codex and Claude account usage and reset times" height="320">
+  <img src="docs/screenshots/account-usage-menu.png" alt="Comradex menu showing Codex and Claude account usage and reset times" height="320">
   <img src="docs/screenshots/account-usage-widget.png" alt="Comradex desktop widget showing remaining quota for Codex and Claude accounts" height="320">
 </p>
 
