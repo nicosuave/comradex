@@ -1,20 +1,21 @@
 # Comradex
 
-Comradex lets your coding agents work together. Run Codex, Claude Code and
-Antigravity on your own machine, using your existing subscriptions, tools and
-settings.
+Comradex lets Codex, Claude Code and Antigravity work together on your machine
+using your existing subscriptions, tools and settings. It combines a Codex
+app-server, cross-harness agent delegation and a local account-pooling relay
+in one Rust binary.
 
 - **Cross-harness agents via MCP.** Delegate work between coding agents, or run
   them from ChatGPT and Claude.
-- **One desktop, multiple harnesses.** Use Claude Code, Antigravity and local
-  models alongside Codex in Codex Desktop.
+- **Codex Desktop.** Use Claude Code, Antigravity and local models alongside
+  Codex in the same window.
 - **Subscription pooling.** Route requests across multiple ChatGPT and Claude
   subscriptions based on remaining quota and reset times.
 
 ## Run coding agents from anywhere
 
-Comradex is an MCP server that lets other agents and chat applications run
-coding agents on your computer.
+Ask one coding agent to hand off a task to another, or start work on your
+computer from a ChatGPT or Claude conversation.
 
 **In Claude Code**
 
@@ -81,8 +82,8 @@ approval settings.
 
 ### From ChatGPT or Claude
 
-Expose Comradex through your own HTTPS proxy or tunnel and connect it as a
-remote MCP server.
+To delegate work from ChatGPT or Claude, expose Comradex's optional MCP
+endpoint through your own HTTPS proxy or tunnel.
 
 Your agents run on your computer, with access to your local development
 environment. You configure which projects are available, how much access
