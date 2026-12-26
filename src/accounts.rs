@@ -51,7 +51,6 @@ pub fn existing_codex_home() -> Result<PathBuf> {
 /// Link an inbound account to an existing login, keeping its pool membership and preferences.
 /// The caller must validate the result with Config::load to reject duplicate homes.
 pub fn connect_existing_account(text: &str, name: &str, home: &Path) -> Result<String> {
-    validate_name(name)?;
     let mut doc: DocumentMut = text.parse().context("parse comradex.toml")?;
     let account = doc
         .get_mut("accounts")
@@ -103,8 +102,8 @@ pub fn validate_purge_home(config_path: &Path, name: &str, home: &Path) -> Resul
     Ok(())
 }
 
-/// Account names become directory names under the config directory, so keep
-/// them to a safe character set.
+/// A new account's name becomes a directory name under the config directory, so keep it to a
+/// safe character set. Accounts already in the configuration may have any name.
 pub fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > 256 {
         bail!("account name must be 1..=256 characters")
@@ -282,9 +281,6 @@ fn set_account_order(
     field: &str,
     opposite: &str,
 ) -> Result<String> {
-    if let Some(account) = account {
-        validate_name(account)?;
-    }
     let mut doc: DocumentMut = text.parse().context("parse comradex.toml")?;
     let pool = doc
         .get_mut("pools")
@@ -504,6 +500,23 @@ kind = "inbound"
         for name in ["", "a/b", "../up", "a b", &"x".repeat(257)] {
             assert!(add_account(TEMPLATE, name, "default").is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn accounts_renamed_to_emails_can_be_preferred_and_preserved() {
+        let template = TEMPLATE.replace("caller", "ada@example.com");
+        let template = template.replace(
+            "[accounts.ada@example.com]",
+            "[accounts.\"ada@example.com\"]",
+        );
+        let preferred =
+            set_preferred_account(&template, "default", Some("ada@example.com")).unwrap();
+        assert!(preferred.contains("preferred = \"ada@example.com\""));
+        let preserved =
+            set_preserved_account(&template, "default", Some("ada@example.com")).unwrap();
+        assert!(preserved.contains("preserved = \"ada@example.com\""));
+        // Naming a new account still has to be safe, since it becomes a directory.
+        assert!(add_account(&template, "grace@example.com", "default").is_err());
     }
 
     #[test]

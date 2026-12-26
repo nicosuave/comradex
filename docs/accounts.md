@@ -48,7 +48,8 @@ require those checks when a browser session expires.
 
 Claude ends each sign-in about four weeks after it was made, however often the account is
 used. `account list`, `status`, and the menubar ask for a new sign-in from five days before
-that date, and the menubar icon shows `!` while any account is signed out or about to be.
+that date, and the menubar icon shows `!` while any account is signed out or about to be,
+or has a subscription that Claude refuses.
 Renew early with **Sign In…** in the menubar. Other accounts keep serving, and conversations
 already on that account get a retryable error until you finish.
 

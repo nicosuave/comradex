@@ -3,7 +3,7 @@ use super::{
     replay_body::{ProxyBody, ReplayBody, bytes_body},
 };
 use crate::{
-    claude::{auth, quota, wire},
+    claude::{auth, quota, refusal, wire},
     config::{AccountConfig, Config, ListenerConfig},
     state::Stats,
 };
@@ -300,9 +300,9 @@ impl App {
             ));
         }
         // Thinking, compaction, and overlapping generations stay with their owner until it
-        // exhausts its included quota or its sign-in ends, then move instead of stopping. The
-        // new account becomes the owner, so the conversation does not return when the old
-        // window resets or the old account signs in again.
+        // exhausts its included quota, its subscription is refused, or its sign-in ends, then
+        // move instead of stopping. The new account becomes the owner, so the conversation does
+        // not return when the old account recovers.
         let movable = native.rewritable
             && !account_bound
             && pinned.is_none()
@@ -313,6 +313,8 @@ impl App {
         let mut moved_from = None;
         let mut remaining = pool.clone();
         let mut last_rejection = None;
+        let mut last_refusal = None;
+        let mut refused_accounts = HashSet::new();
         let mut attempted_identities = HashSet::new();
         let mut try_binding = true;
         for _ in 0..pool.members.len() {
@@ -501,23 +503,43 @@ impl App {
                     .observe_usage_snapshot_for_owner(&account, snapshot, &owner)
                     .await;
             }
-            if response.status() == StatusCode::TOO_MANY_REQUESTS
-                && let Some(reset) = quota::shared_reset(response.headers(), now)
-            {
+            let (response, refused) = account_refusal(response).await;
+            let quota_reset = (response.status() == StatusCode::TOO_MANY_REQUESTS)
+                .then(|| quota::shared_reset(response.headers(), now))
+                .flatten();
+            if let Some(reset) = quota_reset {
                 self.router
                     .claude_quota_until(&account, reset, &owner)
                     .await;
-                if movable {
-                    if exact.take().is_some()
-                        || binding.as_ref().is_some_and(|b| b.account_id == account)
-                    {
-                        moved_from = Some(account.clone());
-                    }
-                    self.router.forget_session(&key, &account).await;
-                    last_rejection = Some(response);
-                    drop(lease);
-                    continue;
+            }
+            if let Some(code) = refused {
+                // An inbound account is whoever is calling; the next caller may be fine.
+                if credentials.is_some() {
+                    self.router
+                        .subscription_refused(&account, code, &owner)
+                        .await;
                 }
+                refused_accounts.insert(account.clone());
+                // The same person's sign-in to another organization can still serve this.
+                attempted_identities.remove(quota_identity);
+            }
+            if movable && (quota_reset.is_some() || refused.is_some()) {
+                if exact.take().is_some()
+                    || binding.as_ref().is_some_and(|b| b.account_id == account)
+                {
+                    moved_from = Some(account.clone());
+                }
+                self.router.forget_session(&key, &account).await;
+                if refused.is_some() {
+                    last_refusal = Some(response);
+                } else {
+                    last_rejection = Some(response);
+                }
+                drop(lease);
+                continue;
+            }
+            if response.status().is_success() && !count {
+                self.router.subscription_accepted(&account, &owner).await;
             }
             // Helpers on another account leave the session home alone. Migration from
             // that home updates it even when compaction replaced the first message, otherwise
@@ -550,7 +572,7 @@ impl App {
                 tracing::info!(
                     from = from.as_str(),
                     to = account.as_str(),
-                    "moved Claude conversation off an account that is out of quota or signed out"
+                    "moved Claude conversation off an account that cannot serve it"
                 );
             }
             let (mut parts, incoming) = response.into_parts();
@@ -559,6 +581,20 @@ impl App {
                 parts,
                 ClaudeBody::new(incoming, admission, Some(session.clone()), Some(lease)).boxed(),
             ));
+        }
+        // A refusal speaks for the pool only when it applies to every account. Otherwise another
+        // account's limit or the caller's own credential gives the client a better answer.
+        if last_refusal.is_some() {
+            let states = self.router.routing_snapshot().await.account_states;
+            let all_refused = pool.members.iter().all(|name| {
+                refused_accounts.contains(name)
+                    || states.get(name).is_some_and(|state| {
+                        state.unavailable_reason.as_deref() == Some("subscription_blocked")
+                    })
+            });
+            if all_refused {
+                last_rejection = last_refusal;
+            }
         }
         if let Some(response) = last_rejection {
             let (mut parts, incoming) = response.into_parts();
@@ -595,6 +631,11 @@ impl App {
             let reason = match state.and_then(|state| state.unavailable_reason.as_deref()) {
                 Some("needs_login") => "is signed out and needs a new sign-in".into(),
                 Some("login_in_progress") => "is being signed in".into(),
+                Some("subscription_blocked") => {
+                    "is refused by Claude, usually because its plan ended or a payment is past due \
+                     (check https://claude.ai/settings/billing)"
+                        .into()
+                }
                 Some("quota") => {
                     match state
                         .and_then(|state| state.retry_at_unix)
@@ -767,6 +808,22 @@ impl App {
     }
 }
 
+/// Look inside an error for a refusal of the account itself. Nothing has reached the client yet,
+/// and the returned response still carries the whole body.
+async fn account_refusal(
+    response: Response<Incoming>,
+) -> (Response<ProxyBody>, Option<&'static str>) {
+    if !refusal::possible(response.status()) {
+        return (super::map_http_response(response), None);
+    }
+    let (response, body) = super::buffer_rejection(response).await;
+    let code = match body {
+        Some(body) => refusal::account_refusal(response.status(), response.headers(), &body).await,
+        None => None,
+    };
+    (response, code)
+}
+
 struct Admission {
     stats: Arc<Stats>,
     _permit: OwnedSemaphorePermit,
@@ -786,24 +843,28 @@ impl Drop for Admission {
     }
 }
 struct ClaudeBody {
-    inner: Incoming,
+    inner: ProxyBody,
     idle: Pin<Box<tokio::time::Sleep>>,
     _admission: Admission,
     session: Option<Arc<Session>>,
     _lease: Option<DirectAccountLease>,
 }
 impl ClaudeBody {
-    fn new(
-        inner: Incoming,
+    fn new<B>(
+        inner: B,
         admission: Admission,
         session: Option<Arc<Session>>,
         lease: Option<DirectAccountLease>,
-    ) -> Self {
+    ) -> Self
+    where
+        B: Body<Data = Bytes> + Send + Sync + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         if let Some(session) = &session {
             session.active.fetch_add(1, Ordering::AcqRel);
         }
         Self {
-            inner,
+            inner: inner.map_err(std::io::Error::other).boxed(),
             idle: Box::pin(tokio::time::sleep(RESPONSE_BODY_IDLE_TIMEOUT)),
             _admission: admission,
             session,
@@ -823,7 +884,7 @@ impl Body for ClaudeBody {
                 self.idle
                     .as_mut()
                     .reset(tokio::time::Instant::now() + RESPONSE_BODY_IDLE_TIMEOUT);
-                Poll::Ready(frame.map(|frame| frame.map_err(std::io::Error::other)))
+                Poll::Ready(frame)
             }
             Poll::Pending => {
                 std::task::ready!(self.idle.as_mut().poll(cx));
@@ -861,6 +922,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     include!("session_claude_tests.rs");
+    include!("refused_claude_tests.rs");
 
     const SESSION: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
     const ACCOUNT: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -888,11 +950,27 @@ mod tests {
         }
         headers
     }
+    /// Anthropic's answer when an account's plan has ended or a payment is past due.
+    async fn refusal_body(compressed: bool) -> Vec<u8> {
+        use tokio::io::AsyncReadExt as _;
+        let body = json!({"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization.","details":{"error_code":"oauth_not_allowed_for_organization"}},"request_id":"req_test"}).to_string().into_bytes();
+        if !compressed {
+            return body;
+        }
+        let mut encoded = Vec::new();
+        async_compression::tokio::bufread::BrotliEncoder::new(&body[..])
+            .read_to_end(&mut encoded)
+            .await
+            .unwrap();
+        encoded
+    }
     struct Harness {
         _directory: tempfile::TempDir,
         app: Arc<App>,
         url: String,
         seen: Arc<Mutex<Vec<(HeaderMap, Bytes, String)>>>,
+        /// Accounts Anthropic refuses, for inference and usage alike.
+        refused: Arc<std::sync::Mutex<Vec<&'static str>>>,
         release_stream: Arc<tokio::sync::Notify>,
         upstream_task: tokio::task::JoinHandle<()>,
         downstream_task: tokio::task::JoinHandle<Result<()>>,
@@ -907,6 +985,8 @@ mod tests {
             let upstream_url = format!("http://{}", upstream.local_addr().unwrap());
             let seen = Arc::new(Mutex::new(Vec::new()));
             let observed = seen.clone();
+            let refused = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let refuses = refused.clone();
             let release_stream = Arc::new(tokio::sync::Notify::new());
             let release = release_stream.clone();
             let upstream_task = tokio::spawn(async move {
@@ -916,10 +996,12 @@ mod tests {
                     };
                     let seen = observed.clone();
                     let release = release.clone();
+                    let refuses = refuses.clone();
                     tokio::spawn(async move {
                         let service = service_fn(move |req: Request<Incoming>| {
                             let seen = seen.clone();
                             let release = release.clone();
+                            let refuses = refuses.clone();
                             async move {
                                 let (parts, body) = req.into_parts();
                                 let body = body.collect().await.unwrap().to_bytes();
@@ -927,6 +1009,16 @@ mod tests {
                                     .headers
                                     .get("authorization")
                                     .is_some_and(|v| v.as_bytes() == b"Bearer sk-ant-oat01-grace");
+                                let bearer = parts.headers.get("authorization").cloned();
+                                let refused = refuses.lock().unwrap().iter().any(|name| {
+                                    bearer.as_ref().is_some_and(|v| {
+                                        *v == format!("Bearer sk-ant-oat01-{name}")
+                                    })
+                                });
+                                let brotli = parts
+                                    .headers
+                                    .get("accept-encoding")
+                                    .is_some_and(|v| v.to_str().unwrap().contains("br"));
                                 let hold = parts.headers.contains_key("x-test-hold");
                                 let reject = parts.headers.contains_key("x-test-quota");
                                 let ambiguous = parts.headers.contains_key("x-test-ambiguous");
@@ -950,6 +1042,18 @@ mod tests {
                                                 br#"{"error":"invalid_grant"}"#,
                                             ))
                                             .boxed(),
+                                        )
+                                        .unwrap()
+                                } else if refused {
+                                    let mut response =
+                                        Response::builder().status(StatusCode::FORBIDDEN);
+                                    if brotli {
+                                        response = response.header("content-encoding", "br");
+                                    }
+                                    response
+                                        .body(
+                                            Full::new(Bytes::from(refusal_body(brotli).await))
+                                                .boxed(),
                                         )
                                         .unwrap()
                                 } else if unauthorized && first {
@@ -1113,6 +1217,7 @@ kind="claude_inbound"
                 app,
                 url,
                 seen,
+                refused,
                 release_stream,
                 upstream_task,
                 downstream_task,

@@ -205,7 +205,12 @@ impl App {
         };
         if matches!(
             state.unavailable_reason.as_deref(),
-            Some("needs_login" | "login_in_progress" | "access_token_rejected")
+            Some(
+                "needs_login"
+                    | "login_in_progress"
+                    | "access_token_rejected"
+                    | "subscription_blocked"
+            )
         ) {
             return usage_unavailable();
         }

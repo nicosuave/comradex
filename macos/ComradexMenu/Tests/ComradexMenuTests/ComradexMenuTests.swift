@@ -136,6 +136,16 @@ final class ComradexMenuTests: XCTestCase {
         controller.rebuildMenu()
         XCTAssertTrue(controller.renderedMenu.items.contains { $0.title == "grace · 60% left · rate limited · sign-in ends in 3d 0h" })
 
+        // Signing in again does not fix an unpaid plan, so the menu does not suggest it.
+        store.apply(status: UIStatusSnapshot(accounts: [
+            try decodeAccount(#"{"name":"ada",\#(base),"available":false,"unavailable_reason":"subscription_blocked"}"#),
+            try decodeAccount(#"{"name":"grace",\#(base),"login_ending_at_unix":\#(ends)}"#),
+        ], pools: [pool]))
+        controller.rebuildMenu()
+        XCTAssertEqual(controller.attentionSummary, "Sign in again: grace\nCheck billing: ada")
+        let refused = try XCTUnwrap(controller.renderedMenu.items.first { $0.title == "ada · Subscription refused · check billing" })
+        XCTAssertFalse(refused.submenu?.items.contains { $0.title == "Sign In…" } == true)
+
         store.apply(status: UIStatusSnapshot(accounts: [try decodeAccount(#"{"name":"ada",\#(base)}"#)], pools: [pool]))
         XCTAssertNil(controller.attentionSummary)
     }
