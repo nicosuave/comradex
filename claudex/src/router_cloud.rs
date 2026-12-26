@@ -1,5 +1,9 @@
 //! Opt-in read-only cloud snapshots for the local desktop router.
 //! A cloud id must never fall through to a local harness, including on cold resume.
+#[path = "cloud_cli.rs"]
+mod cli;
+pub use cli::CloudCommand;
+
 use super::{Input, MAX_FRAME, error};
 use crate::{
     protocol, server,
@@ -15,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
     sync::{OnceCell, Semaphore, mpsc},
     time::timeout,
@@ -24,8 +28,8 @@ use tokio::{
 use sha2::{Digest, Sha256};
 const TTL: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Provider {
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Provider {
     Codex,
     Claude,
 }
@@ -100,6 +104,7 @@ struct Config {
     cwd: PathBuf,
     codex: Option<PathBuf>,
     claude: Option<PathBuf>,
+    claude_cli: Option<PathBuf>,
 }
 
 impl Config {
@@ -119,10 +124,17 @@ impl Config {
             cfg.cwd.is_absolute() && cfg.cwd.is_dir(),
             "expected absolute cloud display directory"
         );
-        ensure!(cfg.codex.is_some() || cfg.claude.is_some(), "no readers");
-        for path in [cfg.codex.as_ref(), cfg.claude.as_ref()]
-            .into_iter()
-            .flatten()
+        ensure!(
+            cfg.codex.is_some() || cfg.claude.is_some() || cfg.claude_cli.is_some(),
+            "no cloud executables"
+        );
+        for path in [
+            cfg.codex.as_ref(),
+            cfg.claude.as_ref(),
+            cfg.claude_cli.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
         {
             ensure!(
                 path.is_absolute() && path.is_file(),
@@ -312,15 +324,7 @@ impl History {
                 let raw = entry.native;
                 let mut record = record_for(&cwd, provider, &raw, Some(&entry.row));
                 if !metadata_only {
-                    let args = match provider {
-                        Provider::Codex => vec!["read", &raw],
-                        Provider::Claude => vec!["events", &raw, "--raw"],
-                    };
-                    let body = run(&path, &args, 90).await?;
-                    record.turns = match provider {
-                        Provider::Claude => claude_turns(body, &raw)?,
-                        Provider::Codex => codex_turns(body, &raw)?,
-                    };
+                    record.turns = read_turns(provider, &path, &raw).await?;
                 }
                 Ok::<_, anyhow::Error>(record)
             };
@@ -343,36 +347,59 @@ fn passes(filter: &Value, value: &Value) -> bool {
 }
 
 // Only use a configured executable. Neither a thread id nor a remote cwd can select a command.
+async fn read_turns(provider: Provider, path: &Path, id: &str) -> Result<Vec<Value>> {
+    match provider {
+        Provider::Codex => codex_turns(run(path, &["read", id], 90).await?, id),
+        Provider::Claude => claude_turns(run(path, &["events", id, "--raw"], 90).await?, id),
+    }
+}
+
 async fn run(path: &Path, args: &[&str], seconds: u64) -> Result<Value> {
+    invoke(path, args, seconds, None).await
+}
+
+async fn invoke(path: &Path, args: &[&str], seconds: u64, prompt: Option<&str>) -> Result<Value> {
     timeout(Duration::from_secs(seconds), async {
         let mut child = Command::new(path)
             .args(args)
             .kill_on_drop(true)
-            .stdin(Stdio::null())
+            .env_remove(cli::ROUTINE_TOKEN)
+            .stdin(if prompt.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .context("Cannot start cloud history reader")?;
+            .context("Cannot start configured cloud executable")?;
         let mut bytes = Vec::new();
-        child
+        let mut stdin = child.stdin.take();
+        let mut stdout = child
             .stdout
             .take()
             .unwrap()
-            .take((MAX_FRAME * 2 + 1) as u64)
-            .read_to_end(&mut bytes)
-            .await?;
+            .take((MAX_FRAME * 2 + 1) as u64);
+        let write = async move {
+            if let (Some(input), Some(text)) = (stdin.as_mut(), prompt) {
+                input.write_all(text.as_bytes()).await?;
+                input.shutdown().await?;
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        tokio::try_join!(write, stdout.read_to_end(&mut bytes))?;
         ensure!(
             bytes.len() <= MAX_FRAME * 2,
             "Cloud history exceeds the 64 MiB reader limit"
         );
         ensure!(
             child.wait().await?.success(),
-            "Cloud reader failed; check reader setup and sign-in"
+            "Cloud command failed. Check the executable and sign-in"
         );
-        serde_json::from_slice(&bytes).context("Invalid cloud reader output")
+        serde_json::from_slice(&bytes).context("Invalid cloud command output")
     })
     .await
-    .context("Cloud history request timed out")?
+    .context("Cloud command timed out")?
 }
 
 fn timestamp(v: &Value) -> Option<i64> {
@@ -386,27 +413,55 @@ fn timestamp(v: &Value) -> Option<i64> {
 }
 
 async fn catalog(config: &Config, provider: Provider) -> Vec<Entry> {
-    let Some(path) = config.reader(provider) else {
+    if config.reader(provider).is_none() {
         return vec![];
-    };
+    }
+    load_catalog(config, provider).await.unwrap_or_else(|_| {
+        eprintln!("comradex: {} cloud list unavailable", provider.key());
+        vec![]
+    })
+}
+
+async fn load_catalog(config: &Config, provider: Provider) -> Result<Vec<Entry>> {
+    let path = config.reader(provider).context("Cloud reader disabled")?;
     let args: &[&str] = match provider {
         Provider::Codex => &["list"],
         Provider::Claude => &["list", "--json"],
     };
-    let body = match run(path, args, 10).await {
-        Ok(body) => body,
-        Err(_) => {
-            eprintln!("comradex: {} cloud list unavailable", provider.key());
-            return vec![];
-        }
+    let body = run(path, args, 10).await?;
+    let field = if provider == Provider::Codex {
+        "data"
+    } else {
+        "sessions"
     };
+    ensure!(
+        body["ok"] != false && body[field].is_array(),
+        "Invalid cloud catalog"
+    );
+    Ok(catalog_rows(config, provider, &body))
+}
+
+fn catalog_rows(config: &Config, provider: Provider, body: &Value) -> Vec<Entry> {
     let mut seen = HashSet::new();
     let mut rows = vec![];
     let (field, key) = match provider {
         Provider::Codex => ("data", "id"),
         Provider::Claude => ("sessions", "session_id"),
     };
-    for t in body[field].as_array().into_iter().flatten() {
+    let sessions = body[field]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| (t, key));
+    // Claude lists routine runs separately from ordinary sessions.
+    let runs = body["routines"]
+        .as_array()
+        .into_iter()
+        .filter(|_| provider == Provider::Claude)
+        .flatten()
+        .flat_map(|r| r["runs"].as_array().into_iter().flatten())
+        .map(|t| (t, "id"));
+    for (t, key) in sessions.chain(runs) {
         let Some(id) = t[key].as_str().filter(|s| provider.valid(s)) else {
             continue;
         };
@@ -426,8 +481,14 @@ async fn catalog(config: &Config, provider: Provider) -> Vec<Entry> {
         }
         let updated = timestamp(&t["updatedAt"])
             .or_else(|| timestamp(&t["last_activity"]))
+            .or_else(|| timestamp(&t["last_event_at"]))
+            .or_else(|| timestamp(&t["created_at"]))
             .unwrap_or(0);
-        row["createdAt"] = json!(timestamp(&t["createdAt"]).unwrap_or(updated));
+        row["createdAt"] = json!(
+            timestamp(&t["createdAt"])
+                .or_else(|| timestamp(&t["created_at"]))
+                .unwrap_or(updated)
+        );
         row["updatedAt"] = json!(updated);
         row["recencyAt"] = json!(updated);
         row["canAcceptDirectInput"] = json!(false);
@@ -754,6 +815,7 @@ mod tests {
             cwd: tmp.path().into(),
             codex: Some(codex),
             claude: Some(claude),
+            claude_cli: None,
         };
         let (client, mut replies) = mpsc::channel(10);
         let (native, mut requests) = mpsc::channel(10);

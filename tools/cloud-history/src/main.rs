@@ -1,4 +1,4 @@
-//! Read-only adapter for the upstream Codex native Cloud history service.
+//! Adapter for the upstream Codex native Cloud history service.
 use anyhow::{Context, Result, bail, ensure};
 use codex_cloud_client::*;
 use codex_http_client::{HttpClientFactory, OutboundProxyPolicy};
@@ -222,6 +222,106 @@ async fn read(client: &Client, id: String) -> Result<Value> {
     Ok(json!({"id":id,"turns":history.turns}))
 }
 
+fn submission(
+    thread_id: String,
+    client_user_message_id: String,
+    text: String,
+) -> AddUserMessageRequest {
+    AddUserMessageRequest {
+        thread_id,
+        client_user_message_id,
+        input: vec![UserMessageInput::Text {
+            text,
+            text_elements: vec![],
+        }],
+        skill_files: vec![],
+        turn_trigger: None,
+        model: None,
+        effort: None,
+        service_tier: None,
+        mode: SubmissionMode::StartIfIdle,
+        shared_access: false,
+    }
+}
+
+// Match the native client's GitHub project layout. Only accept owner/repo,
+// never forward a local origin URL, credentials or a path to the executor.
+fn project(repo: &str) -> Result<EnvironmentSelection> {
+    let (owner, name) = repo.split_once('/').context("Expected OWNER/REPO")?;
+    for part in [owner, name] {
+        ensure!(
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_')),
+            "Invalid GitHub repository"
+        );
+    }
+    Ok(EnvironmentSelection::Project(ProjectEnvironment {
+        name: name.into(),
+        origin_urls: vec![format!("https://github.com/{repo}")],
+        cwd: Some(format!("/workspace/{repo}")),
+    }))
+}
+
+// Prewarming alone doesn't publish a thread. Admit exactly one initial message.
+// A lost acknowledgement is ambiguous, so return the identities for reconciliation.
+async fn submit(
+    client: &Client,
+    existing: Option<String>,
+    message_id: String,
+    environment: Option<EnvironmentSelection>,
+) -> Result<Value> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::io::stdin().take(262145).read_to_string(&mut text)?;
+    ensure!(
+        !text.trim().is_empty() && text.len() <= 262144,
+        "Invalid prompt"
+    );
+    ensure!(!message_id.trim().is_empty(), "Missing message ID");
+    let thread = match existing {
+        Some(id) => {
+            let active = client.activate(&id).await?;
+            ensure!(active.thread.id == id, "Cloud activated a different thread");
+            id
+        }
+        None => {
+            client
+                .prewarm_thread(None, None, environment)
+                .await?
+                .thread
+                .id
+        }
+    };
+    let request = submission(thread.clone(), message_id.clone(), text);
+    let mut receipt = json!({"sessionId":thread,"messageId":message_id,"status":"unknown"});
+    if let Ok(admission) = client.add_user_message(&request).await
+        && admission.thread_id == thread
+        && admission.client_user_message_id == message_id
+    {
+        receipt["status"] = match admission.outcome {
+            AdmissionOutcome::Started(t) => {
+                receipt["turnId"] = json!(t.id);
+                json!("started")
+            }
+            AdmissionOutcome::Steered(t) => {
+                receipt["turnId"] = json!(t.id);
+                json!("steered")
+            }
+            AdmissionOutcome::Duplicate { turn_id } => {
+                receipt["turnId"] = json!(turn_id);
+                json!("duplicate")
+            }
+            AdmissionOutcome::Queued { submission_id } => {
+                receipt["submissionId"] = json!(submission_id);
+                json!("queued")
+            }
+        };
+    }
+    Ok(receipt)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let creds = Credentials::new(
@@ -233,11 +333,37 @@ async fn main() -> Result<()> {
         ORIGIN,
         creds,
     )?;
-    let mut args = std::env::args().skip(1);
-    let result = match (args.next().as_deref(), args.next()) {
-        (Some("list"), None) => list(&client).await?,
-        (Some("read"), Some(id)) => read(&client, id).await?,
-        _ => bail!("Expected list or read <thread-id>"),
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.as_slice() {
+        [cmd] if cmd == "list" => list(&client).await?,
+        [cmd, id] if cmd == "read" => read(&client, id.clone()).await?,
+        [cmd] if cmd == "environments" => {
+            let data: Vec<_> = client
+                .list_saved_environments()
+                .await?
+                .into_iter()
+                .map(|e| json!({"id":e.id,"name":e.name}))
+                .collect();
+            json!({"data":data})
+        }
+        [cmd, message_id, repo] if cmd == "start-repo" => {
+            submit(&client, None, message_id.clone(), Some(project(repo)?)).await?
+        }
+        [cmd, message_id, env @ ..] if cmd == "start" && env.len() <= 1 => {
+            submit(
+                &client,
+                None,
+                message_id.clone(),
+                env.first().cloned().map(EnvironmentSelection::Saved),
+            )
+            .await?
+        }
+        [cmd, id, message_id] if cmd == "send" => {
+            submit(&client, Some(id.clone()), message_id.clone(), None).await?
+        }
+        _ => bail!(
+            "Expected list, environments, read <thread-id>, start-repo <message-id> <owner/repo>, start <message-id> [environment-id] or send <thread-id> <message-id>"
+        ),
     };
     serde_json::to_writer(std::io::stdout().lock(), &result)?;
     Ok(())
@@ -246,6 +372,33 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn project_requires_a_plain_github_slug() {
+        for bad in [
+            "https://github.com/o/r",
+            "o/../r",
+            "a/..",
+            "o/",
+            "o/r?q",
+            "x@y/r",
+        ] {
+            assert!(project(bad).is_err());
+        }
+        let EnvironmentSelection::Project(p) = project("o/my.repo").unwrap() else {
+            panic!()
+        };
+        assert_eq!(p.origin_urls, ["https://github.com/o/my.repo"]);
+        assert_eq!(p.cwd.as_deref(), Some("/workspace/o/my.repo"));
+    }
+    #[test]
+    fn submission_starts_if_idle_without_overriding_permissions_or_settings() {
+        let r = submission("thread".into(), "unique".into(), "a\nb".into());
+        assert_eq!(r.thread_id, "thread");
+        assert_eq!(r.client_user_message_id, "unique");
+        assert!(matches!(r.mode, SubmissionMode::StartIfIdle));
+        assert!(!r.shared_access && r.model.is_none() && r.effort.is_none());
+        assert!(matches!(&r.input[..], [UserMessageInput::Text { text, .. }] if text == "a\nb"));
+    }
     #[test]
     fn history_pages_keep_order_and_reject_cycles() {
         let mut p = Pages::default();

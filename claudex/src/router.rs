@@ -100,6 +100,7 @@ mod agents;
 pub(crate) use agents::ExternalCall;
 #[path = "router_cloud.rs"]
 mod cloud;
+pub use cloud::CloudCommand;
 #[path = "router_cua.rs"]
 mod cua;
 #[path = "router_local_provider.rs"]
