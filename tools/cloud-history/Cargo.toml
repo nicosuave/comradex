@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "comradex-cloud-history"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+anyhow = "1"
+codex-cloud-client = { path = "../../target/cloud-source/codex-rs/cloud-client" }
+codex-http-client = { path = "../../target/cloud-source/codex-rs/http-client" }
+serde_json = "1"
+tokio = { version = "1", features = ["macros","rt-multi-thread"] }
+
+[patch.crates-io]
+tokio-tungstenite = { path = "../../target/cloud-ws" }

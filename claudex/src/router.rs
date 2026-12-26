@@ -98,6 +98,8 @@ macro_rules! note {
 #[path = "router_delegation.rs"]
 mod agents;
 pub(crate) use agents::ExternalCall;
+#[path = "router_cloud.rs"]
+mod cloud;
 #[path = "router_cua.rs"]
 mod cua;
 #[path = "router_local_provider.rs"]
@@ -263,6 +265,7 @@ impl Side {
 enum Input {
     Client(Value),
     ClientClosed,
+    CloudCatalog(Vec<cloud::Entry>),
     Backend(Side, Value),
     BackendClosed(Side),
     FacadeConnected(Side, mpsc::Sender<Value>),
@@ -374,6 +377,7 @@ struct Merge {
     /// Read receipts reported with facade pages, by thread id.
     facade_read_states: serde_json::Map<String, Value>,
     pending_facades: HashSet<Side>,
+    pending_cloud: bool,
 }
 
 struct Forwarded {
@@ -436,6 +440,7 @@ struct Facade {
 }
 
 pub struct Router {
+    cloud: Option<cloud::History>,
     owner_pid: u32,
     native_attachment_reads: bool,
     client: mpsc::Sender<Value>,
@@ -965,6 +970,9 @@ where
     router.remote_control = remote_control;
     router.rc_rpc_tx = rc_rpc_tx;
     router.is_remote_client = is_remote_client;
+    if !is_remote_client && external_calls.is_none() {
+        router.cloud = cloud::History::configured();
+    }
     router.serves_external = external_calls.is_some();
     if let Some(shared) = shared_remote_projects {
         router.remote_projects.set_shared(shared);
@@ -1008,6 +1016,15 @@ where
                 if router.client_initialized {
                     router.send_client(notification);
                 }
+            }
+            Input::CloudCatalog(rows) => {
+                if let Some(cloud) = &mut router.cloud {
+                    cloud.update(rows);
+                }
+                for merge in router.merges.values_mut() {
+                    merge.pending_cloud = false;
+                }
+                router.finish_merges();
             }
             Input::Client(message) => router.client_message(message),
             Input::Backend(side, message) => router.backend_message(side, message),
@@ -1411,6 +1428,7 @@ impl Router {
         acp: Vec<HostedAcp>,
     ) -> Self {
         Self {
+            cloud: None,
             owner_pid: std::process::id(),
             native_attachment_reads: false,
             client,
@@ -2096,6 +2114,14 @@ impl Router {
             }
             return;
         };
+        if cloud::is_cloud(&message["params"]) {
+            if let Some(cloud) = &mut self.cloud {
+                cloud.request(self.client.clone(), message);
+            } else {
+                self.send_client(error(id, "Cloud history is disabled for this connection"));
+            }
+            return;
+        }
         if self.is_ios_remote_client()
             && message["params"]["threadId"].is_null()
             && matches!(
@@ -2140,7 +2166,10 @@ impl Router {
             return;
         }
         if method == "thread/list"
-            && (!self.facades.is_empty() || routed_list_cursor || self.has_known_agents())
+            && (!self.facades.is_empty()
+                || routed_list_cursor
+                || self.has_known_agents()
+                || self.cloud.is_some())
         {
             for field in ["includedThreadIds", "excludedThreadIds"] {
                 if let Err(error) = crate::protocol::thread_id_filter(&params, field) {
@@ -2259,6 +2288,7 @@ impl Router {
             }
             "thread/list"
                 if !self.available_facades().is_empty()
+                    || self.cloud.is_some()
                     || routed_list_cursor
                     || self.has_known_agents()
                     || (!self.facades.is_empty() && params["includedThreadIds"].is_array()) =>
@@ -2719,6 +2749,11 @@ impl Router {
         } else {
             vec![]
         };
+        let pending_cloud = matches!(kind, MergeKind::Threads)
+            && self
+                .cloud
+                .as_mut()
+                .is_some_and(|cloud| cloud.refresh(&params, self.events.as_ref()));
         self.merges.insert(
             merge,
             Merge {
@@ -2732,6 +2767,7 @@ impl Router {
                 facade_items: vec![],
                 facade_read_states: serde_json::Map::new(),
                 pending_facades: facades.iter().copied().collect(),
+                pending_cloud,
             },
         );
         self.internal_request(
@@ -2850,6 +2886,7 @@ impl Router {
             .filter(|(_, m)| {
                 m.codex.is_some()
                     && m.pending_facades.is_empty()
+                    && !m.pending_cloud
                     && (!matches!(m.kind, MergeKind::Models) || models_ready)
             })
             .map(|(id, _)| *id)
@@ -3011,6 +3048,14 @@ impl Router {
                     }
                 }
                 if !section_order {
+                    if let Some(cloud) = &self.cloud {
+                        merged.extend(
+                            cloud
+                                .visible(&state.params)
+                                .filter(|row| in_window(sort_value(row, field)))
+                                .cloned(),
+                        );
+                    }
                     merged.sort_by_key(|item| {
                         let value = sort_value(item, field);
                         if descending { -value } else { value }

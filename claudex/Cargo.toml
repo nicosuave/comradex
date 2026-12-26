@@ -11,6 +11,7 @@ autobins = false
 anyhow = "1"
 base64 = "0.22"
 bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive", "env"] }
 fs2 = "0.4"
 futures-util = { version = "0.3", features = ["sink"] }
@@ -25,6 +26,7 @@ rustls.workspace = true
 rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 shlex = "2"
 similar = "2"
 tokio = { version = "1", features = ["full"] }
