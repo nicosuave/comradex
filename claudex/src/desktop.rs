@@ -180,7 +180,8 @@ pub fn normalize(method: &str, params: &Value) -> RpcResult<(Value, Vec<String>)
         // router-owned descriptor; caller-supplied tools remain an error.
         #[cfg(unix)]
         if let Some(tools) = object.get_mut("dynamicTools").and_then(Value::as_array_mut) {
-            tools.retain(|tool| *tool != crate::delegation::dynamic_spec());
+            let known = crate::delegation::previous_dynamic_specs();
+            tools.retain(|tool| !known.contains(tool));
         }
         warnings.push("Read-only Claude helpers have no tools, hooks, skills or plugins. General read-only agent sessions are unsupported.".into());
     }

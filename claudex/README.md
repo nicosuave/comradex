@@ -111,8 +111,9 @@ See [self-hosted setup](DESKTOP.md#self-hosted-models-in-the-local-picker).
 ## Cross-harness agents
 
 In a routed chat, Codex can delegate a task to Claude, and Claude can delegate to
-Codex. Both receive the `comradex_agents` tools: `spawn_agent`, `list_agents`,
-`wait_agent`, `send_message`, `followup_task`, and `interrupt_agent`.
+Codex. The parent can end its turn while children work. Comradex wakes
+it when a child finishes or needs input. The parent collects reports with
+`list_agents` and can use `read_agent` to inspect work in progress.
 
 For example, ask a Codex chat:
 

@@ -678,10 +678,14 @@ where
     // They never send thread/start through the router's stdio connection.
     let (calls, mut agent_calls) = mpsc::channel(64);
     let server_bridge = claude_socket.as_ref().and_then(|_| {
-        crate::delegation::Bridge::bind(crate::delegation::SERVER_SCOPE.into(), calls.clone())
-            .and_then(|bridge| Ok((bridge.launch_config()?, bridge)))
-            .inspect_err(|error| note!("Remote delegation is unavailable: {error:#}"))
-            .ok()
+        crate::delegation::Bridge::bind(
+            crate::delegation::SERVER_SCOPE.into(),
+            calls.clone(),
+            crate::delegation::catalog(),
+        )
+        .and_then(|bridge| Ok((bridge.launch_config()?, bridge)))
+        .inspect_err(|error| note!("Remote delegation is unavailable: {error:#}"))
+        .ok()
     });
     let launch_config = server_bridge.as_ref().map(|(config, _)| config.as_str());
     // Complete the launcher handshake before spawning the desktop input reader
@@ -2623,8 +2627,8 @@ impl Router {
             config.remove("mcp_servers.claudex_agents");
         }
         if let Some(tools) = params["dynamicTools"].as_array_mut() {
-            let legacy = crate::delegation::dynamic_spec_for(crate::delegation::LEGACY_NAMESPACE);
-            tools.retain(|tool| *tool != crate::delegation::dynamic_spec() && *tool != legacy);
+            let known = crate::delegation::previous_dynamic_specs();
+            tools.retain(|tool| !known.contains(tool));
         }
         let mut start = json!({"method":"thread/start","params":params});
         if let Err(failure) = self.prepare_agent_tools(side, &mut start) {

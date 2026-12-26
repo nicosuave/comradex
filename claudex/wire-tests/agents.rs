@@ -282,6 +282,7 @@ async fn outside_sessions_run_agents_as_tasks() {
             .contains(&json!("name"))
     );
     tool("read_agent");
+    tool("wait_agent");
 
     // The parent can read and steer running work by the name it chose.
     let first = claude.task("spawn_agent", spawn("scout", "hang")).await;
