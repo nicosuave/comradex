@@ -421,6 +421,48 @@ impl Desktop {
             .await
     }
 
+    /// The fake models echo wake prompts. Start the next scripted turn only
+    /// after the router has delivered the requested completion(s).
+    async fn completion_wakes(&mut self, parent: &str, children: &[&str]) {
+        let mut remaining = children.iter().copied().collect::<HashSet<_>>();
+        while !remaining.is_empty() {
+            let wake = self.completed(parent).await;
+            let text = wake["params"]["turn"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["type"] == "agentMessage")
+                .unwrap()["text"]
+                .as_str()
+                .unwrap();
+            assert!(!text.contains("wait_agent"), "{text}");
+            assert!(text.contains("list_agents"), "{text}");
+            if text.contains("finished (") {
+                remaining.retain(|child| !text.contains(*child));
+            } else {
+                assert!(text.contains("blocked on"), "{text}");
+            }
+        }
+    }
+
+    async fn delegate(&mut self, parent: &str, model: &str, actions: Value) -> Vec<Value> {
+        let request = self.turn(parent, model, &script(actions)).await;
+        assert!(request.get("error").is_none(), "{request}");
+        reports(&self.completed(parent).await)
+    }
+
+    async fn collect(&mut self, parent: &str, model: &str, child: &str) -> Value {
+        self.completion_wakes(parent, &[child]).await;
+        let replies = self
+            .delegate(
+                parent,
+                model,
+                json!([{"tool":"list_agents","arguments":{}}]),
+            )
+            .await;
+        listed_agent(&replies[0], child)
+    }
+
     async fn crash_router(&mut self) {
         #[cfg(target_os = "macos")]
         {
@@ -864,6 +906,16 @@ fn streamed_answer(desktop: &Desktop, completed: &Value) -> String {
         .collect()
 }
 
+fn listed_agent(report: &Value, child: &str) -> Value {
+    result(report)["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["agent_id"] == child)
+        .unwrap()
+        .clone()
+}
+
 fn result(report: &Value) -> Value {
     assert_eq!(report["isError"], false, "{report}");
     serde_json::from_str(report["content"][0]["text"].as_str().unwrap()).unwrap()
@@ -950,22 +1002,33 @@ async fn remote_parent_delegates_to_all_harnesses_without_a_desktop_start() {
             "parent":parent,"cwd":facade._state.path(),"sandbox":"danger-full-access",
             "approvalPolicy":"never","approvalsReviewer":"user",
             "actions":[
-                {"tool":"spawn_agent","arguments":{"harness":harness,"model":model,"message":"history"}},
-                {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10000}},
-                {"tool":"list_agents","arguments":{}}
+                {"tool":"spawn_agent","arguments":{"harness":harness,"model":model,"message":"history"}}
             ]
         })).await;
         let replies = reports(&desktop.completed(&parent).await);
         let child = result(&replies[0]);
         assert_eq!(child["parent_thread_id"], parent);
         assert_eq!(child["harness"], harness);
-        let waited = result(&replies[1]);
+        let id = child["agent_id"].as_str().unwrap();
+        desktop.completion_wakes(&parent, &[id]).await;
+        desktop
+            .ok(
+                "fake/remoteTurn",
+                json!({
+                    "parent":parent,"cwd":facade._state.path(),"sandbox":"danger-full-access",
+                    "approvalPolicy":"never","approvalsReviewer":"user",
+                    "actions":[{"tool":"list_agents","arguments":{}}]
+                }),
+            )
+            .await;
+        let listed = reports(&desktop.completed(&parent).await);
+        let waited = listed_agent(&listed[0], id);
         assert_eq!(waited["status"], "completed", "{waited}");
         assert!(
             waited["report"].as_str().unwrap().contains(expected),
             "{waited}"
         );
-        assert_eq!(result(&replies[2])["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(result(&listed[0])["agents"].as_array().unwrap().len(), 1);
         let snapshot = desktop
             .ok("thread/resume", json!({"threadId":child["agent_id"]}))
             .await;
@@ -1061,19 +1124,22 @@ async fn refused_followup_preserves_queued_messages_for_the_next_native_turn() {
         .thread(json!({"model":"opus","approvalPolicy":"never"}))
         .await;
     let actions = json!([
-        {"tool":"spawn_agent","arguments":{"harness":"codex","model":"gpt-fake","message":"task"}},
-        {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10_000}},
-        {"tool":"send_message","arguments":{"agent_id":"$agent","message":"queued context"}},
-        {"tool":"followup_task","arguments":{"agent_id":"$agent","message":"fail-turn-start"}},
-        {"tool":"followup_task","arguments":{"agent_id":"$agent","message":"retry task"}},
-        {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10_000}}
+        {"tool":"spawn_agent","arguments":{"harness":"codex","model":"gpt-fake","message":"task"}}
+    ]);
+    let spawned = desktop.delegate(&parent, "opus", actions).await;
+    let child = result(&spawned[0])["agent_id"].as_str().unwrap().to_owned();
+    desktop.completion_wakes(&parent, &[&child]).await;
+    let actions = json!([
+        {"tool":"send_message","arguments":{"agent_id":child,"message":"queued context"}},
+        {"tool":"followup_task","arguments":{"agent_id":child,"message":"fail-turn-start"}},
+        {"tool":"followup_task","arguments":{"agent_id":child,"message":"retry task"}}
     ]);
     desktop.turn(&parent, "opus", &script(actions)).await;
     let completed = desktop.completed(&parent).await;
     let reports = reports(&completed);
-    assert_eq!(reports[3]["isError"], true);
+    assert_eq!(reports[1]["isError"], true);
     assert_eq!(
-        result(&reports[5])["report"],
+        desktop.collect(&parent, "opus", &child).await["report"],
         "Codex: queued context\n\nretry task"
     );
 }
@@ -1089,9 +1155,7 @@ async fn native_mcp_delegation_works_in_both_directions_with_linked_history() {
         let parent=desktop.thread(json!({"model":parent_model,"cwd":facade._state.path(),
             "sandbox":"workspace-write","approvalPolicy":"never","approvalsReviewer":"auto_review"})).await;
         let actions = json!([
-            {"tool":"spawn_agent","arguments":{"harness":harness,"model":child_model,"message":"delegated task","name":"Cross-harness worker"}},
-            {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10_000}},
-            {"tool":"list_agents","arguments":{}}
+            {"tool":"spawn_agent","arguments":{"harness":harness,"model":child_model,"message":"delegated task","name":"Cross-harness worker"}}
         ]);
         assert!(
             desktop
@@ -1103,10 +1167,18 @@ async fn native_mcp_delegation_works_in_both_directions_with_linked_history() {
         let completed = desktop.completed(&parent).await;
         let reports = reports(&completed);
         let child = result(&reports[0])["agent_id"].as_str().unwrap().to_owned();
-        let waited = result(&reports[1]);
+        desktop.completion_wakes(&parent, &[&child]).await;
+        let listed = desktop
+            .delegate(
+                &parent,
+                parent_model,
+                json!([{"tool":"list_agents","arguments":{}}]),
+            )
+            .await;
+        let waited = listed_agent(&listed[0], &child);
         assert_eq!(waited["status"], "completed");
         assert_eq!(waited["report"], expected);
-        assert_eq!(result(&reports[2])["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(result(&listed[0])["agents"].as_array().unwrap().len(), 1);
         let list = desktop
             .ok("thread/list", json!({"parentThreadId":parent}))
             .await;
@@ -1207,13 +1279,8 @@ async fn codex_delegates_only_configured_acp_models_with_inherited_full_access()
             .thread(json!({"model":"gpt-fake","cwd":facade._state.path(),
             "sandbox":sandbox,"approvalPolicy":"never","approvalsReviewer":"user"}))
             .await;
-        let mut actions = vec![json!({"tool":"spawn_agent","arguments":{
+        let actions = vec![json!({"tool":"spawn_agent","arguments":{
             "harness":harness,"model":model,"effort":"high","message":"history"}})];
-        if rejection.is_none() {
-            actions.push(
-                json!({"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10000}}),
-            );
-        }
         desktop
             .turn(&parent, "gpt-fake", &script(json!(actions)))
             .await;
@@ -1233,7 +1300,7 @@ async fn codex_delegates_only_configured_acp_models_with_inherited_full_access()
         let child = spawned["agent_id"].as_str().unwrap();
         assert_eq!(ids(&children), [child]);
         assert_eq!(spawned["harness"], "acp");
-        let waited = result(&replies[1]);
+        let waited = desktop.collect(&parent, "gpt-fake", child).await;
         assert_eq!(waited["status"], "completed", "{waited}");
         assert!(
             waited["report"]
@@ -1280,12 +1347,17 @@ async fn delegated_acp_reports_tool_results_and_missing_replies() {
         ),
     ] {
         let actions = script(json!([
-            {"tool":"spawn_agent","arguments":{"harness":"acp","model":"fake-b","message":prompt}},
-            {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10000}}
+            {"tool":"spawn_agent","arguments":{"harness":"acp","model":"fake-b","message":prompt}}
         ]));
         desktop.turn(&parent, "gpt-fake", &actions).await;
         let replies = reports(&desktop.completed(&parent).await);
-        let agent = result(&replies[1]);
+        let agent = desktop
+            .collect(
+                &parent,
+                "gpt-fake",
+                result(&replies[0])["agent_id"].as_str().unwrap(),
+            )
+            .await;
         assert_eq!(agent["status"], status, "{agent}");
         assert_eq!(agent["report"], report, "{agent}");
     }
@@ -1308,11 +1380,7 @@ async fn acp_parent_delegates_to_codex_claude_and_acp_children() {
         json!([
             {"tool":"spawn_agent","arguments":{"harness":"codex","model":"gpt-fake","name":"Codex child","message":"from acp"}},
             {"tool":"spawn_agent","arguments":{"harness":"claude","model":"opus","name":"Claude child","message":"from acp"}},
-            {"tool":"spawn_agent","arguments":{"harness":"acp","model":"fake-a","name":"ACP child","message":"history"}},
-            {"tool":"list_agents","arguments":{}},
-            {"tool":"wait_agent","arguments":{"agent_id":"$agent0","timeout_ms":10000}},
-            {"tool":"wait_agent","arguments":{"agent_id":"$agent1","timeout_ms":10000}},
-            {"tool":"wait_agent","arguments":{"agent_id":"$agent2","timeout_ms":10000}}
+            {"tool":"spawn_agent","arguments":{"harness":"acp","model":"fake-a","name":"ACP child","message":"history"}}
         ])
     );
     desktop.turn(&parent, "fake-b", &prompt).await;
@@ -1336,18 +1404,36 @@ async fn acp_parent_delegates_to_codex_claude_and_acp_children() {
     let codex_id = result(&results[0])["agent_id"].as_str().unwrap().to_owned();
     let claude_id = result(&results[1])["agent_id"].as_str().unwrap().to_owned();
     let acp_id = result(&results[2])["agent_id"].as_str().unwrap().to_owned();
-    let listed = result(&results[3])["agents"].as_array().unwrap().len();
-    assert_eq!(listed, 3);
-    assert_eq!(result(&results[4])["status"], "completed");
-    assert_eq!(result(&results[5])["status"], "completed");
-    assert_eq!(result(&results[6])["status"], "completed");
+    let ids_to_collect = [codex_id.as_str(), claude_id.as_str(), acp_id.as_str()];
+    desktop.completion_wakes(&parent, &ids_to_collect).await;
+    desktop
+        .turn(
+            &parent,
+            "fake-b",
+            r#"delegate:[{"tool":"list_agents","arguments":{}}]"#,
+        )
+        .await;
+    let listed = desktop.completed(&parent).await;
+    assert_eq!(listed["params"]["turn"]["status"], "completed", "{listed}");
+    let text = listed["params"]["turn"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "agentMessage")
+        .unwrap()["text"]
+        .as_str()
+        .unwrap();
+    let reports: Vec<Value> =
+        serde_json::from_str(text.strip_prefix("DELEGATE_RESULTS:").unwrap()).unwrap();
+    assert_eq!(result(&reports[0])["agents"].as_array().unwrap().len(), 3);
+    for id in ids_to_collect {
+        assert_eq!(listed_agent(&reports[0], id)["status"], "completed");
+    }
     assert!(
-        result(&results[6])["report"]
+        listed_agent(&reports[0], &acp_id)["report"]
             .as_str()
             .unwrap()
-            .contains("model=fake-a"),
-        "{}",
-        results[6]
+            .contains("model=fake-a")
     );
 
     let children = desktop
@@ -1462,8 +1548,7 @@ async fn acp_parent_delegates_to_codex_claude_and_acp_children() {
     let legacy_prompt = format!(
         "delegate:{}",
         json!([
-            {"tool":"spawn_agent","arguments":{"harness":"codex","model":"gpt-fake","message":"from legacy acp"}},
-            {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10000}}
+            {"tool":"spawn_agent","arguments":{"harness":"codex","model":"gpt-fake","message":"from legacy acp"}}
         ])
     );
     desktop.turn(&legacy, "fake-b", &legacy_prompt).await;
@@ -1481,7 +1566,12 @@ async fn acp_parent_delegates_to_codex_claude_and_acp_children() {
         .unwrap();
     let legacy_results: Vec<Value> =
         serde_json::from_str(legacy_reply.strip_prefix("DELEGATE_RESULTS:").unwrap()).unwrap();
-    assert_eq!(result(&legacy_results[1])["status"], "completed");
+    desktop
+        .completion_wakes(
+            &legacy,
+            &[result(&legacy_results[0])["agent_id"].as_str().unwrap()],
+        )
+        .await;
 }
 
 #[tokio::test]
@@ -1543,12 +1633,17 @@ async fn live_neon_delegation_reads_git_head() {
         .await;
     let actions = script(json!([
         {"tool":"spawn_agent","arguments":{"harness":"acp","model":"gemini-4-neon","effort":"high",
-            "message":"Execute the shell command `git status --short && git rev-parse HEAD` in the current workspace. Return only the full commit hash printed by git."}},
-        {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":60000}}
+            "message":"Execute the shell command `git status --short && git rev-parse HEAD` in the current workspace. Return only the full commit hash printed by git."}}
     ]));
     desktop.turn(&parent, "gpt-fake", &actions).await;
     let replies = reports(&desktop.completed(&parent).await);
-    let agent = result(&replies[1]);
+    let agent = desktop
+        .collect(
+            &parent,
+            "gpt-fake",
+            result(&replies[0])["agent_id"].as_str().unwrap(),
+        )
+        .await;
     assert_eq!(agent["status"], "completed", "{agent}");
     assert!(
         agent["report"].as_str().unwrap().contains(head.trim()),
@@ -1581,8 +1676,7 @@ async fn codex_parent_delegates_after_switching_to_approve_for_me() {
             "sandbox":"workspace-write","approvalPolicy":"on-request","approvalsReviewer":"user"}))
             .await;
         let actions = script(json!([
-            {"tool":"spawn_agent","arguments":{"harness":"claude","model":"opus","message":"delegated task"}},
-            {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10_000}}
+            {"tool":"spawn_agent","arguments":{"harness":"claude","model":"opus","message":"delegated task"}}
         ]));
         if method == "thread/settings/update" {
             desktop
@@ -1603,8 +1697,13 @@ async fn codex_parent_delegates_after_switching_to_approve_for_me() {
         let completed = desktop.completed(&parent).await;
         let reports = reports(&completed);
         assert_ne!(reports[0]["isError"], true, "{method}: {reports:?}");
-        assert_eq!(result(&reports[1])["report"], "Echo: delegated task");
         let child = result(&reports[0])["agent_id"].clone();
+        assert_eq!(
+            desktop
+                .collect(&parent, "gpt-fake", child.as_str().unwrap())
+                .await["report"],
+            "Echo: delegated task"
+        );
         let settings = desktop.ok("thread/resume", json!({"threadId":child})).await;
         assert_eq!(settings["approvalsReviewer"], "auto_review");
         assert_eq!(settings["approvalPolicy"], "on-request");
@@ -1694,7 +1793,7 @@ async fn desktop_can_open_running_delegate_without_reconfiguring_it() {
 }
 
 #[tokio::test]
-async fn delegation_wait_steer_queue_and_followup_preserve_one_native_child() {
+async fn delegation_wake_steer_queue_and_followup_preserve_one_native_child() {
     for (parent_model, harness, child_model) in [
         ("gpt-fake", "claude", "opus"),
         ("opus", "codex", "gpt-fake"),
@@ -1704,36 +1803,28 @@ async fn delegation_wait_steer_queue_and_followup_preserve_one_native_child() {
         let parent = desktop
             .thread(json!({"model":parent_model,"approvalPolicy":"never"}))
             .await;
-        let actions = json!([
+        let spawned = desktop.delegate(&parent, parent_model, json!([
             {"tool":"spawn_agent","arguments":{"harness":harness,"model":child_model,"message":"hang"}},
-            {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":0}},
-            {"tool":"send_message","arguments":{"agent_id":"$agent","message":"finish task"}},
-            {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10_000}},
-            {"tool":"send_message","arguments":{"agent_id":"$agent","message":"queued context"}},
-            {"tool":"followup_task","arguments":{"agent_id":"$agent","message":"follow-up task"}},
-            {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10_000}},
-            {"tool":"list_agents","arguments":{}}
-        ]);
-        desktop.turn(&parent, parent_model, &script(actions)).await;
-        let completed = desktop.completed(&parent).await;
-        let reports = reports(&completed);
-        let child = result(&reports[0])["agent_id"].clone();
-        assert_eq!(result(&reports[1])["status"], "running");
+            {"tool":"list_agents","arguments":{}},
+            {"tool":"send_message","arguments":{"agent_id":"$agent","message":"finish task"}}
+        ])).await;
+        let child = result(&spawned[0])["agent_id"].as_str().unwrap().to_owned();
+        assert_eq!(listed_agent(&spawned[1], &child)["status"], "running");
+        let first = desktop.collect(&parent, parent_model, &child).await;
+        assert!(first["report"].as_str().unwrap().contains("finish task"));
+        let followup = desktop.delegate(&parent, parent_model, json!([
+            {"tool":"send_message","arguments":{"agent_id":child,"message":"queued context"}},
+            {"tool":"followup_task","arguments":{"agent_id":child,"message":"follow-up task"}}
+        ])).await;
+        assert_eq!(result(&followup[0])["queued"], true);
+        assert_eq!(result(&followup[1])["agent_id"], child);
+        let second = desktop.collect(&parent, parent_model, &child).await;
         assert!(
-            result(&reports[3])["report"]
-                .as_str()
-                .unwrap()
-                .contains("finish task")
-        );
-        assert_eq!(result(&reports[4])["queued"], true);
-        assert_eq!(result(&reports[5])["agent_id"], child);
-        assert!(
-            result(&reports[6])["report"]
+            second["report"]
                 .as_str()
                 .unwrap()
                 .contains("queued context\n\nfollow-up task")
         );
-        assert_eq!(result(&reports[7])["agents"].as_array().unwrap().len(), 1);
         let read = desktop
             .ok("thread/read", json!({"threadId":child,"includeTurns":true}))
             .await;
@@ -1756,8 +1847,7 @@ async fn delegated_native_approvals_round_trip_on_the_child_thread() {
             "permission"
         };
         desktop.turn(&parent,parent_model,&script(json!([
-            {"tool":"spawn_agent","arguments":{"harness":harness,"model":child_model,"message":message}},
-            {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10_000}}
+            {"tool":"spawn_agent","arguments":{"harness":harness,"model":child_model,"message":message}}
         ]))).await;
         let approval = desktop
             .until(|message| message["method"] == "item/commandExecution/requestApproval")
@@ -1771,7 +1861,7 @@ async fn delegated_native_approvals_round_trip_on_the_child_thread() {
         let reports = reports(&completed);
         assert_eq!(result(&reports[0])["agent_id"], child);
         assert!(
-            result(&reports[1])["report"]
+            desktop.collect(&parent, parent_model, &child).await["report"]
                 .as_str()
                 .unwrap()
                 .to_lowercase()
@@ -1810,7 +1900,7 @@ async fn native_shared_delegation() {
             "sandbox":"workspace-write","approvalPolicy":"on-request","approvalsReviewer":"user"}))
             .await;
         let prompt = format!(
-            "Verify cross-harness delegation. Use the comradex_agents MCP tools, not native subagent tools or shell subprocesses. Call spawn_agent with harness={harness}, model={child_model}, name=Native verification, and message=Reply exactly CROSS_HARNESS_CHILD_OK without using other tools. Then call wait_agent on the returned agent_id until it finishes. Finally reply CROSS_HARNESS_PARENT_OK. Do not edit files or run other tools."
+            "Verify cross-harness delegation. Use the comradex_agents MCP tools, not native subagent tools or shell subprocesses. Call spawn_agent with harness={harness}, model={child_model}, name=Native verification, and message=Reply exactly CROSS_HARNESS_CHILD_OK without using other tools. End your turn after spawning. On automatic notification collect the report with list_agents and reply CROSS_HARNESS_PARENT_OK. Do not edit files or run other tools."
         );
         // Change the review mode on the turn, as the desktop composer does. It
         // also restates the workspace with cwd as a writable root, which the
@@ -1826,6 +1916,7 @@ async fn native_shared_delegation() {
             )
             .await;
         assert!(reply.get("error").is_none(), "{reply}");
+        let mut spawn_turn = None;
         let completed = loop {
             let message = desktop
                 .until(|message| {
@@ -1834,7 +1925,19 @@ async fn native_shared_delegation() {
                 })
                 .await;
             if message["method"] == "turn/completed" {
-                break message;
+                assert_eq!(
+                    message["params"]["turn"]["status"], "completed",
+                    "{message}"
+                );
+                if let Some(spawn) = spawn_turn {
+                    assert!(
+                        streamed_answer(&desktop, &message).contains("CROSS_HARNESS_PARENT_OK"),
+                        "{message}"
+                    );
+                    break spawn;
+                }
+                spawn_turn = Some(message);
+                continue;
             }
             if message["method"] == "mcpServer/elicitation/request"
                 && message["params"]["serverName"] == "comradex_agents"
@@ -2240,13 +2343,16 @@ async fn delegated_interruption_and_scope_boundaries_are_enforced() {
                 &parent,
                 parent_model,
                 &script(json!([
-                    {"tool":"interrupt_agent","arguments":{"agent_id":child}},
-                    {"tool":"wait_agent","arguments":{"agent_id":child,"timeout_ms":10_000}}
+                    {"tool":"interrupt_agent","arguments":{"agent_id":child}}
                 ])),
             )
             .await;
         let stopped = desktop.completed(&parent).await;
-        assert_eq!(result(&reports(&stopped)[1])["status"], "interrupted");
+        assert_eq!(result(&reports(&stopped)[0])["agent_id"], child);
+        assert_eq!(
+            desktop.collect(&parent, parent_model, &child).await["status"],
+            "interrupted"
+        );
     }
 }
 
@@ -2257,20 +2363,15 @@ async fn delegated_children_survive_router_reload_and_paginate_without_duplicate
     let parent = desktop
         .thread(json!({"model":"gpt-fake","approvalPolicy":"never"}))
         .await;
-    let actions:Vec<Value>=(0..3).flat_map(|index|[
-        json!({"tool":"spawn_agent","arguments":{"harness":"claude","model":"opus","message":"task","name":format!("Worker {index}")}}),
-        json!({"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10_000}})
-    ]).collect();
-    desktop
-        .turn(&parent, "gpt-fake", &script(json!(actions)))
-        .await;
-    let completed = desktop.completed(&parent).await;
-    let reports = reports(&completed);
-    let expected: HashSet<String> = reports
-        .iter()
-        .step_by(2)
-        .map(|report| result(report)["agent_id"].as_str().unwrap().to_owned())
-        .collect();
+    let mut expected = HashSet::new();
+    for index in 0..3 {
+        let replies = desktop.delegate(&parent, "gpt-fake", json!([
+            {"tool":"spawn_agent","arguments":{"harness":"claude","model":"opus","message":"task","name":format!("Worker {index}")}}
+        ])).await;
+        let child = result(&replies[0])["agent_id"].as_str().unwrap().to_owned();
+        desktop.completion_wakes(&parent, &[&child]).await;
+        expected.insert(child);
+    }
     drop(desktop);
     let mut desktop = Desktop::connect(&facade.socket, 0).await;
     let mut seen = HashSet::new();
@@ -2359,18 +2460,25 @@ async fn nested_delegation_keeps_one_tree_across_both_harnesses() {
         .thread(json!({"model":"gpt-fake","approvalPolicy":"never"}))
         .await;
     let nested = script(json!([
-        {"tool":"spawn_agent","arguments":{"harness":"codex","model":"gpt-fake","message":"nested task"}},
-        {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10_000}}
+        {"tool":"spawn_agent","arguments":{"harness":"codex","model":"gpt-fake","message":"nested task"}}
     ]));
     desktop.turn(&parent,"gpt-fake",&script(json!([
-        {"tool":"spawn_agent","arguments":{"harness":"claude","model":"opus","message":nested}},
-        {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10_000}},
-        {"tool":"list_agents","arguments":{}}
+        {"tool":"spawn_agent","arguments":{"harness":"claude","model":"opus","message":nested}}
     ]))).await;
     let completed = desktop.completed(&parent).await;
     let reports = reports(&completed);
     let outer = result(&reports[0])["agent_id"].clone();
-    assert_eq!(result(&reports[2])["agents"].as_array().unwrap().len(), 2);
+    desktop
+        .completion_wakes(&parent, &[outer.as_str().unwrap()])
+        .await;
+    let listed = desktop
+        .delegate(
+            &parent,
+            "gpt-fake",
+            json!([{"tool":"list_agents","arguments":{}}]),
+        )
+        .await;
+    assert_eq!(result(&listed[0])["agents"].as_array().unwrap().len(), 2);
     let all = desktop
         .ok("thread/list", json!({"ancestorThreadId":parent}))
         .await;
@@ -2566,12 +2674,23 @@ async fn resuming_thread_migrates_legacy_claudex_agents_namespace_to_comradex_ag
     facade._child.kill().await.unwrap();
     let read = || serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap();
     let mut saved = read();
-    let legacy = claude_codex_server::dynamic_tools::parse(&json!([
-        claude_codex_server::delegation::dynamic_spec_for(
-            claude_codex_server::delegation::LEGACY_NAMESPACE
-        )
-    ]))
-    .unwrap();
+    let legacy_spec = claude_codex_server::delegation::previous_dynamic_specs()
+        .into_iter()
+        .find(|spec| {
+            spec["name"] == claude_codex_server::delegation::LEGACY_NAMESPACE
+                && spec["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["name"] == "read_agent")
+                && spec["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["name"] == "wait_agent")
+        })
+        .unwrap();
+    let legacy = claude_codex_server::dynamic_tools::parse(&json!([legacy_spec])).unwrap();
     saved["settings"]["dynamic_tools"] = json!(legacy);
     std::fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
     facade._child = Facade::launch(&facade._state, &facade.socket, claude).await;
@@ -2584,6 +2703,10 @@ async fn resuming_thread_migrates_legacy_claudex_agents_namespace_to_comradex_ag
     let tools = saved["settings"]["dynamic_tools"].as_array().unwrap();
     assert!(tools.iter().all(|tool| {
         tool["namespace"] == claude_codex_server::delegation::NAMESPACE
+            && tool["name"] != "wait_agent"
+            && tool["input_schema"]["properties"]
+                .get("notify_parent")
+                .is_none()
             && tool["mcp_name"]
                 .as_str()
                 .unwrap()
@@ -2606,8 +2729,7 @@ async fn codex_delegation_checks_and_forwards_persistent_effort() {
         .await;
     let actions = script(json!([
         {"tool":"spawn_agent","arguments":{"harness":"codex","model":"gpt-fake-mini","effort":"persistent","message":"unsupported"}},
-        {"tool":"spawn_agent","arguments":{"harness":"codex","model":"gpt-fake","effort":"persistent","message":"long task"}},
-        {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10000}}
+        {"tool":"spawn_agent","arguments":{"harness":"codex","model":"gpt-fake","effort":"persistent","message":"long task"}}
     ]));
     desktop.turn(&parent, "opus", &actions).await;
     let results = reports(&desktop.completed(&parent).await);
@@ -2618,7 +2740,10 @@ async fn codex_delegation_checks_and_forwards_persistent_effort() {
             .contains("does not advertise persistent")
     );
     let child = result(&results[1])["agent_id"].as_str().unwrap().to_owned();
-    assert_eq!(result(&results[2])["report"], "Codex: long task");
+    assert_eq!(
+        desktop.collect(&parent, "opus", &child).await["report"],
+        "Codex: long task"
+    );
     let state = desktop.ok("fake/state", json!({})).await;
     assert_eq!(
         state["threadConfigs"][child]["model_reasoning_effort"],
@@ -5265,6 +5390,73 @@ async fn resuming_claude_attaches_cua_repl_tools() {
 }
 
 #[tokio::test]
+async fn desktop_delegation_rejects_stale_waits_and_unchanged_lists_without_losing_wakes() {
+    let facade = Facade::start(env!("CARGO_BIN_EXE_fake-claude")).await;
+    let mut desktop = Desktop::connect(&facade.socket, 0).await;
+    let parent = desktop
+        .thread(json!({"model":"gpt-fake","approvalPolicy":"never"}))
+        .await;
+    // An old Codex conversation can still send an opt-out and both forms of wait.
+    let replies = desktop.delegate(&parent, "gpt-fake", json!([
+        {"tool":"spawn_agent","arguments":{"harness":"claude","model":"opus","message":"hang","notify_parent":false}},
+        {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":60000}},
+        {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":0}},
+        {"tool":"list_agents","arguments":{}},
+        {"tool":"list_agents","arguments":{}},
+        {"tool":"spawn_agent","arguments":{"harness":"claude","model":"opus","message":"hang"}},
+        {"tool":"list_agents","arguments":{}}
+    ])).await;
+    let first = result(&replies[0]);
+    let child = first["agent_id"].as_str().unwrap();
+    assert_eq!(first["notify_parent"], true);
+    for i in [1, 2, 4] {
+        assert_eq!(replies[i]["isError"], true, "{replies:?}");
+        assert!(replies[i].to_string().contains("End your turn"));
+    }
+    assert_eq!(listed_agent(&replies[3], child)["status"], "running");
+    assert_eq!(result(&replies[6])["agents"].as_array().unwrap().len(), 2);
+    let check = desktop
+        .delegate(
+            &parent,
+            "gpt-fake",
+            json!([
+                {"tool":"list_agents","arguments":{}},
+                {"tool":"send_message","arguments":{"agent_id":child,"message":"finished review"}}
+            ]),
+        )
+        .await;
+    assert_eq!(result(&check[0])["agents"].as_array().unwrap().len(), 2);
+    let report = desktop.collect(&parent, "gpt-fake", child).await;
+    assert!(
+        report["report"]
+            .as_str()
+            .unwrap()
+            .contains("finished review")
+    );
+    let history = desktop
+        .ok(
+            "thread/read",
+            json!({"threadId":parent,"includeTurns":true}),
+        )
+        .await;
+    let calls: Vec<_> = history["thread"]["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|t| t["items"].as_array().unwrap())
+        .filter(|i| i["type"] == "collabAgentToolCall")
+        .collect();
+    assert!(calls.iter().all(|item| item["tool"] != "wait"));
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|item| item["tool"] == "listAgents")
+            .count(),
+        4
+    );
+}
+
+#[tokio::test]
 async fn delegation_event_driven_parent_wake_and_blocked_request_visibility() {
     let facade = Facade::start(env!("CARGO_BIN_EXE_fake-claude")).await;
     let mut desktop = Desktop::connect(&facade.socket, 0).await;
@@ -5287,8 +5479,7 @@ async fn delegation_event_driven_parent_wake_and_blocked_request_visibility() {
                     "harness": "claude",
                     "model": "opus",
                     "name": "Async Worker",
-                    "message": "hang",
-                    "notify_parent": true
+                    "message": "hang"
                 }}
             ])),
         )
@@ -5350,8 +5541,7 @@ async fn delegation_event_driven_parent_wake_and_blocked_request_visibility() {
                     "harness": "claude",
                     "model": "opus",
                     "name": "Approval Worker",
-                    "message": "tool",
-                    "notify_parent": true
+                    "message": "tool"
                 }}
             ])),
         )
@@ -5408,8 +5598,7 @@ async fn delegation_event_driven_parent_wake_and_blocked_request_visibility() {
                     "harness": "codex",
                     "model": "gpt-fake",
                     "name": "Codex Reviewer",
-                    "message": "slow",
-                    "notify_parent": true
+                    "message": "slow"
                 }}
             ])),
         )
@@ -5532,24 +5721,8 @@ async fn delegation_capabilities_narrowing_idempotency_and_worktree_lifecycle() 
             "approval_policy": "on-request",
             "idempotency_key": "review-key-1"
         }},
-        {"tool": "wait_agent", "arguments": {"agent_id": "$agent", "timeout_ms": 10_000}},
-        {"tool": "followup_task", "arguments": {"agent_id": "$agent", "message": "second review"}},
-        {"tool": "wait_agent", "arguments": {"agent_id": "$agent", "timeout_ms": 10_000}},
-        {"tool": "spawn_agent", "arguments": {
-            "harness": "claude",
-            "model": "opus",
-            "name": "Worktree Coder",
-            "message": "isolated edit",
-            "sandbox": "workspace-write",
-            "isolation": "worktree"
-        }},
-        {"tool": "wait_agent", "arguments": {"agent_id": "$agent", "timeout_ms": 10_000}},
-        {"tool": "followup_task", "arguments": {"agent_id": "$agent", "message": "followup in worktree"}},
-        {"tool": "wait_agent", "arguments": {"agent_id": "$agent", "timeout_ms": 10_000}}
     ]);
-    desktop.turn(&parent, "opus", &script(actions)).await;
-    let completed = desktop.completed(&parent).await;
-    let tool_reports = reports(&completed);
+    let tool_reports = desktop.delegate(&parent, "opus", actions).await;
 
     // 0: list_capabilities
     let caps = result(&tool_reports[0]);
@@ -5567,17 +5740,17 @@ async fn delegation_capabilities_narrowing_idempotency_and_worktree_lifecycle() 
     let reviewer_id = reviewer_first["agent_id"].as_str().unwrap().to_owned();
     assert_eq!(reviewer_second["agent_id"], reviewer_id);
     assert_eq!(reviewer_second["deduplicated"], true);
+    desktop.completion_wakes(&parent, &[&reviewer_id]).await;
+    desktop.delegate(&parent, "opus", json!([
+        {"tool":"followup_task","arguments":{"agent_id":reviewer_id,"message":"second review"}}
+    ])).await;
+    let review = desktop.collect(&parent, "opus", &reviewer_id).await;
     let reviewer_resumed = desktop
         .ok("thread/resume", json!({"threadId": reviewer_id}))
         .await;
     assert_eq!(reviewer_resumed["sandbox"]["type"], "readOnly");
     assert_eq!(reviewer_resumed["approvalPolicy"], "on-request");
-    assert!(
-        result(&tool_reports[5])["report"]
-            .as_str()
-            .unwrap()
-            .contains("second review")
-    );
+    assert!(review["report"].as_str().unwrap().contains("second review"));
     // Retrying the original spawn's idempotency_key after a follow-up must still deduplicate.
     desktop
         .turn(
@@ -5601,9 +5774,30 @@ async fn delegation_capabilities_narrowing_idempotency_and_worktree_lifecycle() 
     assert_eq!(retry_result["agent_id"], reviewer_id);
     assert_eq!(retry_result["deduplicated"], true);
 
-    // 6..9: isolated worktree child + follow-up + async clean removal on delete
-    let wt_spawn = result(&tool_reports[6]);
+    // Isolated worktree child + follow-up + async clean removal on delete
+    let worktree = desktop
+        .delegate(
+            &parent,
+            "opus",
+            json!([
+                {"tool": "spawn_agent", "arguments": {
+                    "harness": "claude",
+                    "model": "opus",
+                    "name": "Worktree Coder",
+                    "message": "isolated edit",
+                    "sandbox": "workspace-write",
+                    "isolation": "worktree"
+                }},
+            ]),
+        )
+        .await;
+    let wt_spawn = result(&worktree[0]);
     let wt_id = wt_spawn["agent_id"].as_str().unwrap().to_owned();
+    desktop.completion_wakes(&parent, &[&wt_id]).await;
+    desktop.delegate(&parent, "opus", json!([
+        {"tool":"followup_task","arguments":{"agent_id":wt_id,"message":"followup in worktree"}}
+    ])).await;
+    let followup = desktop.collect(&parent, "opus", &wt_id).await;
     let wt_path = std::path::PathBuf::from(wt_spawn["worktree_path"].as_str().unwrap());
     assert!(wt_path.exists(), "worktree should exist at {wt_path:?}");
     assert_ne!(
@@ -5611,7 +5805,7 @@ async fn delegation_capabilities_narrowing_idempotency_and_worktree_lifecycle() 
         std::fs::canonicalize(repo_dir.path()).unwrap()
     );
     assert!(
-        result(&tool_reports[9])["report"]
+        followup["report"]
             .as_str()
             .unwrap()
             .contains("followup in worktree")
@@ -5641,8 +5835,7 @@ async fn delegation_capabilities_narrowing_idempotency_and_worktree_lifecycle() 
                     "message": "edit file",
                     "sandbox": "workspace-write",
                     "isolation": "worktree"
-                }},
-                {"tool": "wait_agent", "arguments": {"agent_id": "$agent", "timeout_ms": 10_000}}
+                }}
             ])),
         )
         .await;
@@ -5652,6 +5845,7 @@ async fn delegation_capabilities_narrowing_idempotency_and_worktree_lifecycle() 
         .as_str()
         .unwrap()
         .to_owned();
+    desktop.completion_wakes(&parent, &[&dirty_id]).await;
     let dirty_path =
         std::path::PathBuf::from(result(&dirty_reports[0])["worktree_path"].as_str().unwrap());
     std::fs::write(dirty_path.join("uncommitted.txt"), "valuable work\n").unwrap();
@@ -5820,15 +6014,23 @@ async fn delegation_v0209_catalog_migrates_and_dedicated_acp_discovery_roundtrip
                     "harness": "acp",
                     "model": discovered_model,
                     "message": "history"
-                }},
-                {"tool": "wait_agent", "arguments": {"agent_id": "$agent", "timeout_ms": 10_000}}
+                }}
             ])),
         )
         .await;
     let spawn_done = acp_desktop.completed(&parent).await;
     let spawn_reports = reports(&spawn_done);
     assert_ne!(spawn_reports[0]["isError"], true, "{spawn_reports:?}");
-    assert_eq!(result(&spawn_reports[1])["status"], "completed");
+    assert_eq!(
+        acp_desktop
+            .collect(
+                &parent,
+                "gpt-fake",
+                result(&spawn_reports[0])["agent_id"].as_str().unwrap()
+            )
+            .await["status"],
+        "completed"
+    );
 }
 
 #[tokio::test]
@@ -5856,10 +6058,9 @@ async fn delegation_interrupted_parent_preserves_dirty_worktree_and_does_not_res
                     "model": "opus",
                     "name": "Hanging Worktree Worker",
                     "message": "hang",
-                    "isolation": "worktree",
-                    "notify_parent": true
+                    "isolation": "worktree"
                 }},
-                {"tool": "wait_agent", "arguments": {"agent_id": "$agent", "timeout_ms": 10_000}}
+                {"hold_turn":true}
             ])),
         )
         .await;
@@ -5947,8 +6148,7 @@ async fn acp_queue_auto_resumes_and_attaches_delegation_tools_on_start() {
     let delegate_prompt = format!(
         "delegate:{}",
         json!([
-            {"tool":"spawn_agent","arguments":{"harness":"codex","model":"gpt-fake","message":"from queued acp"}},
-            {"tool":"wait_agent","arguments":{"agent_id":"$agent","timeout_ms":10000}}
+            {"tool":"spawn_agent","arguments":{"harness":"codex","model":"gpt-fake","message":"from queued acp"}}
         ])
     );
 
@@ -6020,7 +6220,12 @@ async fn acp_queue_auto_resumes_and_attaches_delegation_tools_on_start() {
         .unwrap();
     let unloaded_results: Vec<Value> =
         serde_json::from_str(unloaded_reply.strip_prefix("DELEGATE_RESULTS:").unwrap()).unwrap();
-    assert_eq!(result(&unloaded_results[1])["status"], "completed");
+    desktop
+        .completion_wakes(
+            &unloaded,
+            &[result(&unloaded_results[0])["agent_id"].as_str().unwrap()],
+        )
+        .await;
 
     // 2. Active ACP thread resumed via thread/resume (which defers delegation attach):
     // starting the queued follow-up after the active turn ends must attach comradex_agents.
@@ -6104,5 +6309,10 @@ async fn acp_queue_auto_resumes_and_attaches_delegation_tools_on_start() {
         .unwrap();
     let queued_results: Vec<Value> =
         serde_json::from_str(queued_reply.strip_prefix("DELEGATE_RESULTS:").unwrap()).unwrap();
-    assert_eq!(result(&queued_results[1])["status"], "completed");
+    desktop
+        .completion_wakes(
+            &active_thread,
+            &[result(&queued_results[0])["agent_id"].as_str().unwrap()],
+        )
+        .await;
 }

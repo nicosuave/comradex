@@ -179,8 +179,18 @@ pub(super) enum Step {
     Released,
 }
 
+/// Compare lifecycle changes, not transient activity like command output.
+#[derive(PartialEq, Eq)]
+struct ListedAgent {
+    status: String,
+    turn: Option<String>,
+    requests: HashSet<String>,
+}
+
 #[derive(Default)]
 pub(super) struct State {
+    // One snapshot per active Desktop caller, discarded at turn end.
+    listed: HashMap<String, HashMap<String, ListedAgent>>,
     pub registry: Registry,
     pub mailbox: WakeMailbox,
     pub shared: SharedOrchestration,
@@ -380,7 +390,11 @@ impl Router {
                 anyhow::bail!("The comradex_agents namespace is reserved by the router");
             }
             let mut tools = tools;
-            tools.push(delegation::dynamic_spec());
+            tools.push(if self.serves_external {
+                delegation::task_spec()
+            } else {
+                delegation::dynamic_spec()
+            });
             params["dynamicTools"] = json!(tools);
             return Ok(None);
         }
@@ -398,7 +412,11 @@ impl Router {
             {
                 anyhow::bail!("The comradex_agents namespace is reserved by the router");
             }
-            tools.push(delegation::dynamic_spec());
+            tools.push(if self.serves_external {
+                delegation::task_spec()
+            } else {
+                delegation::dynamic_spec()
+            });
             params["dynamicTools"] = json!(tools);
         }
         if let Some(thread) = params["threadId"].as_str()
@@ -417,7 +435,12 @@ impl Router {
             anyhow::bail!("The comradex_agents MCP server name is reserved by the router");
         }
         let scope = uuid::Uuid::new_v4().to_string();
-        let bridge = Bridge::bind(scope.clone(), calls)?;
+        let catalog = if self.serves_external {
+            delegation::task_catalog()
+        } else {
+            delegation::catalog()
+        };
+        let bridge = Bridge::bind(scope.clone(), calls, catalog)?;
         if !params["config"].is_object() {
             params["config"] = json!({});
         }
@@ -550,6 +573,7 @@ impl Router {
         }
         self.publish_agent_update(snapshot, true);
         self.agents.active.remove(id);
+        self.agents.listed.remove(id);
         self.agents.shared.release_launch(id);
         self.agents.mailbox.clear_thread_requests(id);
     }
@@ -1052,7 +1076,7 @@ impl Router {
                 agent.name.clone(),
                 agent.status.clone(),
                 agent.turn_id.clone(),
-                agent.notify_parent,
+                agent.wakes_parent(),
             )
         });
         let parent_active = child
@@ -1122,6 +1146,47 @@ impl Router {
         self.agent_call_with(side, parent, name, arguments, reply, None);
     }
 
+    fn repeated_agent_list(&mut self, parent: &str) -> bool {
+        let root = self.agents.registry.root(parent);
+        let agents = self
+            .agents
+            .registry
+            .agents
+            .values()
+            .filter(|agent| agent.root == root);
+        if !agents
+            .clone()
+            .any(|agent| agent.parent == parent && agent.running())
+        {
+            self.agents.listed.remove(parent);
+            return false;
+        }
+        let snapshot = agents
+            .map(|agent| {
+                let requests = self
+                    .agents
+                    .mailbox
+                    .pending_requests_for(&agent.id)
+                    .into_iter()
+                    .map(|request| request.request_id.clone())
+                    .collect();
+                (
+                    agent.id.clone(),
+                    ListedAgent {
+                        status: agent.status.clone(),
+                        turn: agent.turn_id.clone(),
+                        requests,
+                    },
+                )
+            })
+            .collect();
+        if self.agents.listed.get(parent) == Some(&snapshot) {
+            return true;
+        }
+        self.agents.listed.insert(parent.to_owned(), snapshot);
+        false
+    }
+
     fn agent_call_with(
         &mut self,
         side: Side,
@@ -1158,6 +1223,20 @@ impl Router {
                 deadline: Instant::now() + EARLY_CALL_GRACE,
             });
             return;
+        }
+        // Older Codex chats retain their original tool declarations. Refuse
+        // polling before creating a pending call or a visible collaboration item.
+        // The outside MCP host (including its nested tasks) needs blocking waits.
+        if !self.serves_external && snapshot.is_none() {
+            let waiting = name == "wait_agent"
+                && arguments["agent_id"]
+                    .as_str()
+                    .and_then(|id| self.agents.registry.target(&parent, id).ok())
+                    .is_some_and(Agent::running);
+            if waiting || (name == "list_agents" && self.repeated_agent_list(&parent)) {
+                self.agent_reply(reply, Err("Do not poll running agents. End your turn when only waiting remains. Your children keep working and wake you on completion or a request for input. Collect reports with list_agents after notification.".into()));
+                return;
+            }
         }
         let id = uuid::Uuid::new_v4().to_string();
         let timeout = if name == "wait_agent" {
@@ -1789,7 +1868,9 @@ impl Router {
                     .as_str()
                     .unwrap_or("Delegated agent")
                     .to_owned();
-                let notify_parent = pending.arguments["notify_parent"].as_bool().unwrap_or(true);
+                // Saved Desktop catalogs can still send notify_parent: false.
+                let notify_parent = (!self.serves_external && pending.snapshot.is_none())
+                    || pending.arguments["notify_parent"].as_bool().unwrap_or(true);
                 let idempotency_key = pending.arguments["idempotency_key"]
                     .as_str()
                     .map(str::to_owned);
@@ -2783,7 +2864,7 @@ impl Router {
                     name: &snapshot.name,
                     status: &snapshot.status,
                     turn_id: snapshot.turn_id.as_deref(),
-                    notify_parent: snapshot.notify_parent,
+                    notify_parent: snapshot.wakes_parent(),
                 },
                 parent_active,
                 has_parent_waiter,
@@ -2850,6 +2931,14 @@ impl Router {
             Some("turn/started") => {
                 if let Some(turn) = p["turn"]["id"].as_str() {
                     self.agents.mailbox.on_thread_turn_started(thread, turn);
+                    if self
+                        .agents
+                        .active
+                        .get(thread)
+                        .is_none_or(|active| active != turn)
+                    {
+                        self.agents.listed.remove(thread);
+                    }
                     self.agents.active.insert(thread.into(), turn.into());
                     match p["turn"]["rootTurnId"].as_str() {
                         Some(root) => self.agents.roots.insert(thread.into(), root.into()),
@@ -3809,6 +3898,7 @@ impl Router {
     }
 
     fn cancel_parent_calls(&mut self, parent: &str) {
+        self.agents.listed.remove(parent);
         let calls: Vec<String> = self
             .agents
             .pending
@@ -5656,6 +5746,41 @@ mod tests {
         assert_eq!(turns[1]["items"][1]["type"], "subAgentActivity");
         assert_eq!(turns[1]["items"][1]["id"], "wake-item-2:subagent:1");
         assert_eq!(turns[1]["items"][2]["type"], "agentMessage");
+    }
+
+    #[test]
+    fn delegation_list_allows_new_and_resolved_questions_and_finished_reports() {
+        let (client, _client_rx) = mpsc::channel(64);
+        let (codex, _codex_rx) = mpsc::channel(64);
+        let mut router = Router::new(client, codex, HashMap::new(), Vec::new());
+        let child: Agent = serde_json::from_value(json!({
+            "id":"child", "parent":"parent", "root":"parent", "harness":"codex",
+            "name":"worker", "depth":1, "thread":{}, "turn_id":"work", "status":"running",
+            "queued":[], "spawn_parent_turn":"initial", "spawn_item":{}, "owner_pid":1,
+            "archived":false, "notify_parent":false
+        }))
+        .unwrap();
+        assert!(child.wakes_parent());
+        router.agents.registry.agents.insert("child".into(), child);
+        router
+            .agents
+            .active
+            .insert("parent".into(), "current".into());
+        assert!(!router.repeated_agent_list("parent"));
+        assert!(router.repeated_agent_list("parent"));
+        router.agent_server_request(
+            "question",
+            "child",
+            "item/commandExecution/requestApproval",
+            &json!({}),
+        );
+        assert!(!router.repeated_agent_list("parent"));
+        assert!(router.repeated_agent_list("parent"));
+        router.agent_server_request_resolved("question");
+        assert!(!router.repeated_agent_list("parent"));
+        router.mark_agent("child", "completed", Some("done".into()));
+        assert!(!router.repeated_agent_list("parent"));
+        assert!(!router.repeated_agent_list("parent"));
     }
 
     #[test]

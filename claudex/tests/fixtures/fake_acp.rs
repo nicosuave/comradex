@@ -560,7 +560,9 @@ fn run_prompt(
                     arguments["agent_id"] = json!(agents[slot]);
                 }
             }
-            let call_id = format!("call-delegate-{index}");
+            // A wake continues the same session. Reusing a spawn's ID would
+            // attach its old arguments to a subsequent zero-argument list.
+            let call_id = format!("call-delegate-{}-{index}", session.prompts.len());
             let tool_name = format!("mcp_codex_desktop_{mcp_name}");
             // Exercise both Antigravity's toolSummary injection and null rawInput
             // on zero-argument tools like list_agents.

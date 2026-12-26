@@ -387,7 +387,7 @@ fn tools(hello: &Hello) -> Vec<Value> {
         }
         Sandbox::DangerFullAccess => "Agents here may have full access to this computer.",
     };
-    let mut tools = delegation::catalog();
+    let mut tools = delegation::task_catalog();
     for tool in &mut tools {
         let schema = &mut tool["inputSchema"];
         if schema["properties"]["agent_id"].is_object() {

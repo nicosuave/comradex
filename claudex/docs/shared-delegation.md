@@ -16,9 +16,8 @@ Codex, Claude, and ACP models.
 | Tool | Arguments | Behavior |
 | --- | --- | --- |
 | `list_capabilities` | Optional `harness`, `query` | Lists available harnesses, advertised models, reasoning efforts, supported narrowing modes, caller ceiling, and live launch-pacing headroom. |
-| `spawn_agent` | `harness`, `model`, `message`; optional `name`, `effort`, `sandbox`, `approval_policy`, `isolation`, `idempotency_key`, `notify_parent` | Starts a native child session and returns its `agent_id` (plus `worktree_path` when isolated). Deduplicates retries when `idempotency_key` matches an existing or in-flight spawn for the same parent. |
+| `spawn_agent` | `harness`, `model`, `message`; optional `name`, `effort`, `sandbox`, `approval_policy`, `isolation`, `idempotency_key` | Starts a native child session and returns its `agent_id` (plus `worktree_path` when isolated). Deduplicates retries when `idempotency_key` matches an existing or in-flight spawn for the same parent. |
 | `list_agents` | None | Returns this task tree's delegated agents, statuses, pending approval/input requests, worktree paths, and final reports. |
-| `wait_agent` | `agent_id`; optional `timeout_ms` | Waits for completion, interruption or error; a timeout returns current state (including any `pending_request`) without stopping the child. Maximum 60 seconds. |
 | `read_agent` | `agent_id`; optional `after`, `limit` | Returns what the child has done so far, also while it runs: messages, commands with output, file changes and tool calls. Defaults to the latest 20 entries; `after: 0` pages from the start and `next_after` continues. |
 | `send_message` | `agent_id`, `message` | Steers an active turn; queues input for an idle child's next follow-up. |
 | `followup_task` | `agent_id`, `message` | Continues the same native child session; steers it if already active. |
@@ -86,8 +85,15 @@ Disabled plugin selections and project placement are inherited too.
 
 ## Event-driven wakeups, control lane, and pacing
 
-By default (`notify_parent: true`), a parent does not have to poll `wait_agent`
-for long-running children:
+Desktop always sends notifications. When the only remaining work depends on a
+child, end the parent turn. The child keeps working. Use `list_agents` after a
+notification to collect the reports.
+
+- Older chats may still show `wait_agent` and `notify_parent`. The router rejects
+  waits on running agents and ignores attempts to disable notifications.
+- While a child runs, repeated `list_agents` calls in the same parent turn require
+  a change in the agent roster, status, turn or pending requests. A new parent
+  turn can always request a fresh snapshot.
 - If the parent ends its turn while children are still running, the router
   automatically wakes the parent with a compact pointer turn when a child
   completes, errors, or blocks on an approval/input request.
@@ -95,8 +101,8 @@ for long-running children:
   wake turn when the parent becomes idle.
 - If a blocked approval/input request is resolved by the user before the queued
   wake fires, the router cancels the stale wake.
-- If the parent already collected a child's terminal report via `wait_agent` or
-  `list_agents`, no duplicate completion wake is sent.
+- If the parent already collected a child's report, no duplicate completion
+  wake is sent.
 - Interrupting a parent (`turn/interrupt`) runs on the router's control lane
   (bypassing queued turns and global catalog blocks), stops running descendants,
   and drops queued wakes for that parent.

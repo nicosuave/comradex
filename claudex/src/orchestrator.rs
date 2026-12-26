@@ -1678,8 +1678,8 @@ fn format_wake_message(entries: &[WakeEntry]) -> String {
         let entry = &entries[0];
         return match &entry.kind {
             WakeKind::Completion { status, .. } => format!(
-                "Delegated agent \"{}\" ({}) finished ({}). Read its report with comradex_agents wait_agent {{\"agent_id\":\"{}\",\"timeout_ms\":0}} or list_agents.",
-                entry.agent_name, entry.agent_id, status, entry.agent_id
+                "Delegated agent \"{}\" ({}) finished ({}). Read its report with comradex_agents list_agents.",
+                entry.agent_name, entry.agent_id, status
             ),
             WakeKind::BlockedRequest {
                 request_id,
@@ -1716,10 +1716,7 @@ fn format_wake_message(entries: &[WakeEntry]) -> String {
             )),
         }
     }
-    lines.push(
-        "Read updated statuses and reports with comradex_agents list_agents or wait_agent."
-            .to_owned(),
-    );
+    lines.push("Read updated statuses and reports with comradex_agents list_agents.".to_owned());
     lines.join("\n")
 }
 
@@ -1752,13 +1749,23 @@ fn split_quoted_name_and_id(prefix: &str) -> Option<(String, String)> {
 /// history reads.
 pub(crate) fn parse_wake_message(text: &str) -> Option<Vec<WakeActivity>> {
     if let Some(rest) = text.strip_prefix("Delegated agent \"") {
-        if let Some(body) = rest.strip_suffix("\",\"timeout_ms\":0} or list_agents.")
-            && let Some((head, trailer_id)) = body
-                .rsplit_once("). Read its report with comradex_agents wait_agent {\"agent_id\":\"")
+        // Also recognize the previous wait_agent instructions in saved history.
+        let completion = rest
+            .strip_suffix("). Read its report with comradex_agents list_agents.")
+            .map(|head| (head, None))
+            .or_else(|| {
+                let (head, id) = rest
+                    .strip_suffix("\",\"timeout_ms\":0} or list_agents.")?
+                    .rsplit_once(
+                        "). Read its report with comradex_agents wait_agent {\"agent_id\":\"",
+                    )?;
+                Some((head, Some(id)))
+            });
+        if let Some((head, trailer_id)) = completion
             && let Some((name_and_id, status)) = head.rsplit_once(") finished (")
             && let Some((agent_name, agent_id)) = split_quoted_name_and_id(name_and_id)
             && !status.is_empty()
-            && agent_id == trailer_id
+            && trailer_id.is_none_or(|id| agent_id == id)
         {
             return Some(vec![WakeActivity {
                 agent_id,
@@ -1788,9 +1795,11 @@ pub(crate) fn parse_wake_message(text: &str) -> Option<Vec<WakeActivity>> {
     }
     let collected: Vec<&str> = lines.collect();
     let (footer, entries) = collected.split_last()?;
-    if *footer
-        != "Read updated statuses and reports with comradex_agents list_agents or wait_agent."
-        || entries.is_empty()
+    if !matches!(
+        *footer,
+        "Read updated statuses and reports with comradex_agents list_agents."
+            | "Read updated statuses and reports with comradex_agents list_agents or wait_agent."
+    ) || entries.is_empty()
     {
         return None;
     }
@@ -2290,6 +2299,7 @@ mod tests {
                 turn_id: None,
             },
         }]);
+        assert!(!single_done.contains("wait_agent"));
         let done_items = wake_user_message_activities(&json!({
             "id": "item-1",
             "type": "userMessage",

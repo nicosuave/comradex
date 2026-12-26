@@ -83,8 +83,9 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
         "type":"object","properties":properties,"required":required,"additionalProperties":false}})
 }
 
-/// One catalog for genuine stdio MCP and Claude's native SDK MCP transport.
-pub fn catalog() -> Vec<Value> {
+/// The full 0.22.1 catalog. Keep this exact descriptor for saved chats,
+/// validation of older calls and the outside task host, which still uses waits.
+pub fn task_catalog() -> Vec<Value> {
     let text = json!({"type":"string","minLength":1,"maxLength":100_000});
     let target = json!({"type":"string","minLength":1});
     vec![
@@ -160,6 +161,36 @@ pub fn catalog() -> Vec<Value> {
     ]
 }
 
+/// Both Desktop transports must advertise the same notification-only tools.
+pub fn catalog() -> Vec<Value> {
+    let mut tools = task_catalog();
+    tools.retain(|tool| tool["name"] != "wait_agent");
+    for tool in &mut tools {
+        match tool["name"].as_str() {
+            Some("spawn_agent") => {
+                tool["inputSchema"]["properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("notify_parent");
+                tool["description"] = json!(
+                    "Start a visible child in Codex, Claude or the configured ACP provider. ACP requires an advertised model and a full-access parent. Supply a self-contained briefing. Workspace and approvals are inherited and may be narrowed. Children continue after your turn ends. When only waiting remains, end your turn. Completion, failure or a request for input automatically starts a new turn for you. Collect reports with list_agents after notification. Do not poll."
+                );
+            }
+            Some("list_agents") => {
+                tool["description"] = json!(
+                    "Collect this task's agent statuses, pending requests, worktree paths and final reports after a notification or on request. Do not poll. End your turn to receive further updates."
+                );
+            }
+            _ => {}
+        }
+    }
+    tools
+}
+
+pub(crate) fn task_spec() -> Value {
+    dynamic_spec_from(NAMESPACE, task_catalog())
+}
+
 pub fn dynamic_spec() -> Value {
     dynamic_spec_for(NAMESPACE)
 }
@@ -179,12 +210,8 @@ fn dynamic_spec_from(namespace: &str, tools: Vec<Value>) -> Value {
     json!({"type":"namespace","name":namespace,"description":"Cross-harness child agents with native workspace permissions.","tools":tools})
 }
 
-/// Earlier released catalogs. v0.20.18 had the current tools without
-/// `read_agent`; before it came the
-/// frozen literal 6-tool catalog from v0.20.9 (with and without `persistent`
-/// effort, and under both `comradex_agents` and `claudex_agents` namespaces) so
-/// existing persisted Claude and ACP threads migrate seamlessly to the 7-tool
-/// catalog without triggering the reserved-namespace rejection.
+/// Exact router-owned descriptors for saved chats in both namespaces.
+/// 0.22.1 offered waits, 0.20.18 lacked read_agent, and 0.20.9 had six tools.
 pub fn previous_dynamic_specs() -> Vec<Value> {
     let text = json!({"type":"string","minLength":1,"maxLength":100_000});
     let target = json!({"type":"string","minLength":1});
@@ -234,22 +261,23 @@ pub fn previous_dynamic_specs() -> Vec<Value> {
         "description":"Use an effort advertised by the selected model. Persistent is available on supported Codex models for long-running tasks."});
     let without_persistent =
         json!({"type":"string","enum":["low","medium","high","xhigh","max","ultra"]});
-    let v02018: Vec<Value> = catalog()
+    let v02018: Vec<Value> = task_catalog()
         .into_iter()
         .filter(|tool| tool["name"] != "read_agent")
         .collect();
     let mut specs = Vec::new();
     for ns in [NAMESPACE, LEGACY_NAMESPACE] {
-        specs.push(dynamic_spec_for(ns));
+        specs.push(dynamic_spec_from(ns, task_catalog()));
         specs.push(dynamic_spec_from(ns, v02018.clone()));
         specs.push(dynamic_spec_from(ns, v0209(with_persistent.clone())));
         specs.push(dynamic_spec_from(ns, v0209(without_persistent.clone())));
+        specs.push(dynamic_spec_for(ns));
     }
     specs
 }
 
 pub fn validate(name: &str, arguments: &Value) -> Result<()> {
-    let spec = catalog()
+    let spec = task_catalog()
         .into_iter()
         .find(|t| t["name"] == name)
         .context("Unknown delegation tool")?;
@@ -917,6 +945,11 @@ impl Agent {
         };
         format!("{}.{extension}", self.id)
     }
+    // A saved Desktop agent can predate mandatory notifications.
+    pub fn wakes_parent(&self) -> bool {
+        !self.serves_external() || self.notify_parent
+    }
+
     pub fn state(&self) -> Value {
         self.state_with_pending(&[])
     }
@@ -928,7 +961,7 @@ impl Agent {
             "name": self.name,
             "status": self.status,
             "report": self.report,
-            "notify_parent": self.notify_parent,
+            "notify_parent": self.wakes_parent(),
         });
         if let Some(key) = &self.idempotency_key {
             value["idempotency_key"] = json!(key);
@@ -1277,7 +1310,7 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    pub fn bind(scope: String, calls: mpsc::Sender<McpCall>) -> Result<Self> {
+    pub fn bind(scope: String, calls: mpsc::Sender<McpCall>, tools: Vec<Value>) -> Result<Self> {
         // Match the existing ACP bridge's short socket path on macOS.
         let socket_id = uuid::Uuid::new_v4().simple().to_string();
         let directory = std::env::temp_dir().join(format!("comradex-agents-{}", &socket_id[..12]));
@@ -1290,7 +1323,7 @@ impl Bridge {
         })?;
         let cancel = CancellationToken::new();
         let serving = cancel.clone();
-        let tools = Arc::new(catalog());
+        let tools = Arc::new(tools);
         tokio::spawn(async move {
             loop {
                 let stream = tokio::select! {
@@ -1402,6 +1435,27 @@ mod tests {
             "sandbox":{"type":"workspaceWrite","writableRoots":["/tmp"],"networkAccess":false},
             "runtimeWorkspaceRoots":["/tmp"],"thread":{"ephemeral":false}})
     }
+    #[test]
+    fn desktop_catalog_uses_notifications_on_both_transports() {
+        for tools in [json!(catalog()), dynamic_spec()["tools"].clone()] {
+            let tools = tools.as_array().unwrap();
+            assert!(!tools.iter().any(|t| t["name"] == "wait_agent"));
+            let spawn = tools.iter().find(|t| t["name"] == "spawn_agent").unwrap();
+            assert!(
+                spawn["inputSchema"]["properties"]
+                    .get("notify_parent")
+                    .is_none()
+            );
+            assert!(
+                spawn["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("end your turn")
+            );
+            assert!(tools.iter().any(|t| t["name"] == "list_agents"));
+        }
+    }
+
     #[test]
     fn inherited_permissions_are_explicit_in_both_harnesses() {
         let source = snapshot();

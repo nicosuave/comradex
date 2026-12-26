@@ -171,6 +171,10 @@ fn script(
             if cancel.load(Ordering::Acquire) {
                 return;
             }
+            // Leave this turn in progress until the test interrupts it.
+            if action["hold_turn"] == true {
+                return;
+            }
             substitute(&mut action, &agent);
             let reply = mcp.lock().unwrap().request(
                 "tools/call",
