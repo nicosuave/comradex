@@ -282,11 +282,19 @@ async fn outside_sessions_run_agents_as_tasks() {
             .contains(&json!("name"))
     );
     tool("read_agent");
-    tool("wait_agent");
+    assert!(!tools.iter().any(|tool| tool["name"] == "wait_agent"));
+    assert_eq!(listed["result"]["cacheScope"], "private");
+    assert_eq!(listed["result"]["ttlMs"], 0);
 
     // The parent can read and steer running work by the name it chose.
     let first = claude.task("spawn_agent", spawn("scout", "hang")).await;
     assert!(first.starts_with("scout."), "{first}");
+    // A cached tool call cannot start polling a running background task.
+    let stale = claude
+        .call("wait_agent", json!({"agent_id":"scout","timeout_ms":0}))
+        .await;
+    assert_eq!(stale["isError"], true, "{stale}");
+    assert!(text(&stale).contains("automatically"), "{stale}");
     let duplicate = claude.call("spawn_agent", spawn("scout", "again")).await;
     assert_eq!(duplicate["isError"], true, "{duplicate}");
     let id = first.split('.').nth(1).unwrap();
@@ -442,6 +450,14 @@ async fn outside_sessions_run_agents_as_tasks() {
 
     // A client without tasks gets the agent at once and waits for it.
     other.meta["io.modelcontextprotocol/clientCapabilities"]["extensions"] = json!({});
+    let listed = other.request("tools/list", json!({})).await;
+    assert!(
+        listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "wait_agent")
+    );
     let started = other.call("spawn_agent", spawn("plain", "hello")).await;
     assert_eq!(started["resultType"], "complete", "{started}");
     let waited = result(&other.call("wait_agent", json!({"agent_id":"plain"})).await);
@@ -981,6 +997,14 @@ async fn blocking_sessions_hold_calls_and_ask_during_them() {
     agy.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
         .await;
 
+    let listed = agy.request("tools/list", json!({})).await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["name"] == "spawn_agent"));
+    assert!(!tools.iter().any(|tool| tool["name"] == "wait_agent"));
+    let stale = agy.call("wait_agent", json!({"agent_id":"scout"})).await;
+    assert_eq!(stale["isError"], true, "{stale}");
+    assert!(text(&stale).contains("automatically"), "{stale}");
+
     let call = json!({"name":"spawn_agent","arguments":spawn("scout", "permission")});
     let id = agy.start("tools/call", call).await;
     let mut progressed = false;
@@ -1269,6 +1293,7 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
     assert!(found["result"]["capabilities"]["extensions"][TASKS].is_object());
     let listed = cloud.request("tools/list", json!({})).await;
     let tools = listed["result"]["tools"].as_array().unwrap();
+    assert!(!tools.iter().any(|tool| tool["name"] == "wait_agent"));
     let spawn_tool = tools.iter().find(|tool| tool["name"] == "spawn_agent");
     let schema = &spawn_tool.unwrap()["inputSchema"];
     assert_eq!(
