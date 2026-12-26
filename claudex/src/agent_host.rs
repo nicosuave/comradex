@@ -1671,7 +1671,6 @@ impl Hosts {
                 .filter(|session| !session.is_empty())
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             folders: Mutex::default(),
-            tools: tools(&hello),
             hello,
             hosts: self,
             out,
@@ -1725,7 +1724,6 @@ struct Client {
     /// Workspace folders of each conversation, fixed once known: an agent only
     /// continues for a caller in the folder it was started in.
     folders: Mutex<HashMap<String, Vec<PathBuf>>>,
-    tools: Vec<Value>,
     out: mpsc::Sender<Value>,
     answers: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     /// Calls that hold until their agent finishes, by request ID.
@@ -1800,6 +1798,12 @@ impl Client {
             };
             let _ = self.out.send(reply).await;
         });
+    }
+
+    // Task support is declared per request. Only callers that get an
+    // immediate agent ID need a separate wait for the report.
+    fn needs_wait_agent(&self, mode: Mode) -> bool {
+        !mode.tasks && !self.hello.blocking
     }
 
     fn mode(&self, params: &Value) -> Mode {
@@ -1920,10 +1924,17 @@ impl Client {
                 json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":info})
             }
             "ping" => json!({}),
-            "tools/list" if mode.modern => {
-                json!({"tools":self.tools,"ttlMs":0,"cacheScope":"private"})
+            "tools/list" => {
+                let mut tools = tools(&self.hello);
+                if !self.needs_wait_agent(mode) {
+                    tools.retain(|tool| tool["name"] != "wait_agent");
+                }
+                if mode.modern {
+                    json!({"tools":tools,"ttlMs":0,"cacheScope":"private"})
+                } else {
+                    json!({"tools":tools})
+                }
             }
-            "tools/list" => json!({"tools":self.tools}),
             "tools/call" => self.call_tool(params, mode, cancelled).await,
             "tasks/get" | "tasks/update" | "tasks/cancel" => {
                 self.task_request(method, params, mode).await?
@@ -1987,11 +1998,18 @@ impl Client {
         mode: Mode,
         cancelled: &CancellationToken,
     ) -> Value {
+        let name = params["name"].as_str().unwrap_or("");
+        // Reject stale tool declarations before asking for workspace roots.
+        if name == "wait_agent" && !self.needs_wait_agent(mode) {
+            return tool_text(
+                "This client receives the agent's report automatically. Do not poll.",
+                true,
+            );
+        }
         let caller = match self.caller(params, mode.modern).await {
             Ok(caller) => caller,
             Err(error) => return tool_text(error, true),
         };
-        let name = params["name"].as_str().unwrap_or("");
         let mut arguments = params
             .get("arguments")
             .filter(|arguments| !arguments.is_null())
@@ -2020,7 +2038,7 @@ impl Client {
             return tool_text(result.to_string(), false);
         }
         let agent_name = result["name"].as_str().unwrap_or("agent");
-        if !mode.tasks && !self.hello.blocking {
+        if self.needs_wait_agent(mode) {
             return tool_text(
                 format!(
                     "Agent \"{agent_name}\" is working. Use wait_agent for its report, or read_agent to see what it has done so far.\n\n{result}"
