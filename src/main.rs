@@ -41,6 +41,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum CommandName {
+    /// Start, message or read provider-hosted coding sessions. Prompts come from stdin.
+    #[cfg(unix)]
+    Cloud {
+        #[command(subcommand)]
+        command: claude_codex_server::router::CloudCommand,
+    },
     Init,
     Check,
     Serve,
@@ -428,6 +434,10 @@ async fn legacy_desktop_management(
 async fn relay_main() -> Result<()> {
     let cli = Cli::parse();
     #[cfg(unix)]
+    if let CommandName::Cloud { command } = cli.command {
+        return command.run().await;
+    }
+    #[cfg(unix)]
     let stdout_is_protocol = matches!(cli.command, CommandName::AgentsMcp { .. });
     #[cfg(not(unix))]
     let stdout_is_protocol = false;
@@ -465,6 +475,8 @@ async fn relay_main() -> Result<()> {
         }
     };
     match cli.command {
+        #[cfg(unix)]
+        CommandName::Cloud { .. } => unreachable!(),
         CommandName::Init => init(&config_path),
         CommandName::Check => {
             let c = load_config(&config_path)?;

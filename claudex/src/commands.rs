@@ -470,30 +470,32 @@ async fn write_input(session: &Session, bytes: &[u8], close: bool) -> RpcResult<
         .ok_or_else(|| RpcError::invalid("stdin is closed or streaming is disabled"))?;
     match writer {
         Input::Pipe(pipe) => pipe.write_all(bytes).await.map_err(RpcError::internal)?,
-        Input::Pty(pty) => {
-            let mut remaining = bytes;
-            while !remaining.is_empty() {
-                let mut ready = pty.writable().await.map_err(RpcError::internal)?;
-                match ready.try_io(|fd| {
-                    let n = unsafe {
-                        libc::write(fd.as_raw_fd(), remaining.as_ptr().cast(), remaining.len())
-                    };
-                    if n < 0 {
-                        Err(io::Error::last_os_error())
-                    } else {
-                        Ok(n as usize)
-                    }
-                }) {
-                    Ok(Ok(0)) => return Err(RpcError::internal("PTY write returned zero")),
-                    Ok(Ok(n)) => remaining = &remaining[n..],
-                    Ok(Err(e)) => return Err(RpcError::internal(e)),
-                    Err(_) => continue,
-                }
-            }
-        }
+        Input::Pty(pty) => write_pty(pty, bytes).await.map_err(RpcError::internal)?,
     }
     if close {
         input.take();
+    }
+    Ok(())
+}
+
+async fn write_pty(pty: &Pty, bytes: &[u8]) -> io::Result<()> {
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        let mut ready = pty.writable().await?;
+        match ready.try_io(|fd| {
+            let n =
+                unsafe { libc::write(fd.as_raw_fd(), remaining.as_ptr().cast(), remaining.len()) };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        }) {
+            Ok(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(Ok(n)) => remaining = &remaining[n..],
+            Ok(Err(e)) => return Err(e),
+            Err(_) => continue,
+        }
     }
     Ok(())
 }
@@ -569,6 +571,53 @@ fn spawn(
         None,
         Some(pty),
     ))
+}
+
+/// Launch a one-shot command that requires a terminal and read only until it
+/// acknowledges the remote work. The terminal has no input writer.
+/// Outer errors occur before spawn. Inner errors may have lost the receipt.
+pub(crate) async fn terminal_receipt(
+    mut command: Command,
+    mut inspect: impl FnMut(&[u8], bool) -> anyhow::Result<Option<String>>,
+) -> io::Result<anyhow::Result<String>> {
+    command.kill_on_drop(true);
+    let (mut child, _, mut reader, _, _) = spawn(
+        &mut command,
+        true,
+        false,
+        Some(Size {
+            rows: 40,
+            cols: 240,
+        }),
+    )?;
+    // The reusable Command otherwise keeps copies of all three slave FDs.
+    drop(command);
+    let capture = async {
+        let mut bytes = Vec::new();
+        let mut buf = [0; 4096];
+        loop {
+            let n = reader.read(&mut buf).await?;
+            bytes.extend_from_slice(&buf[..n]);
+            anyhow::ensure!(bytes.len() <= 128 * 1024, "Launch output exceeded limit");
+            if let Some(id) = inspect(&bytes, n == 0)? {
+                return Ok(id);
+            }
+            anyhow::ensure!(n > 0, "Claude Code closed without a cloud session receipt");
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(90), capture).await;
+    // The remote session outlives its launcher. Never leave the local UI
+    // or its process group waiting for input on success, failure, or timeout.
+    if let Some(pid) = child.id() {
+        kill_group(pid as i32);
+    }
+    drop(reader);
+    let _ = child.wait().await;
+    Ok(result.unwrap_or_else(|_| {
+        Err(anyhow::anyhow!(
+            "Timed out waiting for a cloud session receipt"
+        ))
+    }))
 }
 
 fn window_size(size: Size) -> io::Result<libc::winsize> {

@@ -1,0 +1,236 @@
+# Cloud sessions
+
+On macOS and Linux, `comradex cloud` starts hosted coding sessions, sends
+follow-ups and reads conversations as JSON. Comradex reads prompts from stdin.
+Claude Code uses a private terminal for launch. No
+command falls back to a local agent.
+
+## Launch a session
+
+Build with `mbx build --locked --bin comradex` and use
+`target/debug/comradex` for the commands below. Each start can consume
+provider quota and run tools under the selected cloud environment's permissions.
+
+### Codex
+
+For one turn with your existing Codex sign-in, configure `codex_cli` below
+and use a CLI that supports `exec --cloud --json`. Run from the checkout
+you want to work on or select a saved environment. Output is JSON Lines
+until the turn finishes. Resuming keeps the original model and environment.
+
+```sh
+printf '%s' 'Review this repository' | comradex cloud exec codex
+printf '%s' 'Investigate this failure' | comradex cloud exec codex --environment "$ENV_ID"
+printf '%s' 'Explain the changes' | comradex cloud exec codex --resume "$CODEX_ID"
+```
+
+For history and live controls, build the Codex helper below and
+set `COMRADEX_CLOUD_HISTORY` in your shell. Choose the default managed environment, a GitHub repository the
+cloud account can access, or an existing saved environment.
+
+```sh
+printf '%s' 'Review the open issues' | comradex cloud start codex
+printf '%s' 'Run the tests' | comradex cloud start codex --repo nicosuave/comradex
+comradex cloud environments
+printf '%s' 'Investigate the failing build' | comradex cloud start codex --environment "$ENV_ID"
+```
+
+The helper prepares the thread and submits the first message. A repo
+selector sends a GitHub slug only. Local changes are never uploaded.
+Follow-ups activate the named thread and request `StartIfIdle`, preserving
+the existing settings. Wait for the current turn to finish before sending.
+
+### Claude Code
+
+Start a normal [Claude Code on the web](https://code.claude.com/docs/en/claude-code-on-the-web)
+session with your claude.ai subscription. Configure `claude_cli` below and
+use a clean, pushed GitHub checkout. No routine or runner is required.
+
+```sh
+printf '%s' 'Review the latest commit' | comradex cloud start claude --repo "$PWD"
+```
+
+Comradex runs `claude --cloud` with the signed-in Claude CLI. It checks
+that the branch matches GitHub and disables automatic bundle uploads.
+The receipt includes the session URL, native ID, branch and checked
+commit. The branch can advance before Claude checks it out.
+
+The CLI requires a terminal to create a session. Comradex allocates a
+private PTY for that command, reads the creation receipt and closes
+the launcher. It never answers terminal prompts. Complete any required
+sign-in or checkout trust decision yourself in Claude Code. A missing
+receipt is ambiguous. Check claude.ai/code before retrying.
+
+Claude receives the description as a command argument, which may be
+visible in a local process listing. Keep secrets out of it. Your plan
+and organization determine cloud access and usage limits. Use an account
+configured for Anthropic-hosted sessions. Comradex does not select a
+runner. Follow-ups use the same session ID with headless `claude -p`.
+
+For an optional preconfigured launch, create a
+[Claude Code routine](https://claude.ai/code/routines) with the
+desired repositories, permissions and a saved prompt telling Claude how
+to use the supplied task. Add an API trigger and use its routine ID.
+Supply its per-routine token as `COMRADEX_CLAUDE_ROUTINE_TOKEN` to the
+start process only via a secret manager. Keep it out of the daemon and
+the TOML file. This command works without any history configuration.
+
+```sh
+printf '%s' 'Review the latest commit' | comradex cloud start claude --routine "$ROUTINE_ID"
+```
+
+Each call to the [experimental fire API](https://platform.claude.com/docs/en/api/claude-code/routines-fire)
+creates a new hosted session. The supplied text accompanies the saved
+prompt. Repository selection comes from the routine. Its token only
+permits starting that routine. To send a follow-up, configure `claude_cli`
+below with a signed-in
+[Claude Code CLI supporting headless cloud sends](https://code.claude.com/docs/en/claude-code-on-the-web).
+History requires the separate reader below.
+
+## Continue and read
+
+Use the native `sessionId` from the receipt or Claude session link for subsequent calls.
+For Codex this is the Cloud thread UUID. `desktopThreadId` identifies
+the corresponding stable local ID. A receipt acknowledges submission only.
+On a timeout or ambiguous result, check the session before resubmitting.
+Comradex never automatically repeats a submission.
+
+```sh
+comradex cloud list codex
+comradex cloud list claude
+printf '%s' 'Run the regression test too' | comradex cloud send codex "$CODEX_ID"
+printf '%s' 'Summarize the changes' | comradex cloud send claude "$CLAUDE_ID"
+comradex cloud read codex "$CODEX_ID"
+comradex cloud read claude "$CLAUDE_ID"
+```
+
+Prompts must contain 1 to 65,536 characters including any trailing newline.
+Read by native ID to fetch a fresh transcript even when it is missing from
+the catalog. The configured account must have access. Treat output as
+private and untrusted.
+
+## Watch and control a session
+
+```sh
+comradex cloud watch codex "$CODEX_ID"
+comradex cloud watch claude "$CLAUDE_ID"
+printf '%s' 'Focus on the failing test' | comradex cloud steer codex "$CODEX_ID" "$TURN_ID"
+printf '%s' 'Run another check afterward' | comradex cloud queue codex "$CODEX_ID"
+comradex cloud interrupt codex "$CODEX_ID" "$TURN_ID"
+```
+
+Codex watch streams live changes as JSON Lines. Stopping the watcher detaches
+without cancelling the turn. For a pending input or approval, open the
+provider session. Comradex never answers these requests on your behalf.
+Steering checks the active turn before submission and checks the receipt.
+The upstream API targets the active turn, so a change between those checks
+can still redirect input. Check the thread if the outcome is uncertain.
+
+The built-in Claude watcher checks every three seconds at first. Each
+unchanged response doubles the interval up to 24 seconds, even during long
+turns. New activity restores the three-second interval. Each check reads
+the full paginated log through the signed-in CLI. It consumes no model turn.
+A disconnected Codex stream exits with an error.
+`send` and `queue` both enqueue messages. Claude does not expose a confirmed
+turn-specific steer or interrupt through this adapter.
+
+## Configure the readers
+
+Use either reader or both. History readers use JSON over pipes. Automatic
+Claude imports also open a private terminal.
+Keep the config and executables in a trusted location outside project
+checkouts. The reader account determines which history you can see.
+
+### Codex Cloud
+
+From the Comradex checkout, run `bash scripts/build_cloud_history.sh` with
+a recent stable Rust toolchain, curl and tar. The script verifies pinned
+sources, runs the helper tests, and prints the executable path. Copy the
+executable to a persistent location before cleaning the build directory.
+
+The helper uses your current Codex ChatGPT sign-in through the pinned
+[Codex login library](https://github.com/openai/codex/tree/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/login).
+Run it as the same user with the same `CODEX_HOME` as Codex. Check
+`codex login status` to confirm the account uses ChatGPT. If the session
+expires, reopen Codex to reconnect. The helper does not refresh the login,
+use API keys or draw from the relay account pool.
+
+Point `codex` directly at `comradex-cloud-history`. Run the helper with
+`list` to check discovery or `read <thread-uuid>` to fetch a conversation.
+Both commands print private data. Your account needs Cloud access.
+
+The helper uses the base configuration from `CODEX_HOME`. It does not
+select a command-specific `--profile`.
+
+Existing launchers can still supply both `CODEX_CLOUD_ACCESS_TOKEN` and
+`CODEX_CLOUD_ACCOUNT_ID` to the helper as an explicit override. A partial
+or empty override fails. Keep credentials out of router configuration,
+shell arguments and the daemon environment.
+
+### Claude Code Cloud
+
+Set `claude_cli` to your signed-in Claude Code executable. By default Comradex
+reads known session IDs through `claude mcp serve` and
+[`RemoteTrigger.get_run_log`](https://code.claude.com/docs/en/agent-sdk/typescript#remotetrigger).
+The CLI handles authentication. Reading and watching need no additional
+model turn. A watcher reuses one server and follows log pages on each refresh.
+
+Claude Code documents this tool for scheduled tasks. Version 2.1.356 also
+accepts ordinary cloud session IDs on Max. Access depends on the account
+and organization settings. The live log supplies prompts, assistant replies and turn results.
+It flattens whitespace and omits tool traces in this view. On CLI 2.1.356,
+long prompts show the first 1,000 characters and long replies the first 2,000.
+Comradex matches submitted prompts in that form.
+
+A reply that still uses the condensed log carries `formatting: "flattened"`,
+including short answers. Check this before copying indented code. Shortened
+prompts and replies also carry `truncated` and `omittedChars`.
+
+With `claude_repo` set, Comradex prefers the original reply from a matching
+local Claude Code import. It first checks live access and matches the session
+URL, reply order and condensed text. Only assistant messages marked as remote
+are eligible. Local continuations stay private. Without a match, the live log
+remains available. A recognized omission carries `truncated: true` and
+`omittedChars` in the message. Paging cannot recover text missing at the source.
+
+The interactive prompt and transcript format can change across CLI versions.
+If a trust or sign-in prompt appears, the session belongs to another
+repository, or the matching text is unavailable, check for `truncated` before
+using the reply. Compaction may omit older messages. To import manually,
+run `claude --teleport <session-id>` in a clean checkout at `claude_repo`
+and use `/export <filename>` in Claude Code. Teleport may switch branches.
+Reopen the cloud chat or run `comradex cloud read claude <session-id>` to refresh.
+
+The default list uses IDs saved alongside this configuration at launch,
+with local binding times. To read a session created
+elsewhere, pass its native ID to `comradex cloud read claude`.
+
+For raw events and broader discovery, set `claude` to an independently
+authorized [cloud-sessions](https://github.com/ramene/cloud-sessions)
+reader (CLI interface reviewed at 0.2.5). This overrides the default reader.
+Comradex calls `list --json` and
+`events <session-id> --raw`. This integration relies on unofficial interfaces.
+The list can be limited to tracked sessions depending on reader configuration.
+The raw view preserves multiline tool output. The adapter rejects responses
+that signal additional pages or truncation. A provider may still omit older
+messages without reporting it. Discovery includes the recent routine runs returned by the reader
+(up to three per routine with 0.2.5).
+
+## Configure the CLI
+
+Create a TOML file with absolute paths and omit the key for any unused
+reader. The display directory must already exist. It groups all conversations
+from the configured readers and does not have to contain a checkout.
+
+```toml
+cwd = "/Users/me/Cloud history"
+codex = "/Users/me/.local/bin/comradex-cloud-history"
+# claude = "/Users/me/.local/bin/cloud-sessions" # optional raw reader override
+codex_cli = "/opt/homebrew/bin/codex"
+claude_cli = "/Users/me/.local/bin/claude"
+claude_repo = "/Users/me/Code/comradex" # trusted checkout for native imports
+
+```
+
+Set `COMRADEX_CLOUD_HISTORY` to the absolute TOML path in the shell
+running the CLI.
