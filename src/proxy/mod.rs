@@ -5538,6 +5538,24 @@ async fn inspect_rejection_body(
             },
         ));
     }
+    let (response, bytes) = buffer_rejection(response).await;
+    let failure = bytes.as_ref().and_then(|bytes| {
+        let mut observer = HttpResponseObserver::new(response_observer_for_content_type(None));
+        observer.observe(bytes);
+        observer.finish().failure.map(|failure| failure.kind)
+    });
+    Ok((
+        response,
+        RejectionInspection {
+            failure,
+            complete: bytes.is_some(),
+        },
+    ))
+}
+
+/// Read a rejection's body within the inspection budget, returning its wire bytes when they
+/// arrived complete. The response still carries every frame, whatever was read.
+async fn buffer_rejection(response: Response<Incoming>) -> (Response<ProxyBody>, Option<Vec<u8>>) {
     let (mut parts, mut body) = response.into_parts();
     let mut frames = std::collections::VecDeque::new();
     let mut bytes = Vec::new();
@@ -5576,25 +5594,16 @@ async fn inspect_rejection_body(
             Err(_) => break,
         }
     }
-    let failure = complete
-        .then(|| {
-            let mut observer = HttpResponseObserver::new(response_observer_for_content_type(None));
-            observer.observe(&bytes);
-            observer.finish().failure.map(|failure| failure.kind)
-        })
-        .flatten();
     headers::strip_hop_by_hop(&mut parts.headers);
-    Ok((
-        Response::from_parts(
-            parts,
-            ReplayedIncoming {
-                frames,
-                inner: incoming_body(body),
-            }
-            .boxed(),
-        ),
-        RejectionInspection { failure, complete },
-    ))
+    let response = Response::from_parts(
+        parts,
+        ReplayedIncoming {
+            frames,
+            inner: incoming_body(body),
+        }
+        .boxed(),
+    );
+    (response, complete.then_some(bytes))
 }
 
 struct ReplayedIncoming {

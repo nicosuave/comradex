@@ -1591,6 +1591,7 @@ fn account_availability(status: &comradex::routing::AccountRoutingStatus) -> Str
         "login_in_progress" => "login in progress",
         "needs_login" => "sign-in required",
         "access_token_rejected" => "access token rejected",
+        "subscription_blocked" => "subscription refused by Claude, check plan and billing",
         reason => reason,
     };
     let retry = status.retry_at_unix.and_then(|deadline| {
@@ -1763,6 +1764,7 @@ fn account_state(
         Some("needs_login") => "sign-in required",
         Some("login_in_progress") => "login in progress",
         Some("access_token_rejected") => "access token rejected",
+        Some("subscription_blocked") => "signed in, subscription refused",
         _ if status.reauth_required => "signed in, renewal needs sign-in",
         _ => return account_file_state(account),
     };
@@ -2917,6 +2919,11 @@ mod tests {
                 "access token rejected",
             ),
             (Some("needs_login"), true, "sign-in required"),
+            (
+                Some("subscription_blocked"),
+                false,
+                "signed in, subscription refused",
+            ),
             (None, true, renewal),
         ] {
             let status = comradex::routing::AccountRoutingStatus {

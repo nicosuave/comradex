@@ -121,10 +121,17 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         refreshAgyUsage(minInterval: ComradexStore.agyMenuOpenMinInterval)
     }
 
-    /// Accounts that are signed out or soon will be, named for the menu bar icon's tooltip.
+    /// Accounts someone has to act on, named for the menu bar icon's tooltip.
     var attentionSummary: String? {
-        let names = store.snapshot?.accounts.filter(\.needsAttention).map(\.name) ?? []
-        return names.isEmpty ? nil : "Sign in again: \(names.joined(separator: ", "))"
+        let accounts = store.snapshot?.accounts ?? []
+        let tasks = [
+            ("Sign in again", accounts.filter(\.needsSignIn)),
+            ("Check billing", accounts.filter(\.isSubscriptionBlocked)),
+        ].filter { !$0.1.isEmpty }
+        guard !tasks.isEmpty else { return nil }
+        return tasks
+            .map { task, accounts in "\(task): \(accounts.map(\.name).joined(separator: ", "))" }
+            .joined(separator: "\n")
     }
 
     func rebuildMenu() {
@@ -329,7 +336,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let isPreserved = pool?.preserved == account.name
         let isLastUsed = pool?.wired == account.name
         let hasRunningLogin = store.isLoginRunning && store.login?.account == account.name
-        let loginAction = account.needsAttention || account.isLoginInProgress || hasRunningLogin
+        let loginAction = account.needsSignIn || account.isLoginInProgress || hasRunningLogin
         let detail = hasRunningLogin ? "Login in progress…" : accountDetail(account)
         let item = NSMenuItem(
             title: [account.name, detail.isEmpty ? nil : detail].compactMap { $0 }.joined(separator: " · "),
@@ -732,6 +739,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             case "temporary_failure": return "Temporarily unavailable"
             case "login_in_progress": return "Login in progress"
             case "needs_login": return "Sign-in required"
+            case "subscription_blocked": return "Subscription refused · check billing"
             default: return "Unavailable"
             }
         }
