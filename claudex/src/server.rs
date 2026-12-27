@@ -2227,25 +2227,7 @@ impl Server {
                 if !self.acp() {
                     result["claudexPredictionFork"] = json!(true);
                 }
-                if let Some(options) = p.get("initialTurnsPage").filter(|value| !value.is_null()) {
-                    let mut options = options.clone();
-                    options["threadId"] = json!(id);
-                    result["initialTurnsPage"] = turns_page(&record, &options)?;
-                }
-                // The snapshot boundary is inclusive. Hydration starts at the
-                // newest persisted turn/item even when thread.turns is omitted.
-                if let Some(turn) = record.turns.last() {
-                    result["turnsBackwardsCursor"] = resume_cursor(id, "turns", turn["id"].clone());
-                }
-                if let Some(item) = record
-                    .turns
-                    .iter()
-                    .rev()
-                    .flat_map(|turn| turn["items"].as_array().unwrap().iter().rev())
-                    .next()
-                {
-                    result["itemsBackwardsCursor"] = resume_cursor(id, "items", item["id"].clone());
-                }
+                resume_pages(&record, p, &mut result)?;
                 self.store.save(&record).map_err(RpcError::internal)?;
                 self.records.insert(id.to_owned(), record);
                 self.subscribe(client, id);
@@ -2485,8 +2467,7 @@ impl Server {
                 let result = if method == "thread/revert" {
                     json!({"thread":record.view(false,true),
                         "turnsBackwardsCursor":record.turns.last().map(|turn|resume_cursor(id,"turns",turn["id"].clone())),
-                        "itemsBackwardsCursor":record.turns.iter().rev().flat_map(|turn|turn["items"].as_array().into_iter().flatten().rev())
-                            .next().map(|item|resume_cursor(id,"items",item["id"].clone()))})
+                        "itemsBackwardsCursor":resume_items_cursor(&record)})
                 } else {
                     json!({"thread":record.view(true,true)})
                 };
@@ -2621,36 +2602,7 @@ impl Server {
                 )?;
                 let id = required_str(p, "threadId")?;
                 let record = self.record(id)?;
-                if let Some(turn_id) = p["turnId"].as_str()
-                    && !record.turns.iter().any(|t| t["id"] == turn_id)
-                {
-                    return Err(RpcError::invalid("Turn not found"));
-                }
-                let defer_images = p["deferImages"] == true;
-                let mut items: Vec<Value> = record
-                    .turns
-                    .iter()
-                    .flat_map(|turn| {
-                        let turn_id = turn["id"].as_str().unwrap_or("");
-                        turn["items"].as_array().unwrap().iter().map(move |item| {
-                            let mut entry = record.item_entry(&turn["id"], item);
-                            if defer_images {
-                                Record::defer_item_images(turn_id, &mut entry["item"]);
-                            }
-                            entry
-                        })
-                    })
-                    .collect();
-                let mut options = p.clone();
-                apply_resume_boundary(&mut items, &mut options, id, "items")?;
-                items.retain(|item| p["turnId"].is_null() || p["turnId"] == item["turnId"]);
-                page(
-                    items,
-                    &options,
-                    false,
-                    &format!("items:{id}:{}", p["turnId"]),
-                )
-                .map(Some)
+                items_page(record, p).map(Some)
             }
             "thread/items/read" => {
                 supported_fields(
@@ -2663,85 +2615,12 @@ impl Server {
                         "deferImages",
                     ],
                 )?;
-                let ids = p["itemIds"].as_array().unwrap();
-                if !(1..=100).contains(&ids.len()) {
-                    return Err(RpcError::invalid("itemIds must contain 1 to 100 IDs"));
-                }
-                let record = self.record(required_str(p, "threadId")?)?;
-                let turn = record
-                    .turns
-                    .iter()
-                    .find(|turn| turn["id"] == p["turnId"])
-                    .ok_or_else(|| RpcError::invalid("Turn not found"))?;
-                let defer_images = p["deferImages"] == true;
-                let turn_id = turn["id"].as_str().unwrap_or("");
-                // As in Codex: stored order, and unknown ids are omitted.
-                let data: Vec<Value> = turn["items"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|item| ids.contains(&item["id"]))
-                    .map(|item| {
-                        let mut entry = record.item_entry(&turn["id"], item);
-                        if defer_images {
-                            Record::defer_item_images(turn_id, &mut entry["item"]);
-                        }
-                        entry
-                    })
-                    .collect();
-                Ok(Some(json!({"data": data})))
+                read_items(self.record(required_str(p, "threadId")?)?, p).map(Some)
             }
             "thread/images/read" => {
                 supported_fields(p, &["threadId", "turnId", "itemId", "index", "sourceKey"])?;
                 let record = self.record(required_str(p, "threadId")?)?;
-                let turn_id = required_str(p, "turnId")?;
-                let item_id = required_str(p, "itemId")?;
-                let index = p["index"]
-                    .as_u64()
-                    .and_then(|n| usize::try_from(n).ok())
-                    .ok_or_else(|| RpcError::invalid("index must be a non-negative integer"))?;
-                let turn = record
-                    .turns
-                    .iter()
-                    .find(|turn| turn["id"] == turn_id)
-                    .ok_or_else(|| RpcError::invalid("Turn not found"))?;
-                let item = turn["items"]
-                    .as_array()
-                    .and_then(|items| items.iter().find(|item| item["id"] == item_id))
-                    .ok_or_else(|| RpcError::invalid("Item not found"))?;
-                if item["type"] != "userMessage" {
-                    return Err(RpcError::invalid(
-                        "Requested item does not contain deferred user images",
-                    ));
-                }
-                let part = item["content"]
-                    .as_array()
-                    .and_then(|content| content.get(index))
-                    .ok_or_else(|| RpcError::invalid("Image index out of bounds"))?;
-                if let Some(expected) = p["sourceKey"].as_str()
-                    && Record::image_source_key(item, index).as_deref() != Some(expected)
-                {
-                    return Err(RpcError::invalid(
-                        "sourceKey does not match the saved image",
-                    ));
-                }
-                let url = match part["type"].as_str() {
-                    Some("image") => {
-                        let url = required_str(part, "url")?;
-                        if !url.starts_with("data:") {
-                            return Err(RpcError::invalid(
-                                "Only saved deferred inline data images can be hydrated via thread/images/read",
-                            ));
-                        }
-                        url.to_owned()
-                    }
-                    _ => {
-                        return Err(RpcError::invalid(
-                            "Requested content entry is not a deferred inline image",
-                        ));
-                    }
-                };
-                Ok(Some(json!({"url": url})))
+                read_image(record, p).map(Some)
             }
             "thread/metadata/list" => {
                 supported_fields(p, &["threadId", "turnId", "cursor", "limit"])?;
@@ -3923,7 +3802,7 @@ impl Records {
                 &params,
                 true,
                 "thread-search",
-                |r| r.id(),
+                |r| (r.id(), None),
                 |r| {
                     if cancel.is_cancelled() {
                         return Err(RpcError::invalid("thread search cancelled"));
@@ -6806,6 +6685,17 @@ fn resume_cursor(thread_id: &str, kind: &str, anchor: Value) -> Value {
     )
 }
 
+fn resume_items_cursor(record: &Record) -> Option<Value> {
+    record.turns.iter().rev().find_map(|turn| {
+        let item = turn["items"].as_array()?.last()?;
+        Some(resume_cursor(
+            record.id(),
+            "items",
+            json!([turn["id"], item["id"]]),
+        ))
+    })
+}
+
 /// An inclusive cursor at one turn that `thread/turns/list` accepts in either
 /// direction, as Codex's search results provide for opening a match.
 fn turn_cursor(thread_id: &str, turn_id: &str) -> String {
@@ -6848,12 +6738,17 @@ fn apply_resume_boundary(
     let end = items
         .iter()
         .position(|item| {
-            let id = if kind == "items" {
-                &item["item"]["id"]
+            let anchor = &decoded["anchor"];
+            if kind != "items" {
+                return item["id"] == *anchor;
+            }
+            // Old cursors used an item ID alone. New item IDs are scoped
+            // to their containing turn, as they are in thread/items/read.
+            if anchor.is_array() {
+                item["turnId"] == anchor[0] && item["item"]["id"] == anchor[1]
             } else {
-                &item["id"]
-            };
-            id == &decoded["anchor"]
+                item["item"]["id"] == *anchor
+            }
         })
         .ok_or_else(|| RpcError::invalid("Resume cursor anchor is no longer in this list"))?;
     items.truncate(end + 1);
@@ -6862,7 +6757,167 @@ fn apply_resume_boundary(
     Ok(())
 }
 
-fn turns_page(record: &Record, options: &Value) -> RpcResult<Value> {
+pub(crate) fn read_image(record: &Record, p: &Value) -> RpcResult<Value> {
+    let turn_id = required_str(p, "turnId")?;
+    let item_id = required_str(p, "itemId")?;
+    let index = p["index"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| RpcError::invalid("index must be a non-negative integer"))?;
+    let turn = record
+        .turns
+        .iter()
+        .find(|turn| turn["id"] == turn_id)
+        .ok_or_else(|| RpcError::invalid("Turn not found"))?;
+    let item = turn["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"] == item_id))
+        .ok_or_else(|| RpcError::invalid("Item not found"))?;
+    if item["type"] != "userMessage" {
+        return Err(RpcError::invalid(
+            "Requested item does not contain deferred user images",
+        ));
+    }
+    let part = item["content"]
+        .as_array()
+        .and_then(|content| content.get(index))
+        .ok_or_else(|| RpcError::invalid("Image index out of bounds"))?;
+    if let Some(expected) = p["sourceKey"].as_str()
+        && Record::image_source_key(item, index).as_deref() != Some(expected)
+    {
+        return Err(RpcError::invalid(
+            "sourceKey does not match the saved image",
+        ));
+    }
+    let url = match part["type"].as_str() {
+        Some("image") => {
+            let url = required_str(part, "url")?;
+            if !url.starts_with("data:") {
+                return Err(RpcError::invalid(
+                    "Only saved deferred inline data images can be hydrated via thread/images/read",
+                ));
+            }
+            url.to_owned()
+        }
+        _ => {
+            return Err(RpcError::invalid(
+                "Requested content entry is not a deferred inline image",
+            ));
+        }
+    };
+    Ok(json!({"url": url}))
+}
+
+pub(crate) fn read_items(record: &Record, p: &Value) -> RpcResult<Value> {
+    let ids = p["itemIds"]
+        .as_array()
+        .ok_or_else(|| RpcError::invalid("Expected itemIds array"))?;
+    if !(1..=100).contains(&ids.len()) {
+        return Err(RpcError::invalid("itemIds must contain 1 to 100 IDs"));
+    }
+    let turn = record
+        .turns
+        .iter()
+        .find(|turn| turn["id"] == p["turnId"])
+        .ok_or_else(|| RpcError::invalid("Turn not found"))?;
+    let defer_images = p["deferImages"] == true;
+    let turn_id = turn["id"].as_str().unwrap_or("");
+    // As in Codex: stored order, and unknown ids are omitted.
+    let data: Vec<Value> = turn["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| ids.contains(&item["id"]))
+        .map(|item| {
+            let mut entry = record.item_entry(&turn["id"], item);
+            if defer_images {
+                Record::defer_item_images(turn_id, &mut entry["item"]);
+            }
+            entry
+        })
+        .collect();
+    Ok(json!({"data": data}))
+}
+
+pub(crate) fn items_page(record: &Record, p: &Value) -> RpcResult<Value> {
+    let id = record.id();
+    if let Some(turn_id) = p["turnId"].as_str()
+        && !record.turns.iter().any(|t| t["id"] == turn_id)
+    {
+        return Err(RpcError::invalid("Turn not found"));
+    }
+    let defer_images = p["deferImages"] == true;
+    let mut items: Vec<Value> = record
+        .turns
+        .iter()
+        .flat_map(|turn| {
+            let turn_id = turn["id"].as_str().unwrap_or("");
+            turn["items"].as_array().unwrap().iter().map(move |item| {
+                let mut entry = record.item_entry(&turn["id"], item);
+                if defer_images {
+                    Record::defer_item_images(turn_id, &mut entry["item"]);
+                }
+                entry
+            })
+        })
+        .collect();
+    let mut options = p.clone();
+    apply_resume_boundary(&mut items, &mut options, id, "items")?;
+    items.retain(|item| p["turnId"].is_null() || p["turnId"] == item["turnId"]);
+    page(
+        items,
+        &options,
+        false,
+        &format!("items:{id}:{}", p["turnId"]),
+    )
+}
+
+pub(crate) fn resume_pages(record: &Record, p: &Value, result: &mut Value) -> RpcResult<()> {
+    let id = record.id();
+    if let Some(options) = p.get("initialTurnsPage").filter(|value| !value.is_null()) {
+        let mut options = options.clone();
+        options["threadId"] = json!(id);
+        result["initialTurnsPage"] = turns_page(record, &options)?;
+    }
+    // The snapshot boundary is inclusive. Hydration starts at the
+    // newest persisted turn/item even when thread.turns is omitted.
+    if let Some(turn) = record.turns.last() {
+        result["turnsBackwardsCursor"] = resume_cursor(id, "turns", turn["id"].clone());
+    }
+    if let Some(cursor) = resume_items_cursor(record) {
+        result["itemsBackwardsCursor"] = cursor;
+    }
+    Ok(())
+}
+
+#[test]
+fn cloud_items_cursors_disambiguate_reused_item_ids() {
+    let mut record = Record::new(
+        Settings::new("/".into(), "test".into()),
+        PathBuf::new(),
+        &Value::Null,
+        "test",
+    );
+    for turn in ["one", "two", "three"] {
+        record
+            .turns
+            .push(json!({"id":turn,"items":[{"id":"same","type":"agentMessage","text":turn}]}));
+    }
+    let mut params = json!({"limit":1});
+    for turn in ["one", "two", "three"] {
+        let page = items_page(&record, &params).unwrap();
+        assert_eq!(page["data"][0]["turnId"], turn);
+        params["cursor"] = page["nextCursor"].clone();
+    }
+    assert!(params["cursor"].is_null());
+    let mut result = json!({});
+    resume_pages(&record, &json!({}), &mut result).unwrap();
+    let page = items_page(&record, &json!({"cursor": result["itemsBackwardsCursor"]})).unwrap();
+    assert_eq!(page["data"][0]["turnId"], "three");
+    assert_eq!(page["data"].as_array().unwrap().len(), 3);
+}
+
+pub(crate) fn turns_page(record: &Record, options: &Value) -> RpcResult<Value> {
     let mut turns = record.timed_turns();
     let mut options = options.clone();
     apply_resume_boundary(&mut turns, &mut options, record.id(), "turns")?;
@@ -7333,7 +7388,7 @@ fn turn_metadata_entries(record: &Record, turn: &Value) -> Vec<((String, String,
     out
 }
 
-fn metadata_page(record: &Record, params: &Value) -> RpcResult<Value> {
+pub(crate) fn metadata_page(record: &Record, params: &Value) -> RpcResult<Value> {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let turn_filter = params["turnId"].as_str();
     if let Some(turn_id) = turn_filter
@@ -7415,12 +7470,17 @@ fn page(items: Vec<Value>, p: &Value, default_desc: bool, scope: &str) -> RpcRes
     })
 }
 
-fn page_key(item: &Value) -> &str {
-    item.as_str()
+fn page_key(item: &Value) -> (&str, Option<&str>) {
+    if let (Some(turn), Some(id)) = (item["turnId"].as_str(), item["item"]["id"].as_str()) {
+        return (id, Some(turn));
+    }
+    let id = item
+        .as_str()
         .or_else(|| item["id"].as_str())
         .or_else(|| item["thread"]["id"].as_str())
         .or_else(|| item["item"]["id"].as_str())
-        .unwrap_or("")
+        .unwrap_or("");
+    (id, None)
 }
 
 /// Seek by metadata before inspecting any transcript. Only materialize matches
@@ -7430,7 +7490,7 @@ fn page_matching<T>(
     p: &Value,
     default_desc: bool,
     scope: &str,
-    key: impl Fn(&T) -> &str,
+    key: impl Fn(&T) -> (&str, Option<&str>),
     project: impl Fn(T) -> RpcResult<Option<Value>>,
 ) -> RpcResult<Value> {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -7467,7 +7527,13 @@ fn page_matching<T>(
         }
         let anchor = required_str(&decoded, "anchor")?;
         let row = remaining
-            .find(|item| key(item) == anchor)
+            .find(|item| {
+                let (id, turn) = key(item);
+                id == anchor
+                    && decoded["anchorTurn"]
+                        .as_str()
+                        .is_none_or(|t| Some(t) == turn)
+            })
             .ok_or_else(|| RpcError::invalid("Cursor anchor is no longer in this list"))?;
         let row = project(row)?
             .ok_or_else(|| RpcError::invalid("Cursor anchor is no longer in this list"))?;
@@ -7485,7 +7551,12 @@ fn page_matching<T>(
         .take(limit as usize + 1)
         .collect::<RpcResult<Vec<_>>>()?;
     let cursor = |item: &Value, descending, inclusive| {
-        URL_SAFE_NO_PAD.encode(json!({"scope": scope, "filters": filters, "descending": descending, "anchor": page_key(item), "inclusive": inclusive}).to_string())
+        let (id, turn) = page_key(item);
+        let mut data = json!({"scope": scope, "filters": filters, "descending": descending, "anchor": id, "inclusive": inclusive});
+        if let Some(turn) = turn {
+            data["anchorTurn"] = json!(turn);
+        }
+        URL_SAFE_NO_PAD.encode(data.to_string())
     };
     let next = if data.len() > limit as usize {
         data.pop();

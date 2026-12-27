@@ -470,30 +470,32 @@ async fn write_input(session: &Session, bytes: &[u8], close: bool) -> RpcResult<
         .ok_or_else(|| RpcError::invalid("stdin is closed or streaming is disabled"))?;
     match writer {
         Input::Pipe(pipe) => pipe.write_all(bytes).await.map_err(RpcError::internal)?,
-        Input::Pty(pty) => {
-            let mut remaining = bytes;
-            while !remaining.is_empty() {
-                let mut ready = pty.writable().await.map_err(RpcError::internal)?;
-                match ready.try_io(|fd| {
-                    let n = unsafe {
-                        libc::write(fd.as_raw_fd(), remaining.as_ptr().cast(), remaining.len())
-                    };
-                    if n < 0 {
-                        Err(io::Error::last_os_error())
-                    } else {
-                        Ok(n as usize)
-                    }
-                }) {
-                    Ok(Ok(0)) => return Err(RpcError::internal("PTY write returned zero")),
-                    Ok(Ok(n)) => remaining = &remaining[n..],
-                    Ok(Err(e)) => return Err(RpcError::internal(e)),
-                    Err(_) => continue,
-                }
-            }
-        }
+        Input::Pty(pty) => write_pty(pty, bytes).await.map_err(RpcError::internal)?,
     }
     if close {
         input.take();
+    }
+    Ok(())
+}
+
+async fn write_pty(pty: &Pty, bytes: &[u8]) -> io::Result<()> {
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        let mut ready = pty.writable().await?;
+        match ready.try_io(|fd| {
+            let n =
+                unsafe { libc::write(fd.as_raw_fd(), remaining.as_ptr().cast(), remaining.len()) };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        }) {
+            Ok(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(Ok(n)) => remaining = &remaining[n..],
+            Ok(Err(e)) => return Err(e),
+            Err(_) => continue,
+        }
     }
     Ok(())
 }
@@ -569,6 +571,165 @@ fn spawn(
         None,
         Some(pty),
     ))
+}
+
+/// Launch a one-shot command that requires a terminal and read only until it
+/// acknowledges the remote work. The terminal has no input writer.
+/// Outer errors occur before spawn. Inner errors may have lost the receipt.
+pub(crate) async fn terminal_receipt(
+    mut command: Command,
+    mut inspect: impl FnMut(&[u8], bool) -> anyhow::Result<Option<String>>,
+) -> io::Result<anyhow::Result<String>> {
+    command.kill_on_drop(true);
+    let (mut child, _, mut reader, _, _) = spawn(
+        &mut command,
+        true,
+        false,
+        Some(Size {
+            rows: 40,
+            cols: 240,
+        }),
+    )?;
+    // The reusable Command otherwise keeps copies of all three slave FDs.
+    drop(command);
+    let capture = async {
+        let mut bytes = Vec::new();
+        let mut buf = [0; 4096];
+        loop {
+            let n = reader.read(&mut buf).await?;
+            bytes.extend_from_slice(&buf[..n]);
+            anyhow::ensure!(bytes.len() <= 128 * 1024, "Launch output exceeded limit");
+            if let Some(id) = inspect(&bytes, n == 0)? {
+                return Ok(id);
+            }
+            anyhow::ensure!(n > 0, "Claude Code closed without a cloud session receipt");
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(90), capture).await;
+    // The remote session outlives its launcher. Never leave the local UI
+    // or its process group waiting for input on success, failure, or timeout.
+    if let Some(pid) = child.id() {
+        kill_group(pid as i32);
+    }
+    drop(reader);
+    let _ = child.wait().await;
+    Ok(result.unwrap_or_else(|_| {
+        Err(anyhow::anyhow!(
+            "Timed out waiting for a cloud session receipt"
+        ))
+    }))
+}
+
+/// The only input this private terminal can send is a fixed local slash
+/// command. The caller creates a private, empty parent of the checkout.
+pub(crate) async fn terminal_export(
+    mut command: Command,
+    output: &Path,
+    ready: impl Fn(&[u8], Option<&str>) -> anyhow::Result<bool>,
+    imported: impl Future<Output = ()> + Send,
+) -> anyhow::Result<()> {
+    command.kill_on_drop(true);
+    let (mut child, _, mut reader, _, pty) = spawn(
+        &mut command,
+        true,
+        true,
+        Some(Size {
+            rows: 80,
+            cols: 160,
+        }),
+    )?;
+    drop(command);
+    let pty = pty.unwrap();
+    // An outer reader deadline may cancel the future during native import.
+    // kill_on_drop only covers the session leader.
+    struct Group(Option<i32>);
+    impl Drop for Group {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                kill_group(pid);
+            }
+        }
+    }
+    let mut group = Group(child.id().map(|pid| pid as i32));
+    let export = async {
+        let mut data = Vec::new();
+        let mut buf = [0; 8192];
+        let mut typed = false;
+        let mut submitted = false;
+        let mut exported = false;
+        tokio::pin!(imported);
+        let pause = Duration::from_millis(300);
+        let mut check = tokio::time::Instant::now() + pause;
+        loop {
+            let eof = tokio::select! {
+                _ = &mut imported, if exported => return Ok(()),
+                n = reader.read(&mut buf) => {
+                    let n = n?;
+                    if n > 0 {
+                        if !submitted {
+                            data.extend_from_slice(&buf[..n]);
+                            // Keep the launch preamble and current editor, even
+                            // when Claude paints a multi-megabyte conversation.
+                            if data.len() > 512 * 1024 {
+                                data.drain(4096..data.len() - 256 * 1024);
+                                data[4095] = b'\n';
+                            }
+                            if !typed {
+                                check = tokio::time::Instant::now() + pause;
+                            }
+                        }
+                        continue;
+                    }
+                    true
+                }
+                _ = tokio::time::sleep_until(check) => false,
+            };
+            if submitted {
+                exported |= tokio::fs::symlink_metadata(output)
+                    .await
+                    .is_ok_and(|m| m.is_file() && m.len() > 0);
+            } else if !eof {
+                // Drain and inspect any change of screen between typing the
+                // fixed command and pressing Enter. Never answer a dialog.
+                const EXPORT: &str = "/export ../reply.txt";
+                let editor = ready(&data, typed.then_some(EXPORT))?;
+                if typed {
+                    anyhow::ensure!(editor, "Claude editor changed during export");
+                    write_pty(&pty, b"\r").await?;
+                    submitted = true;
+                    data.clear();
+                } else if editor {
+                    write_pty(&pty, EXPORT.as_bytes()).await?;
+                    typed = true;
+                }
+            }
+            anyhow::ensure!(!eof, "Claude Code closed before export");
+            check = tokio::time::Instant::now() + pause;
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(35), export).await;
+    if let Some(pid) = child.id() {
+        // Give the renderer a chance to clear its startup marker. A hard
+        // kill can otherwise force the user's next terminal into classic mode.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGTERM);
+        }
+        // macOS can block the exiting session leader while the master
+        // still has unread terminal output. Release both owners before wait.
+        drop(reader);
+        drop(pty);
+        match tokio::time::timeout(Duration::from_millis(800), child.wait()).await {
+            Ok(status) => {
+                status?;
+            }
+            Err(_) => {
+                kill_group(pid as i32);
+                tokio::time::timeout(Duration::from_secs(2), child.wait()).await??;
+            }
+        }
+    }
+    group.0 = None;
+    result.map_err(|_| anyhow::anyhow!("Timed out waiting for Claude export"))?
 }
 
 fn window_size(size: Size) -> io::Result<libc::winsize> {

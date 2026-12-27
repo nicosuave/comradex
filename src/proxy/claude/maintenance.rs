@@ -193,6 +193,14 @@ impl App {
                 let delay = usage_throttle_delay(retry, previous);
                 backoff.insert(account.into(), (now.saturating_add(delay), delay));
             }
+            // Checked here too, so an idle relay notices before the next request does.
+            if let Some(code) =
+                crate::claude::refusal::account_refusal(status, &headers, &bytes).await
+            {
+                self.router
+                    .subscription_usage_refused(account, code, &credential.owner())
+                    .await;
+            }
             ensure!(
                 status.is_success(),
                 "Claude usage request rejected (HTTP {})",
@@ -205,6 +213,9 @@ impl App {
                 .await;
             self.router
                 .observe_claude_usage_for_owner(account, snapshot.clone(), &credential.owner())
+                .await;
+            self.router
+                .subscription_usage_readable(account, &credential.owner())
                 .await;
             self.router.proactive_auth_ready(account).await;
             // The shared usage loop reruns within a minute whenever another account fails.

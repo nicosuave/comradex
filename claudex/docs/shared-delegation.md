@@ -16,7 +16,7 @@ Codex, Claude, and ACP models.
 | Tool | Arguments | Behavior |
 | --- | --- | --- |
 | `list_capabilities` | Optional `harness`, `query` | Lists available harnesses, advertised models, reasoning efforts, supported narrowing modes, caller ceiling, and available agent slots. |
-| `spawn_agent` | `harness`, `model`, `message`; optional `name`, `effort`, `sandbox`, `approval_policy`, `isolation`, `idempotency_key` | Starts a native child session and returns its `agent_id` (plus `worktree_path` when isolated). Deduplicates retries when `idempotency_key` matches an existing or in-flight spawn for the same parent. |
+| `spawn_agent` | `harness`, `model`, `message`; optional `execution`, `repo`, `name`, `effort`, `sandbox`, `approval_policy`, `isolation`, `idempotency_key` | Starts a local or configured hosted child session and returns its `agent_id` (plus `worktree_path` when isolated). Deduplicates retries when `idempotency_key` matches an existing or in-flight spawn for the same parent. |
 | `list_agents` | None | Returns this task tree's delegated agents, statuses, pending approval/input requests, worktree paths, and final reports. |
 | `read_agent` | `agent_id`; optional `after`, `limit` | Returns what the child has done so far, also while it runs: messages, commands with output, file changes and tool calls. Defaults to the latest 20 entries; `after: 0` pages from the start and `next_after` continues. |
 | `send_message` | `agent_id`, `message` | Steers an active turn; queues input for an idle child's next follow-up. |
@@ -97,8 +97,17 @@ notification to collect the reports.
 - If the parent ends its turn while children are still running, the router
   automatically wakes the parent with a compact pointer turn when a child
   completes, errors, or blocks on an approval/input request.
-- Multiple updates arriving while the parent is active coalesce into a single
-  wake turn when the parent becomes idle.
+- Completion reports arriving while the parent is active coalesce into one
+  wake turn when the parent becomes idle. A blocking question or approval
+  goes immediately to the active turn. If that turn has ended or cannot
+  accept input, the router queues the notification for the next idle turn.
+  The user still decides the original request.
+- Uncollected reports from persistent children survive a restart. Resuming
+  the parent restores those notifications, even if the previous window is
+  still closing. Acknowledged notifications stay delivered. If the connection
+  breaks before acknowledgment, a notification may repeat. The router never
+  repeats the child's task to deliver its report. Requests from a closed
+  connection expire, and ephemeral chats keep notifications in memory only.
 - If a blocked approval/input request is resolved by the user before the queued
   wake fires, the router cancels the stale wake.
 - If the parent already collected a child's report, no duplicate completion
@@ -124,7 +133,11 @@ them to the desktop without approving them or changing reviewer mode. Claude
 children retain the facade's native permission modes, OS sandbox, scoped file
 hooks and fail-closed callbacks. Codex children retain genuine Codex enforcement.
 
-Only local execution environments are supported. Custom permission profiles,
+Execution defaults to local. [Cloud delegation](../../docs/cloud-history.md#delegating-hosted-work)
+is available to configured Desktop and Remote Control parents through
+`execution: "cloud"` for Codex or Claude. Cloud workers use the provider's
+checkout and permissions. They cannot inherit a local worktree or narrower
+sandbox. For local delegation, custom permission profiles,
 external sandboxes and permission settings that the target cannot reproduce are
 rejected. In particular, Claude currently cannot reproduce read-only profiles,
 granular approval policies or temporary-directory exclusions. Unknown effective

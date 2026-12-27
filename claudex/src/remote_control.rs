@@ -2790,7 +2790,7 @@ fn http_to_ws_base(http_url: &str) -> Result<String> {
     }
 }
 
-fn build_public_tls_config() -> Result<rustls::ClientConfig> {
+pub(crate) fn build_public_tls_config() -> Result<rustls::ClientConfig> {
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()

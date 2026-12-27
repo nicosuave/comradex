@@ -3,7 +3,7 @@ members = ["claudex"]
 resolver = "3"
 
 [workspace.package]
-version = "0.22.2"
+version = "0.23.0"
 
 [workspace.dependencies]
 rustls = { version = "=0.23.36", default-features = false, features = ["aws_lc_rs", "std"] }
@@ -44,7 +44,7 @@ desktop-test-backends = ["dep:jsonschema", "dep:uuid"]
 
 [dependencies]
 anyhow = "1"
-async-compression = { version = "0.4", features = ["tokio", "zstd"] }
+async-compression = { version = "0.4", features = ["brotli", "gzip", "tokio", "zstd"] }
 aws-lc-rs = "=1.16.2"
 base64 = "0.22"
 blake3 = "1"

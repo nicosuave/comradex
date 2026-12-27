@@ -1,0 +1,12 @@
+{
+  "name": "comradex-remote-agents",
+  "displayName": "Comradex Remote Agents",
+  "version": "0.1.0",
+  "description": "Run Codex, Claude, and ACP agents through a remote Comradex MCP server.",
+  "repository": "https://github.com/nicosuave/comradex",
+  "suggestedPrompts": [
+    "List available Comradex agent harnesses and models",
+    "Have a Codex agent review the pending changes in a project",
+    "Check running Comradex agents and inspect their progress"
+  ]
+}

@@ -41,6 +41,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum CommandName {
+    /// Start, message or read provider-hosted coding sessions. Prompts come from stdin.
+    #[cfg(unix)]
+    Cloud {
+        #[command(subcommand)]
+        command: claude_codex_server::router::CloudCommand,
+    },
     Init,
     Check,
     Serve,
@@ -428,6 +434,10 @@ async fn legacy_desktop_management(
 async fn relay_main() -> Result<()> {
     let cli = Cli::parse();
     #[cfg(unix)]
+    if let CommandName::Cloud { command } = cli.command {
+        return command.run().await;
+    }
+    #[cfg(unix)]
     let stdout_is_protocol = matches!(cli.command, CommandName::AgentsMcp { .. });
     #[cfg(not(unix))]
     let stdout_is_protocol = false;
@@ -465,6 +475,8 @@ async fn relay_main() -> Result<()> {
         }
     };
     match cli.command {
+        #[cfg(unix)]
+        CommandName::Cloud { .. } => unreachable!(),
         CommandName::Init => init(&config_path),
         CommandName::Check => {
             let c = load_config(&config_path)?;
@@ -1598,6 +1610,7 @@ fn account_availability(status: &comradex::routing::AccountRoutingStatus) -> Str
         "login_in_progress" => "login in progress",
         "needs_login" => "sign-in required",
         "access_token_rejected" => "access token rejected",
+        "subscription_blocked" => "subscription refused by Claude, check plan and billing",
         reason => reason,
     };
     let retry = status.retry_at_unix.and_then(|deadline| {
@@ -1770,6 +1783,7 @@ fn account_state(
         Some("needs_login") => "sign-in required",
         Some("login_in_progress") => "login in progress",
         Some("access_token_rejected") => "access token rejected",
+        Some("subscription_blocked") => "signed in, subscription refused",
         _ if status.reauth_required => "signed in, renewal needs sign-in",
         _ => return account_file_state(account),
     };
@@ -2969,6 +2983,11 @@ mod tests {
                 "access token rejected",
             ),
             (Some("needs_login"), true, "sign-in required"),
+            (
+                Some("subscription_blocked"),
+                false,
+                "signed in, subscription refused",
+            ),
             (None, true, renewal),
         ] {
             let status = comradex::routing::AccountRoutingStatus {

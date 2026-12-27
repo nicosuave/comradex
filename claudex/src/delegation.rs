@@ -103,6 +103,8 @@ pub fn task_catalog() -> Vec<Value> {
             json!({
                 "harness":{"type":"string","enum":["codex","claude","acp"]},
                 "model":target,
+                "execution":{"type":"string","enum":["local","cloud"],"description":"Default local. Use cloud only for explicitly requested hosted work with a configured target. No local edits are uploaded."},
+                "repo":{"type":"string","minLength":1,"maxLength":256,"description":"For Codex cloud, verify the configured owner/repo target."},
                 "message":text,
                 "name":{"type":"string","minLength":1,"maxLength":120},
                 "effort":{"type":"string","enum":["low","medium","high","xhigh","max","ultra","persistent"],
@@ -141,7 +143,8 @@ pub fn task_catalog() -> Vec<Value> {
         tool(
             "followup_task",
             "Start a new task in an idle delegated agent's existing native session. If it is running, steer its current task. Preserves its harness, model, worktree, and permissions.",
-            json!({"agent_id":target,"message":text}),
+            json!({"agent_id":target,"message":text,
+                "drain_queue":{"type":"boolean","description":"Only for an oversized idle cloud queue. Submit one fitting prefix followed by message. An oversized entry may be split. Check queued_remaining before continuing."}}),
             &["agent_id", "message"],
         ),
         tool(
@@ -260,12 +263,32 @@ pub fn previous_dynamic_specs() -> Vec<Value> {
         "description":"Use an effort advertised by the selected model. Persistent is available on supported Codex models for long-running tasks."});
     let without_persistent =
         json!({"type":"string","enum":["low","medium","high","xhigh","max","ultra"]});
-    let v02018: Vec<Value> = task_catalog()
+    let previous = |mut tools: Vec<Value>, cloud: bool| {
+        for tool in &mut tools {
+            if tool["name"] == "followup_task" {
+                tool["inputSchema"]["properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("drain_queue");
+            }
+            if !cloud && tool["name"] == "spawn_agent" {
+                let props = tool["inputSchema"]["properties"].as_object_mut().unwrap();
+                props.remove("execution");
+                props.remove("repo");
+            }
+        }
+        tools
+    };
+    let v02018: Vec<Value> = previous(task_catalog(), false)
         .into_iter()
         .filter(|tool| tool["name"] != "read_agent")
         .collect();
     let mut specs = Vec::new();
     for ns in [NAMESPACE, LEGACY_NAMESPACE] {
+        specs.push(dynamic_spec_from(ns, previous(catalog(), true)));
+        specs.push(dynamic_spec_from(ns, previous(task_catalog(), true)));
+        specs.push(dynamic_spec_from(ns, previous(catalog(), false)));
+        specs.push(dynamic_spec_from(ns, previous(task_catalog(), false)));
         specs.push(dynamic_spec_from(ns, task_catalog()));
         specs.push(dynamic_spec_from(ns, v02018.clone()));
         specs.push(dynamic_spec_from(ns, v0209(with_persistent.clone())));
@@ -280,6 +303,21 @@ pub fn validate(name: &str, arguments: &Value) -> Result<()> {
         .into_iter()
         .find(|t| t["name"] == name)
         .context("Unknown delegation tool")?;
+    if name == "spawn_agent" {
+        if arguments["execution"] == "cloud" {
+            if arguments["harness"] == "acp"
+                || arguments["isolation"] == "worktree"
+                || arguments.get("sandbox").is_some()
+                || arguments.get("approval_policy").is_some()
+            {
+                bail!(
+                    "Cloud agents require Codex or Claude with provider-managed settings and no local worktree"
+                );
+            }
+        } else if arguments.get("repo").is_some() {
+            bail!("repo requires cloud execution");
+        }
+    }
     let validator = jsonschema::validator_for(&spec["inputSchema"])?;
     if !validator.is_valid(arguments) {
         bail!("Delegation arguments do not match the tool schema");
@@ -753,8 +791,41 @@ pub fn permissions_within(child: &Value, parent: &Value, worktree_cwd: Option<&P
     }
 }
 
+/// Saved with the turn's report so a restart cannot lose a queued wake.
+/// Older records have no receipt and must not retroactively wake their parents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParentWake {
+    #[default]
+    None,
+    Pending,
+    Delivered,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CloudRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
+    pub session: String,
+    pub target: String,
+    pub generation: String,
+    pub previous_turn: Option<String>,
+    pub prompt_digest: String,
+    // Claude's raw history and condensed CLI logs use different turn IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub report_metadata: Vec<Value>,
+    pub verified_head: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Agent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<CloudRun>,
     pub id: String,
     pub parent: String,
     pub root: String,
@@ -772,6 +843,8 @@ pub struct Agent {
     pub archived: bool,
     #[serde(default = "default_notify_parent")]
     pub notify_parent: bool,
+    #[serde(default)]
+    pub parent_wake: ParentWake,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
     /// True once the initial `spawn_agent` native turn was accepted. Remains
@@ -802,6 +875,9 @@ pub struct Agent {
     /// harness stopped under it. It counts as running meanwhile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_at: Option<u64>,
+    /// Distinguishes completions when work fails before it has a native turn.
+    #[serde(default)]
+    pub start_generation: u64,
     /// Earlier turns of the work that `turn_id` carries on, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier_turns: Vec<String>,
@@ -856,11 +932,13 @@ impl Agent {
 
     /// Forget the turn that ended, before another one begins.
     pub fn clear_turn(&mut self) {
+        self.parent_wake = ParentWake::None;
         self.turn_id = None;
         self.refusals.clear();
         self.started_at = None;
         self.finished_at = None;
         self.stopped_at = None;
+        self.start_generation += 1;
         self.earlier_turns.clear();
     }
 
@@ -962,6 +1040,21 @@ impl Agent {
             "report": self.report,
             "notify_parent": self.wakes_parent(),
         });
+        if let Some(run) = &self.cloud {
+            value["execution"] = json!("cloud");
+            value["session_id"] = json!(run.session);
+            value["target"] = json!(run.target);
+            value["turn_id"] = json!(self.turn_id);
+            if !run.report_metadata.is_empty() {
+                value["report_metadata"] = json!(run.report_metadata);
+            }
+            if let Some(head) = &run.verified_head {
+                value["verified_head"] = json!(head);
+            }
+            if let Some(error) = &run.observation_error {
+                value["observation_error"] = json!(error);
+            }
+        }
         if let Some(key) = &self.idempotency_key {
             value["idempotency_key"] = json!(key);
         }
@@ -1035,6 +1128,7 @@ const RESULTS: &str = "results";
 #[derive(Default)]
 pub struct Registry {
     pub agents: BTreeMap<String, Agent>,
+    pub(crate) events: Option<Arc<crate::agent_host::events::Journal>>,
     directory: Option<PathBuf>,
 }
 
@@ -1045,6 +1139,61 @@ impl Registry {
             None => std::env::temp_dir().join("comradex-worktrees"),
         }
     }
+    // A crash after dispatch but before receipt is indistinguishable from a
+    // dropped acknowledgement. Reserve on disk *before* starting the helper.
+    // Keep these outside the Agent catalog until we know the provider identity.
+    fn cloud_reservation(&self, parent: &str, key: &str) -> Option<PathBuf> {
+        use sha2::{Digest, Sha256};
+        let name = Sha256::digest(serde_json::to_vec(&(parent, key)).unwrap());
+        Some(
+            self.directory
+                .as_ref()?
+                .join(format!("{name:x}.cloud-pending")),
+        )
+    }
+
+    pub fn check_cloud_reservation(&self, parent: &str, key: &str) -> Result<()> {
+        let Some(path) = self.cloud_reservation(parent, key) else {
+            return Ok(());
+        };
+        match fs::read_to_string(path) {
+            Ok(detail) => bail!(
+                "Cloud launch unresolved for this idempotency_key. {detail} Check hosted sessions before retrying. Use a new key only after confirming the task was not started."
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn reserve_cloud(&self, parent: &str, key: &str, detail: &str) -> Result<()> {
+        use std::io::Write;
+        let path = self
+            .cloud_reservation(parent, key)
+            .context("Configure persistent delegation storage before a keyed cloud launch")?;
+        let mut file = fs::File::create_new(&path)
+            .context("Cannot reserve cloud launch. Check hosted sessions before retrying")?;
+        if let Err(e) = file
+            .write_all(detail.as_bytes())
+            .and_then(|_| file.sync_all())
+        {
+            let _ = fs::remove_file(path);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    pub fn resolve_cloud(&self, parent: &str, key: &str, uncertain: Option<&str>) -> Result<()> {
+        let Some(path) = self.cloud_reservation(parent, key) else {
+            return Ok(());
+        };
+        if let Some(detail) = uncertain {
+            Self::write(path.parent().unwrap(), &path, detail.as_bytes())
+        } else {
+            fs::remove_file(path)?;
+            Ok(())
+        }
+    }
+
     pub fn find_by_idempotency(&self, parent: &str, key: &str) -> Option<&Agent> {
         self.agents.values().find(|agent| {
             agent.parent == parent
@@ -1140,24 +1289,38 @@ impl Registry {
         let Some(directory) = &self.directory else {
             return Ok(());
         };
+        let mut finished = None;
         // First, so that no later turn replaces a result that was not kept.
         if agent.serves_external() && !agent.running() {
             let results = directory.join(RESULTS);
-            for turn in agent.turns() {
-                fs::create_dir_all(&results)?;
-                let path = Self::result_path(directory, &agent.id, &turn_mark(turn));
-                let new = !path.exists();
-                Self::write(&results, &path, &serde_json::to_vec(&agent.state())?)?;
-                if new {
-                    Self::prune_results(&results);
-                }
+            fs::create_dir_all(&results)?;
+            let state = serde_json::to_vec(&agent.state())?;
+            // Carried-on work has one completion under its oldest turn. A failed
+            // start uses a separate mark that cannot be a native task's turn.
+            let mut marks = agent.turns().map(|turn| turn_mark(turn));
+            let first = marks
+                .next()
+                .unwrap_or_else(|| format!("start-{}", agent.start_generation));
+            let mut new = false;
+            for mark in std::iter::once(first.clone()).chain(marks) {
+                let path = Self::result_path(directory, &agent.id, &mark);
+                new |= !path.exists();
+                Self::write(&results, &path, &state)?;
+            }
+            if new {
+                finished = Some(first);
+                Self::prune_results(&results);
             }
         }
         Self::write(
             directory,
             &directory.join(agent.filename()),
             &serde_json::to_vec(agent)?,
-        )
+        )?;
+        if let (Some(mark), Some(events)) = (finished, &self.events) {
+            events.finished(agent, &mark);
+        }
+        Ok(())
     }
 
     fn result_path(directory: &Path, agent: &str, mark: &str) -> PathBuf {

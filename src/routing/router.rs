@@ -44,6 +44,7 @@ pub enum SelectionStaleReason {
     NotPoolMember,
     NeedsLogin,
     LoginInProgress,
+    SubscriptionBlocked,
     Quota,
     Avoid,
     EpochChanged,
@@ -59,6 +60,7 @@ impl std::fmt::Display for SelectionStaleReason {
             Self::NotPoolMember => "not_pool_member",
             Self::NeedsLogin => "needs_login",
             Self::LoginInProgress => "login_in_progress",
+            Self::SubscriptionBlocked => "subscription_blocked",
             Self::Quota => "quota",
             Self::Avoid => "temporary_failure",
             Self::EpochChanged => "epoch_changed",
@@ -156,6 +158,10 @@ struct AccountRuntime {
     needs_login: bool,
     needs_login_retry_at: Option<Instant>,
     login_in_progress: bool,
+    /// Set while the provider refuses the account itself, such as for an unpaid plan: when
+    /// requests may ask again. It outlives that deadline, so an account nothing has proven
+    /// usable is not reported as available.
+    subscription_retry_at: Option<Instant>,
     quota_until: Option<Instant>,
     quota_reset_at: Option<DateTime<Utc>>,
     quota_evidence: Option<QuotaEvidence>,
@@ -175,6 +181,9 @@ impl Drop for InferenceTurn {
     }
 }
 
+/// How long after refusing an account the provider is asked again. Paying an invoice restores
+/// the account within minutes and nothing announces it; asking costs one refused request.
+const SUBSCRIPTION_RETRY: Duration = Duration::from_secs(5 * 60);
 /// How long a session counts toward its account's load after its last request.
 const ACTIVE_SESSION: Duration = Duration::from_secs(30 * 60);
 /// New sessions stay on their account for hours, so quota expiring sooner than this cannot
@@ -272,6 +281,10 @@ impl AccountRuntime {
         self.needs_login || self.bearer_unusable
     }
 
+    fn subscription_blocked(&self, now: Instant) -> bool {
+        self.subscription_retry_at.is_some_and(|at| at > now)
+    }
+
     /// Conditions that disqualify an account from *any* work, bound or fresh. This is the
     /// single source of truth for every selector and for `validate_selection`: when a
     /// selector and its validator disagree, the selector hands back a selection its own
@@ -282,6 +295,9 @@ impl AccountRuntime {
         }
         if self.login_in_progress {
             return Some(SelectionStaleReason::LoginInProgress);
+        }
+        if self.subscription_blocked(now) {
+            return Some(SelectionStaleReason::SubscriptionBlocked);
         }
         if self.quota_blocked(now, wall_now) {
             return Some(SelectionStaleReason::Quota);
@@ -457,7 +473,8 @@ impl Router {
                     || runtime.quota_evidence.is_some()
                     || runtime.legacy_usage.is_some()
                     || !runtime.usage_windows.is_empty()
-                    || runtime.reset_credits.is_some())
+                    || runtime.reset_credits.is_some()
+                    || runtime.subscription_retry_at.is_some())
             {
                 self.reconcile_quota_owner(name, runtime);
             }
@@ -501,6 +518,7 @@ impl Router {
             runtime.usage_windows.clear();
             runtime.reset_credits = None;
             runtime.credit_balance = None;
+            runtime.subscription_retry_at = None;
             runtime.quota_failure_generation = runtime.quota_failure_generation.wrapping_add(1);
             runtime.quota_owner = None;
         }
@@ -1254,8 +1272,9 @@ impl Router {
     }
 
     /// Whether waiting a moment will not bring the account back: its included 5-hour or 7-day
-    /// quota is spent, or its sign-in has ended, even while a new one is in progress. Transient
-    /// failures, short authentication retries, and renewing a working sign-in do not count.
+    /// quota is spent, the provider refuses its subscription, or its sign-in has ended, even
+    /// while a new one is in progress. Transient failures, short authentication retries, and
+    /// renewing a working sign-in do not count.
     pub async fn out_of_service(&self, account: &str) -> bool {
         let now = Instant::now();
         let wall_now = Utc::now();
@@ -1263,6 +1282,7 @@ impl Router {
         accounts.get_mut(account).is_some_and(|runtime| {
             reconcile_runtime(runtime, now, wall_now);
             (runtime.needs_login && runtime.needs_login_retry_at.is_none())
+                || runtime.subscription_blocked(now)
                 || runtime.quota_blocked(now, wall_now)
         })
     }
@@ -1339,6 +1359,76 @@ impl Router {
     pub async fn soft_failure(&self, account: &str) {
         if let Some(a) = self.accounts.lock().await.get_mut(account) {
             a.avoid_until = Some(Instant::now() + Duration::from_secs(5));
+        }
+    }
+
+    /// Take an account out of routing because the provider refused to serve a request on its
+    /// subscription. Each refusal restarts the wait before it is asked again.
+    pub(crate) async fn subscription_refused(&self, account: &str, code: &str, owner: &QuotaOwner) {
+        if let Some(runtime) = self.accounts.lock().await.get_mut(account)
+            && self.accepts_quota_owner(account, runtime, owner)
+            && runtime
+                .subscription_retry_at
+                .replace(Instant::now() + SUBSCRIPTION_RETRY)
+                .is_none()
+        {
+            warn!(
+                account,
+                code, "provider refuses this account's subscription; routing around it"
+            );
+        }
+    }
+
+    /// The provider refused to report an account's usage because of its subscription. Polls
+    /// repeat, so this never extends a wait: only a request can prove the account works.
+    pub(crate) async fn subscription_usage_refused(
+        &self,
+        account: &str,
+        code: &str,
+        owner: &QuotaOwner,
+    ) {
+        let known = self
+            .accounts
+            .lock()
+            .await
+            .get(account)
+            .is_some_and(|runtime| runtime.subscription_retry_at.is_some());
+        if !known {
+            self.subscription_refused(account, code, owner).await;
+        }
+    }
+
+    /// Readable usage suggests that a refused account works again, but only a request proves
+    /// it. Let the next one ask without waiting.
+    pub(crate) async fn subscription_usage_readable(&self, account: &str, owner: &QuotaOwner) {
+        if let Some(runtime) = self.accounts.lock().await.get_mut(account)
+            && runtime.subscription_retry_at.is_some()
+            && self.accepts_quota_owner(account, runtime, owner)
+        {
+            runtime.subscription_retry_at = Some(Instant::now());
+        }
+    }
+
+    /// Skip the rest of the wait before a refused account is asked again.
+    #[cfg(test)]
+    pub(crate) async fn end_subscription_wait(&self, account: &str) {
+        let mut accounts = self.accounts.lock().await;
+        if let Some(at) = &mut accounts.get_mut(account).unwrap().subscription_retry_at {
+            *at = Instant::now();
+        }
+    }
+
+    /// Return a refused account to routing once the provider serves it again.
+    pub(crate) async fn subscription_accepted(&self, account: &str, owner: &QuotaOwner) {
+        if let Some(runtime) = self.accounts.lock().await.get_mut(account)
+            && runtime.subscription_retry_at.is_some()
+            && self.accepts_quota_owner(account, runtime, owner)
+        {
+            runtime.subscription_retry_at = None;
+            info!(
+                account,
+                "provider accepts this account's subscription again"
+            );
         }
     }
 
@@ -1463,6 +1553,8 @@ impl Router {
                 runtime.needs_login = false;
                 runtime.needs_login_retry_at = None;
                 runtime.avoid_until = None;
+                // The new sign-in may be to a subscription that works.
+                runtime.subscription_retry_at = None;
             }
         }
     }
@@ -1692,6 +1784,11 @@ fn account_routing_status(
         (Some("needs_login".to_owned()), runtime.needs_login_retry_at)
     } else if runtime.bearer_unusable {
         (Some("access_token_rejected".to_owned()), None)
+    } else if let Some(retry_at) = runtime.subscription_retry_at {
+        (
+            Some("subscription_blocked".to_owned()),
+            Some(retry_at).filter(|at| *at > now),
+        )
     } else if runtime.quota_blocked(now, wall_now) {
         (Some("quota".to_owned()), runtime.quota_until)
     } else if runtime.avoid_until.is_some_and(|until| until > now) {

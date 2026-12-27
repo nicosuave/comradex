@@ -42,6 +42,9 @@ use crate::{
     router::{self, Connection, ExternalCall, NativeEnvironment},
 };
 
+#[path = "agent_events.rs"]
+pub(crate) mod events;
+
 const PROTOCOL: &str = "2026-07-28";
 const TASKS: &str = "io.modelcontextprotocol/tasks";
 const UNSUPPORTED_PROTOCOL: i64 = -32022;
@@ -262,8 +265,14 @@ struct State {
     carrying_on: HashSet<String>,
 }
 
+pub(crate) struct ExternalCalls {
+    pub incoming: mpsc::Receiver<ExternalCall>,
+    pub events: Arc<events::Journal>,
+}
+
 struct Host {
     config: Config,
+    events: Arc<events::Journal>,
     /// Where these agents live, unless in the person's own homes.
     home: Option<AgentHome>,
     services: tokio::sync::Mutex<JoinSet<Result<()>>>,
@@ -398,6 +407,8 @@ fn tools(hello: &Hello) -> Vec<Value> {
                 let properties = tool["inputSchema"]["properties"]
                     .as_object_mut()
                     .expect("tool schemas have properties");
+                properties.remove("execution");
+                properties.remove("repo");
                 properties.remove("notify_parent");
                 properties.remove("idempotency_key");
                 properties.insert(SHOW.into(), json!({"type":"boolean","description":
@@ -903,7 +914,10 @@ impl Host {
                     shared_remote_projects: None,
                     remote_control: None,
                     is_remote_client: false,
-                    external_calls: Some(external_calls),
+                    external_calls: Some(ExternalCalls {
+                        incoming: external_calls,
+                        events: this.events.clone(),
+                    }),
                 },
                 router_read,
                 router_write,
@@ -1726,7 +1740,7 @@ struct Client {
     folders: Mutex<HashMap<String, Vec<PathBuf>>>,
     out: mpsc::Sender<Value>,
     answers: Mutex<HashMap<String, oneshot::Sender<Value>>>,
-    /// Calls that hold until their agent finishes, by request ID.
+    /// Calls and live streams that the client can cancel by request ID.
     calls: Mutex<HashMap<String, CancellationToken>>,
     next: AtomicU64,
     elicits: AtomicBool,
@@ -1780,8 +1794,11 @@ impl Client {
         self.calls().insert(id.to_string(), cancelled.clone());
         tokio::spawn(async move {
             let params = &message["params"];
-            let answer = self.handle(&method, params, &cancelled).await;
+            let answer = self.handle(&method, params, &id, &cancelled).await;
             self.calls().remove(&id.to_string());
+            if method == "events/stream" && cancelled.is_cancelled() {
+                return;
+            }
             let reply = match answer {
                 Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                 Err((code, text)) => {
@@ -1888,6 +1905,7 @@ impl Client {
         self: &Arc<Self>,
         method: &str,
         params: &Value,
+        id: &Value,
         cancelled: &CancellationToken,
     ) -> Answer {
         let mode = self.mode(params);
@@ -1902,10 +1920,21 @@ impl Client {
             return Err((UNSUPPORTED_PROTOCOL, "Unsupported protocol version".into()));
         }
         let mut result = match method {
-            "server/discover" => json!({"supportedVersions":[PROTOCOL],
-                "capabilities":{"tools":{},"extensions":{TASKS:{}}},"serverInfo":info,
-                "_meta":{"io.modelcontextprotocol/serverInfo":info},
-                "ttlMs":0,"cacheScope":"private"}),
+            "server/discover" => {
+                let mut extensions = json!({TASKS:{}});
+                if self.offers_events() {
+                    extensions[events::EXTENSION] = json!({});
+                }
+                json!({"supportedVersions":[PROTOCOL],
+                    "capabilities":{"tools":{},"extensions":extensions},"serverInfo":info,
+                    "_meta":{"io.modelcontextprotocol/serverInfo":info},
+                    "ttlMs":0,"cacheScope":"private"})
+            }
+            "events/list" | "events/stream" | "events/poll"
+                if mode.modern && self.offers_events() =>
+            {
+                self.event_request(method, params, id, cancelled).await?
+            }
             "initialize" => {
                 self.has_roots.store(
                     params["capabilities"]["roots"].is_object(),
@@ -2163,8 +2192,10 @@ pub(crate) async fn serve(
     home: AgentHome,
     shutdown: CancellationToken,
 ) {
+    let events = Arc::new(events::Journal::new(home.root.join("events")));
     let host = |config, home| {
         Arc::new(Host {
+            events: events.clone(),
             config,
             home,
             services: tokio::sync::Mutex::default(),
@@ -2369,26 +2400,34 @@ pub async fn relay(socket: &Path, mut hello: Hello) -> Result<()> {
                     };
                     if let Ok(message) = serde_json::from_str::<Value>(&line)
                         && message["method"].is_string()
-                        && let Some(id) = message.get("id")
                     {
-                        if message["method"] == "initialize" {
-                            handshake = Some(line.clone());
+                        if message["method"] == "notifications/cancelled" {
+                            let cancelled = &message["params"]["requestId"];
+                            waiting.retain(|(_, id, line)| {
+                                id != cancelled || !serde_json::from_str::<Value>(line)
+                                    .is_ok_and(|request| request["method"] == "events/stream")
+                            });
+                        } else if let Some(id) = message.get("id") {
+                            if message["method"] == "initialize" {
+                                handshake = Some(line.clone());
+                            }
+                            waiting.push((id.to_string(), id.clone(), line.clone()));
                         }
-                        waiting.push((id.to_string(), id.clone(), line.clone()));
                     }
                     open = write.write_all(format!("{line}\n").as_bytes()).await.is_ok();
                 }
                 line = output.next_line() => match line {
                     Ok(Some(line)) => {
-                        if let Ok(message) = serde_json::from_str::<Value>(&line)
-                            && message["method"].is_null()
-                            && let Some(id) = message.get("id").map(Value::to_string)
-                        {
-                            waiting.retain(|(waiting, ..)| *waiting != id);
-                            if handshake_id.as_ref() == Some(&id) {
-                                // The client already has its answer to this.
-                                handshake_id = None;
-                                continue;
+                        if let Ok(message) = serde_json::from_str::<Value>(&line) {
+                            if message["method"].is_string() {
+                                events::checkpoint(&mut waiting, &message);
+                            } else if let Some(id) = message.get("id").map(Value::to_string) {
+                                waiting.retain(|(waiting, ..)| *waiting != id);
+                                if handshake_id.as_ref() == Some(&id) {
+                                    // The client already has its answer to this.
+                                    handshake_id = None;
+                                    continue;
+                                }
                             }
                         }
                         stdout.write_all(format!("{line}\n").as_bytes()).await?;

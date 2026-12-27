@@ -42,6 +42,11 @@ agy plugin install plugins/antigravity
 To change access or approvals, add `--max-sandbox` or `--approvals` to `args` in
 the plugin's `mcp_config.json`.
 
+To connect Antigravity to a remote Comradex MCP server instead of the local
+service, install `plugins/antigravity-remote` and set `COMRADEX_MCP_URL` to its
+endpoint (such as `https://agents.example.com/mcp`) on the plugin page before
+enabling it.
+
 ## Use
 
 Ask for the agent you want:
@@ -60,6 +65,29 @@ Comradex declines it. Resume in the terminal to answer it; the desktop app canno
 show it, so Comradex declines it there.
 
 In Antigravity, the call runs in the background and returns the report.
+
+### Optional Claude Code events
+
+Claude Code already delivers task reports. To also hear when **any** agent in
+the session finishes, including a nested agent, enable
+[Claude Code MCP events](https://code.claude.com/docs/en/mcp#subscribe-to-events)
+in a supported local terminal session with Code Mode off.
+
+```sh
+CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1 claude
+```
+
+Ask Claude to subscribe to `agent.finished` from Comradex and approve the
+subscription. In `/tasks`, select the subscription and press `x` to stop it.
+The event contains an agent ID and status. Use `list_agents` for reports.
+Subscribing can wake Claude in addition to its ordinary task notifications.
+
+Comradex supports [MCP Events](https://modelcontextprotocol.org/extensions/events/overview)
+push and poll on the local stdio connection. The relay resumes active streams
+when the daemon restarts. A reconnecting client can replay up to the last 128
+completions from the past week using its cursor. If the cursor expires,
+`truncated` signals a gap and `list_agents` shows current results. Starting
+a subscription without a cursor only delivers future events.
 
 ### Where their chats are
 
@@ -125,7 +153,8 @@ website = "/Users/me/Code/website"
    [below](#share-a-host).
 3. In Claude, add a custom connector with the URL
    `https://agents.example.com/mcp` and no client ID. In ChatGPT, add a custom
-   MCP server with the same URL and OAuth authentication.
+   MCP server with the same URL and OAuth authentication. In Antigravity,
+   install `plugins/antigravity-remote` and set `COMRADEX_MCP_URL` to that URL.
 4. The connector opens an approval page. Enter the owner key.
    Approve only a connection you just started.
 

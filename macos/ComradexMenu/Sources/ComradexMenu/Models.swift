@@ -91,8 +91,12 @@ struct AccountSnapshot: Codable, Equatable, Identifiable, Sendable {
             || authState?.caseInsensitiveCompare("signed_out") == .orderedSame
             || unavailableReason?.caseInsensitiveCompare("needs_login") == .orderedSame
     }
+    /// Claude refuses the account's plan or billing, which signing in again does not fix.
+    var isSubscriptionBlocked: Bool {
+        unavailableReason?.caseInsensitiveCompare("subscription_blocked") == .orderedSame
+    }
     /// The account is signed out or soon will be.
-    var needsAttention: Bool { needsLoginAction || loginEndingAtUnix != nil }
+    var needsSignIn: Bool { needsLoginAction || loginEndingAtUnix != nil }
     var isLoginInProgress: Bool {
         authState?.caseInsensitiveCompare("login_in_progress") == .orderedSame
             || unavailableReason?.caseInsensitiveCompare("login_in_progress") == .orderedSame
