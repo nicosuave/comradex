@@ -448,7 +448,15 @@ impl Desktop {
     async fn delegate(&mut self, parent: &str, model: &str, actions: Value) -> Vec<Value> {
         let request = self.turn(parent, model, &script(actions)).await;
         assert!(request.get("error").is_none(), "{request}");
-        reports(&self.completed(parent).await)
+        let turn_id = request["result"]["turn"]["id"].as_str().unwrap();
+        let completed = self
+            .until(|v| {
+                v["method"] == "turn/completed"
+                    && v["params"]["threadId"] == parent
+                    && v["params"]["turn"]["id"] == turn_id
+            })
+            .await;
+        reports(&completed)
     }
 
     async fn collect(&mut self, parent: &str, model: &str, child: &str) -> Value {
@@ -2462,21 +2470,23 @@ async fn nested_delegation_keeps_one_tree_across_both_harnesses() {
     let nested = script(json!([
         {"tool":"spawn_agent","arguments":{"harness":"codex","model":"gpt-fake","message":"nested task"}}
     ]));
-    desktop.turn(&parent,"gpt-fake",&script(json!([
+    let reports = desktop.delegate(&parent, "gpt-fake", json!([
         {"tool":"spawn_agent","arguments":{"harness":"claude","model":"opus","message":nested}}
-    ]))).await;
-    let completed = desktop.completed(&parent).await;
-    let reports = reports(&completed);
+    ])).await;
     let outer = result(&reports[0])["agent_id"].clone();
-    desktop
-        .completion_wakes(&parent, &[outer.as_str().unwrap()])
-        .await;
+    // A nested completion can wake the same parent again before list_agents
+    // replies. Keep a real wake buffered to exercise that ordering every time.
+    let wake = desktop.completed(&parent).await;
+    desktop.history.push(wake);
     let listed = desktop
         .delegate(
             &parent,
             "gpt-fake",
             json!([{"tool":"list_agents","arguments":{}}]),
         )
+        .await;
+    desktop
+        .completion_wakes(&parent, &[outer.as_str().unwrap()])
         .await;
     assert_eq!(result(&listed[0])["agents"].as_array().unwrap().len(), 2);
     let all = desktop
