@@ -193,7 +193,11 @@ The model cannot answer these questions itself.
 ## Limits
 
 - A session sees only its own agents. Cloud chats share theirs.
-- At most 10 agents run at once in one session, or in one project from cloud chats.
+- By default, up to 10 agents can start or run at once in a session or cloud
+  project. The same limit applies to each harness across the service. Set
+  `max_running_agents` under `[proxy]` in `comradex.toml` to a positive integer
+  to change both limits. Lowering the limit leaves running agents alone.
+  Open connections, inference traffic and provider errors do not reduce the limit.
 - The result of finished work is kept for a week.
 - Restarting or updating Comradex cuts off what running agents are doing. When the
   service is back, each agent carries on with its task by itself, and the task

@@ -15,7 +15,7 @@ Codex, Claude, and ACP models.
 
 | Tool | Arguments | Behavior |
 | --- | --- | --- |
-| `list_capabilities` | Optional `harness`, `query` | Lists available harnesses, advertised models, reasoning efforts, supported narrowing modes, caller ceiling, and live launch-pacing headroom. |
+| `list_capabilities` | Optional `harness`, `query` | Lists available harnesses, advertised models, reasoning efforts, supported narrowing modes, caller ceiling, and available agent slots. |
 | `spawn_agent` | `harness`, `model`, `message`; optional `name`, `effort`, `sandbox`, `approval_policy`, `isolation`, `idempotency_key` | Starts a native child session and returns its `agent_id` (plus `worktree_path` when isolated). Deduplicates retries when `idempotency_key` matches an existing or in-flight spawn for the same parent. |
 | `list_agents` | None | Returns this task tree's delegated agents, statuses, pending approval/input requests, worktree paths, and final reports. |
 | `read_agent` | `agent_id`; optional `after`, `limit` | Returns what the child has done so far, also while it runs: messages, commands with output, file changes and tool calls. Defaults to the latest 20 entries; `after: 0` pages from the start and `next_after` continues. |
@@ -83,7 +83,7 @@ recorded worktree path), writable roots, network policy, temporary-directory
 restrictions, approval policy and reviewer are all verified fail-closed.
 Disabled plugin selections and project placement are inherited too.
 
-## Event-driven wakeups, control lane, and pacing
+## Event-driven wakeups, control lane, and concurrency
 
 Desktop always sends notifications. When the only remaining work depends on a
 child, end the parent turn. The child keeps working. Use `list_agents` after a
@@ -107,10 +107,11 @@ notification to collect the reports.
   (bypassing queued turns and global catalog blocks), stops running descendants,
   and drops queued wakes for that parent.
 
-Delegated launch concurrency adapts to live account-pool health (when hosted in
-the Comradex daemon) and recent rate-limit/overload turn failures (`429`, `529`,
-`overloaded`, `usage_limit`), scaling below the static ceiling of 10 when pools
-are pressured or cooling down.
+Comradex allows up to 10 starting or running agents per task tree and per
+harness across the service by default. Set `max_running_agents` under `[proxy]`
+to change both limits. New tasks and follow-ups use the same slots.
+`list_capabilities` reports how many launches fit within both limits.
+Account health, inference traffic and past errors do not change the slot count.
 
 Codex MCP calls must carry the native `_meta.threadId` matching their bound
 endpoint. Native same-harness children that inherit a parent's endpoint are
@@ -152,8 +153,7 @@ Child turns are started on behalf of the calling turn, so they carry its id as
 root, and are otherwise their own root, as in Codex.
 
 Agent control is scoped to the caller's task tree. Unrelated chats cannot message,
-wait for or interrupt each other's agents through these tools. Maximum depth is
-8; at most 10 delegated agents may be starting or running in one tree.
+wait for or interrupt each other's agents through these tools. Maximum depth is 8.
 
 ## Desktop and lifecycle
 

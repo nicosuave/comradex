@@ -277,6 +277,7 @@ struct WebSocketFrameRoute {
 }
 
 struct DirectTurn {
+    inference: Option<crate::routing::router::InferenceTurn>,
     route: WebSocketFrameRoute,
     request: Message,
     value: serde_json::Value,
@@ -2069,6 +2070,11 @@ impl App {
             let mut request_lease =
                 DirectAccountLease::new_for_selection(self.router.clone(), &selected);
             let (body, upload_progress) = progress_body(replay.body(attempt)?);
+            let inference = if method == Method::POST && is_native_responses(&path) {
+                self.router.start_inference(&account).await
+            } else {
+                None
+            };
             let result = await_upstream_headers(
                 self.send_http(
                     &account,
@@ -2189,6 +2195,7 @@ impl App {
                             response,
                             self.router.clone(),
                             &selected,
+                            None,
                             false,
                             Vec::new(),
                         ));
@@ -2199,6 +2206,7 @@ impl App {
                             response,
                             self.router.clone(),
                             &selected,
+                            None,
                             false,
                             Vec::new(),
                         ));
@@ -2286,6 +2294,7 @@ impl App {
                         response,
                         self.router.clone(),
                         &selected,
+                        if observe { inference } else { None },
                         observe,
                         if observe {
                             deferred_affinity
@@ -3755,6 +3764,11 @@ impl App {
                                 && (analysis.previous_response_id.is_none()
                                     || analysis.full_resend == websocket_protocol::FullResendSafety::Eligible);
                             turns.insert(turn_id, DirectTurn {
+                                inference: if value["generate"] == false {
+                                    None
+                                } else {
+                                    self.router.start_inference(&account).await
+                                },
                                 route,
                                 request: client_message,
                                 value,
@@ -3904,6 +3918,15 @@ impl App {
                             let association = protocol
                                 .observe_upstream_event(&event, anchor_hint.as_deref())
                                 .map_err(|error| anyhow::anyhow!("associate upstream event: {error:?}"))?;
+                            // A completed turn no longer uses inference capacity, even
+                            // if downstream delivery or affinity persistence is blocked.
+                            if association.terminal.is_some() {
+                                for id in &association.turn_ids {
+                                    if let Some(turn) = turns.get_mut(id) {
+                                        turn.inference.take();
+                                    }
+                                }
+                            }
                             if association.event_type.as_deref() == Some("response.created") {
                                 native_candidate = match association.turn_ids.as_slice() {
                                     [id] => turns.get(id).and_then(|turn| native_control::Candidate::new(&event, &turn.value, turn.route.soft_keys.clone())),
@@ -4388,6 +4411,9 @@ impl App {
             turn.lifecycle_deadline = None;
             turn.request = replay_message;
             turn.value = replay_value;
+            if turn.inference.is_some() && turn.route.account_id != replacement_account {
+                turn.inference = self.router.start_inference(&replacement_account).await;
+            }
             turn.route.account_id = replacement_account.clone();
             if let Some(generation) = replacement_generation {
                 turn.route.account_generation = generation;
@@ -5631,6 +5657,7 @@ fn map_http_response_leased<B>(
     response: Response<B>,
     router: Arc<Router>,
     selection: &Selection,
+    inference: Option<crate::routing::router::InferenceTurn>,
     observe_response_ids: bool,
     deferred_affinity: Vec<crate::routing::ThreadKey>,
 ) -> Response<ProxyBody>
@@ -5666,6 +5693,7 @@ where
     Response::from_parts(
         parts,
         BodyExt::boxed(LeasedIncoming {
+            inference,
             quota_owner,
             inner: body.map_err(std::io::Error::other).boxed(),
             capacity_observation,
@@ -5683,6 +5711,7 @@ where
 }
 
 struct LeasedIncoming {
+    inference: Option<crate::routing::router::InferenceTurn>,
     quota_owner: auth::QuotaOwner,
     inner: ProxyBody,
     capacity_observation: CapacityObservation,
@@ -5919,6 +5948,7 @@ impl Body for LeasedIncoming {
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         loop {
             if self.idle.as_mut().poll(cx).is_ready() {
+                self.inference.take();
                 return Poll::Ready(Some(Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "upstream response body idle timeout",
@@ -5941,6 +5971,7 @@ impl Body for LeasedIncoming {
             match Pin::new(&mut self.inner).poll_frame(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Err(error))) => {
+                    self.inference.take();
                     return Poll::Ready(Some(Err(std::io::Error::other(error))));
                 }
                 Poll::Ready(Some(Ok(frame))) => {
@@ -5954,6 +5985,11 @@ impl Body for LeasedIncoming {
                         && let Some(observer) = self.observer.as_mut()
                     {
                         observer.observe(data);
+                        // The bridge may forward a terminal SSE event before
+                        // the HTTP body reaches EOF.
+                        if observer.terminal.is_some() {
+                            self.inference.take();
+                        }
                     }
                     // A Content-Length terminal arrives as the final DATA frame
                     // with `inner.is_end_stream() == true`; hyper's h1 dispatch
@@ -5966,6 +6002,7 @@ impl Body for LeasedIncoming {
                     if !terminal {
                         return Poll::Ready(Some(Ok(frame)));
                     }
+                    self.inference.take();
                     let Some(observer) = self.observer.take() else {
                         return Poll::Ready(Some(Ok(frame)));
                     };
@@ -5978,6 +6015,7 @@ impl Body for LeasedIncoming {
                     return Poll::Ready(Some(Ok(frame)));
                 }
                 Poll::Ready(None) => {
+                    self.inference.take();
                     let Some(observer) = self.observer.take() else {
                         return Poll::Ready(None);
                     };
@@ -7769,6 +7807,7 @@ mod tests {
             upstream_resp,
             router.clone(),
             &selection,
+            None,
             true,
             deferred.clone(),
         );
@@ -7865,6 +7904,7 @@ mod tests {
             upstream_resp,
             router.clone(),
             &selection,
+            None,
             true,
             vec![deferred_key.clone()],
         );
@@ -7983,6 +8023,7 @@ mod tests {
             upstream_resp,
             router.clone(),
             &selection,
+            None,
             true,
             vec![deferred_key.clone()],
         );
@@ -8078,6 +8119,7 @@ mod tests {
             upstream_resp,
             router.clone(),
             &selection,
+            None,
             true,
             vec![deferred_key.clone()],
         );
@@ -9678,6 +9720,7 @@ mod tests {
         let mut turns = HashMap::from([(
             turn_id,
             DirectTurn {
+                inference: app.router.start_inference(&route.account_id).await,
                 route,
                 request: Message::Text(value.to_string().into()),
                 routing_value: value.clone(),
@@ -9844,6 +9887,7 @@ mod tests {
         let mut turns = HashMap::from([(
             turn_id,
             DirectTurn {
+                inference: app.router.start_inference(&route.account_id).await,
                 route,
                 request: Message::Text(value.to_string().into()),
                 routing_value: value.clone(),

@@ -437,6 +437,11 @@ impl App {
                 .await?;
             self.router.begin(&account).await;
             let lease = DirectAccountLease::new_for_selection(self.router.clone(), &selected);
+            let inference = if message {
+                self.router.start_inference(&account).await
+            } else {
+                None
+            };
             let mut response = self
                 .claude_send(
                     &parts.method,
@@ -555,9 +560,21 @@ impl App {
             }
             let (mut parts, incoming) = response.into_parts();
             headers::strip_hop_by_hop(&mut parts.headers);
+            let inference = if parts.status.is_success() {
+                inference
+            } else {
+                None
+            };
             return Ok(Response::from_parts(
                 parts,
-                ClaudeBody::new(incoming, admission, Some(session.clone()), Some(lease)).boxed(),
+                ClaudeBody::new(
+                    incoming,
+                    admission,
+                    Some(session.clone()),
+                    Some(lease),
+                    inference,
+                )
+                .boxed(),
             ));
         }
         if let Some(response) = last_rejection {
@@ -565,7 +582,7 @@ impl App {
             headers::strip_hop_by_hop(&mut parts.headers);
             return Ok(Response::from_parts(
                 parts,
-                ClaudeBody::new(incoming, admission, None, None).boxed(),
+                ClaudeBody::new(incoming, admission, None, None, None).boxed(),
             ));
         }
         if freely_placed || !native.rewritable {
@@ -677,7 +694,7 @@ impl App {
         headers::strip_hop_by_hop(&mut parts.headers);
         Ok(Response::from_parts(
             parts,
-            ClaudeBody::new(incoming, admission, None, Some(lease)).boxed(),
+            ClaudeBody::new(incoming, admission, None, Some(lease), None).boxed(),
         ))
     }
 
@@ -725,7 +742,7 @@ impl App {
         headers::strip_hop_by_hop(&mut parts.headers);
         Ok(Response::from_parts(
             parts,
-            ClaudeBody::new(incoming, admission, None, None).boxed(),
+            ClaudeBody::new(incoming, admission, None, None, None).boxed(),
         ))
     }
 
@@ -791,6 +808,7 @@ struct ClaudeBody {
     _admission: Admission,
     session: Option<Arc<Session>>,
     _lease: Option<DirectAccountLease>,
+    inference: Option<crate::routing::router::InferenceTurn>,
 }
 impl ClaudeBody {
     fn new(
@@ -798,6 +816,7 @@ impl ClaudeBody {
         admission: Admission,
         session: Option<Arc<Session>>,
         lease: Option<DirectAccountLease>,
+        inference: Option<crate::routing::router::InferenceTurn>,
     ) -> Self {
         if let Some(session) = &session {
             session.active.fetch_add(1, Ordering::AcqRel);
@@ -808,6 +827,7 @@ impl ClaudeBody {
             _admission: admission,
             session,
             _lease: lease,
+            inference,
         }
     }
 }
@@ -820,6 +840,11 @@ impl Body for ClaudeBody {
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Ready(frame) => {
+                if self.inner.is_end_stream()
+                    || !matches!(&frame, Some(Ok(data)) if !data.is_trailers())
+                {
+                    self.inference.take();
+                }
                 self.idle
                     .as_mut()
                     .reset(tokio::time::Instant::now() + RESPONSE_BODY_IDLE_TIMEOUT);
@@ -827,6 +852,7 @@ impl Body for ClaudeBody {
             }
             Poll::Pending => {
                 std::task::ready!(self.idle.as_mut().poll(cx));
+                self.inference.take();
                 Poll::Ready(Some(Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "Claude upstream response idle timeout",
@@ -2211,8 +2237,15 @@ kind="claude_inbound"
             inference_accounts(&harness).await,
             ["grace", "grace", "grace", "ada"]
         );
+        let states = harness.app.router.lightweight_account_states().await;
+        assert_eq!(states["grace"].active_inference_turns, 1);
+        assert_eq!(states["ada"].active_inference_turns, 0);
         harness.release_stream.notify_one();
         assert_eq!(first.bytes().await.unwrap(), STREAM);
+        assert_eq!(
+            harness.app.router.lightweight_account_states().await["grace"].active_inference_turns,
+            0
+        );
         harness.close().await;
     }
     #[tokio::test]

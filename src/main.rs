@@ -931,11 +931,13 @@ async fn serve(path: &Path) -> Result<()> {
     let shutdown = CancellationToken::new();
     let mut desktop_tasks = tokio::task::JoinSet::<Result<()>>::new();
     #[cfg(unix)]
-    let (pool_pressure_tx, pool_pressure_rx) = tokio::sync::watch::channel(
-        claude_codex_server::orchestrator::PoolPressureSnapshot::default(),
-    );
-    #[cfg(unix)]
     let proxy = load_config(path)?.proxy;
+    #[cfg(unix)]
+    let (pool_pressure_tx, pool_pressure_rx) =
+        tokio::sync::watch::channel(claude_codex_server::orchestrator::PoolPressureSnapshot {
+            max_running_agents: proxy.max_running_agents,
+            ..Default::default()
+        });
     #[cfg(unix)]
     let remote_sessions = proxy
         .remote_agents
@@ -971,12 +973,7 @@ async fn serve(path: &Path) -> Result<()> {
             pressure_tx,
         )
         .await?
-        {
-            #[cfg(unix)]
-            if let Some(tx) = pressure_tx {
-                let _ = tx.send(claude_codex_server::orchestrator::PoolPressureSnapshot::default());
-            }
-        }
+        {}
         Ok(())
     };
     tokio::pin!(relay);
@@ -1007,7 +1004,10 @@ fn build_pool_pressure(
     config: &comradex::config::Config,
     account_states: &std::collections::BTreeMap<String, comradex::routing::AccountRoutingStatus>,
 ) -> claude_codex_server::orchestrator::PoolPressureSnapshot {
-    let mut pressure = claude_codex_server::orchestrator::PoolPressureSnapshot::default();
+    let mut pressure = claude_codex_server::orchestrator::PoolPressureSnapshot {
+        max_running_agents: config.proxy.max_running_agents,
+        ..Default::default()
+    };
     let fill_bucket = |bucket: &mut claude_codex_server::orchestrator::HarnessPoolHealth,
                        pool_name: &str,
                        want_claude: bool| {
@@ -1044,7 +1044,9 @@ fn build_pool_pressure(
                 {
                     bucket.quota_limited_accounts += 1;
                 }
-                bucket.inflight_requests = bucket.inflight_requests.saturating_add(status.inflight);
+                bucket.inflight_requests = bucket
+                    .inflight_requests
+                    .saturating_add(status.active_inference_turns);
             } else {
                 bucket.available_accounts += 1;
                 bucket.fresh_available_accounts += 1;
@@ -1125,6 +1127,11 @@ async fn serve_once(
     let config_path =
         fs::canonicalize(path).with_context(|| format!("resolve config {}", path.display()))?;
     let config = Arc::new(load_config(path)?);
+    #[cfg(unix)]
+    if let Some(tx) = pool_pressure_tx {
+        // Keep the old ceiling until the new configuration has been validated.
+        tx.send_modify(|snapshot| snapshot.max_running_agents = config.proxy.max_running_agents);
+    }
     let state = state_dir(&config);
     fs::create_dir_all(&state)?;
     let affinity = Arc::new(AffinityStore::load(
@@ -2596,6 +2603,51 @@ mod tests {
 
     use super::*;
     use std::collections::BTreeMap;
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_slots_use_configured_limit_regardless_of_inference_activity() {
+        use claude_codex_server::orchestrator::{PacingHarness, SharedOrchestration};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("relay.toml");
+        init_with_codex_home(&path, None).unwrap();
+        let default_config = fs::read_to_string(&path).unwrap();
+        let shared = SharedOrchestration::new();
+        for (setting, active, limit) in [
+            ("", 0, 10),
+            ("", 6, 10),
+            ("max_running_agents = 24", 30, 24),
+            ("max_running_agents = 2", 6, 2),
+        ] {
+            fs::write(
+                &path,
+                default_config.replace("[proxy]", &format!("[proxy]\n{setting}")),
+            )
+            .unwrap();
+            let config = load_config(&path).unwrap();
+            let states = BTreeMap::from([(
+                "app".into(),
+                comradex::routing::AccountRoutingStatus {
+                    available: true,
+                    inflight: 30,
+                    active_inference_turns: active,
+                    ..Default::default()
+                },
+            )]);
+            let pressure = build_pool_pressure(&config, &states);
+            assert_eq!(pressure.codex.inflight_requests, active);
+            let (available, status) = shared.pacing_status(PacingHarness::Codex, "root", &pressure);
+            assert!(available);
+            assert_eq!(status["remaining"], limit);
+            assert_eq!(status["effective_limit"], limit);
+        }
+        fs::write(
+            &path,
+            default_config.replace("[proxy]", "[proxy]\nmax_running_agents = 0"),
+        )
+        .unwrap();
+        assert!(load_config(&path).is_err());
+    }
 
     #[test]
     fn init_links_existing_login_and_falls_back_when_unavailable() {

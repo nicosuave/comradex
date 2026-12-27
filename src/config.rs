@@ -85,6 +85,9 @@ pub struct ProxyConfig {
     pub upstream: String,
     #[serde(default = "default_switch")]
     pub switch_at: u8,
+    /// Concurrent delegated agents per task tree and per harness across the service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_running_agents: Option<std::num::NonZeroUsize>,
     #[serde(default = "default_inflight")]
     pub max_inflight: usize,
     #[serde(default = "default_upgrades")]
@@ -144,6 +147,7 @@ impl Default for ProxyConfig {
             remote_agents: None,
             upstream: default_upstream(),
             switch_at: default_switch(),
+            max_running_agents: None,
             max_inflight: default_inflight(),
             max_upgrades: default_upgrades(),
             max_bridge_sessions: default_bridge_sessions(),

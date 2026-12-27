@@ -213,9 +213,9 @@ pub(super) struct State {
     /// Coalesced waiters for concurrent duplicate `spawn_agent` calls sharing
     /// `(parent_thread_id, idempotency_key)`.
     idempotent_waiters: HashMap<(String, String), Vec<IdempotentWaiter>>,
-    /// Children currently undergoing an idle `followup_task` resume/start so
-    /// concurrent idle follow-ups serialize cleanly.
-    in_flight_followups: HashSet<String>,
+    /// Previous turn of each child being resumed. Its late completion must
+    /// not free the follow-up's reservation before the new turn ID arrives.
+    in_flight_followups: HashMap<String, Option<String>>,
     early: Vec<EarlyCall>,
     owned: HashSet<String>,
     /// Delegated child IDs for which this router already emitted a decorated
@@ -1611,7 +1611,7 @@ impl Router {
     /// Claim the one follow-up an agent can start at a time. Fails the call and
     /// returns false if it cannot start now.
     fn reserve_followup(&mut self, call: &str, agent: &Agent) -> bool {
-        if !self.agents.in_flight_followups.insert(agent.id.clone()) {
+        if self.agents.in_flight_followups.contains_key(&agent.id) {
             self.finish_agent_call(
                 call,
                 Err(
@@ -1628,18 +1628,18 @@ impl Router {
                 reservation_id: &agent.id,
                 root: &agent.root,
                 harness: agent.harness.into(),
-                max_tree: delegation::MAX_RUNNING,
             },
             &pool,
-            std::time::Instant::now(),
         ) {
             Ok(guard) => guard,
             Err(reason) => {
-                self.agents.in_flight_followups.remove(&agent.id);
                 self.finish_agent_call(call, Err(reason));
                 return false;
             }
         };
+        self.agents
+            .in_flight_followups
+            .insert(agent.id.clone(), agent.turn_id.clone());
         self.agents.pending.get_mut(call).unwrap().phase = CallPhase::Followup {
             child: agent.id.clone(),
             launch_guard: Some(launch_guard),
@@ -1783,10 +1783,8 @@ impl Router {
                                 reservation_id: &call,
                                 root: &root,
                                 harness: harness.into(),
-                                max_tree: delegation::MAX_RUNNING,
                             },
                             &pool,
-                            std::time::Instant::now(),
                         ) {
                             Ok(guard) => {
                                 if let Some(pending) = self.agents.pending.get_mut(&call)
@@ -2082,8 +2080,25 @@ impl Router {
                 call,
                 child,
                 initial_spawn,
-            } => match result {
-                Ok(result) => {
+            } => match result.and_then(|result| {
+                // A native turn/started event can race ahead of the reply. Without
+                // either ID there is no live turn to own a committed reservation.
+                result["turn"]["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        self.agents
+                            .registry
+                            .agents
+                            .get(&child)?
+                            .turn_id
+                            .clone()
+                            .filter(|id| !id.is_empty())
+                    })
+                    .ok_or_else(|| "Native turn/start did not return a turn ID".to_owned())
+            }) {
+                Ok(turn) => {
                     if let Some(agent) = self.agents.registry.agents.get(&child) {
                         self.agents.mailbox.on_child_started(&agent.parent, &child);
                     }
@@ -2091,13 +2106,11 @@ impl Router {
                         if initial_spawn {
                             agent.spawn_accepted = true;
                         }
-                        if let Some(turn) = result["turn"]["id"].as_str() {
-                            agent.begin_turn(turn);
-                            if agent.running() {
-                                agent.status = "running".into();
-                                sync_spawn_item_state(agent);
-                                self.agents.active.insert(child.clone(), turn.into());
-                            }
+                        agent.begin_turn(&turn);
+                        if agent.running() {
+                            agent.status = "running".into();
+                            sync_spawn_item_state(agent);
+                            self.agents.active.insert(child.clone(), turn);
                         }
                     }
                     if let Some(pending) = self.agents.pending.get_mut(&call) {
@@ -2592,7 +2605,7 @@ impl Router {
             .as_str()
             .map(str::to_ascii_lowercase);
         let pool = self.current_pool_pressure();
-        let now = std::time::Instant::now();
+        let root = self.agents.registry.root(&pending.parent);
         let mut by_harness: BTreeMap<PacingHarness, Vec<Value>> = BTreeMap::new();
         for (harness, queried_side, catalog) in collected {
             let acp = self.acp_backend(queried_side);
@@ -2681,7 +2694,10 @@ impl Router {
             let Some(models) = by_harness.remove(&pacing_harness) else {
                 continue;
             };
-            let (available, pacing) = self.agents.shared.pacing_status(pacing_harness, &pool, now);
+            let (available, pacing) = self
+                .agents
+                .shared
+                .pacing_status(pacing_harness, root, &pool);
             harnesses.push(json!({
                 "harness": name,
                 "available": available,
@@ -2830,20 +2846,6 @@ impl Router {
             // so terminal `wait_agent` replies never carry stale pending requests.
             self.agents.mailbox.clear_thread_requests(&snapshot.id);
             let now = std::time::Instant::now();
-            match snapshot.status.as_str() {
-                "completed" => self
-                    .agents
-                    .shared
-                    .record_success(snapshot.harness.into(), now),
-                "errored" => {
-                    if let Some(err) = snapshot.report.as_deref() {
-                        self.agents
-                            .shared
-                            .record_error(snapshot.harness.into(), err, now);
-                    }
-                }
-                _ => {}
-            }
             let waits: Vec<(String, String)> = self
                 .agents
                 .pending
@@ -2972,9 +2974,14 @@ impl Router {
                 }
             }
             Some("turn/completed") => {
+                let turn_id = p["turn"]["id"].as_str();
+                if let Some(Some(previous)) = self.agents.in_flight_followups.get(thread)
+                    && turn_id == Some(previous.as_str())
+                {
+                    return;
+                }
                 self.agents.shutting_down.remove(thread);
                 let cut_off = self.agents.cut_off.remove(thread);
-                let turn_id = p["turn"]["id"].as_str();
                 let turn_status = p["turn"]["status"].as_str().unwrap_or("errored");
                 let active_matches = match (self.agents.active.get(thread), turn_id) {
                     (Some(active_turn), Some(completed_id)) => active_turn == completed_id,
@@ -4051,7 +4058,7 @@ impl Router {
     /// agents over this same connection, so only outside sessions do this.
     fn release_finished_agents(&mut self, now: Instant) {
         let mut busy: HashSet<&str> = self.agents.active.keys().map(String::as_str).collect();
-        busy.extend(self.agents.in_flight_followups.iter().map(String::as_str));
+        busy.extend(self.agents.in_flight_followups.keys().map(String::as_str));
         for call in self.agents.pending.values() {
             busy.extend(call.child.as_deref());
             busy.extend(call.arguments["agent_id"].as_str());
@@ -4804,6 +4811,118 @@ mod tests {
             started_events[0]["params"]["thread"]["source"]["subAgent"]["thread_spawn"]["parent_thread_id"],
             parent
         );
+    }
+
+    #[test]
+    fn inference_pacing_releases_mcp_launch_after_terminal_events_and_failed_starts() {
+        for status in [
+            "completed",
+            "interrupted",
+            "failed",
+            "start_error",
+            "missing_turn",
+            "disconnect",
+        ] {
+            let (client, _client_rx) = mpsc::channel(64);
+            let (codex, mut codex_rx) = mpsc::channel(64);
+            let mut router = Router::new(client, codex, HashMap::new(), Vec::new());
+            let (reply, _replies) = mpsc::channel(8);
+            let cwd = tempfile::tempdir().unwrap();
+            let cwd = cwd.path().to_str().unwrap();
+            let shared = router.agents.shared.clone();
+            let occupied = || {
+                shared
+                    .pacing_status(
+                        PacingHarness::Codex,
+                        "external:session",
+                        &Default::default(),
+                    )
+                    .1["occupied"]
+                    .as_u64()
+                    .unwrap()
+            };
+            router.external_agent_call(ExternalCall {
+                parent: "external:session".into(),
+                snapshot: full_access_snapshot("unused", cwd),
+                name: "spawn_agent".into(),
+                arguments: json!({"harness":"codex","model":"gpt-test","name":"worker","message":"work"}),
+                reply: reply.clone(),
+            });
+            let models = codex_rx.try_recv().unwrap();
+            router.backend_message(
+                Side::Codex,
+                json!({"id":models["id"],"result":{"data":[{"id":"gpt-test"}]}}),
+            );
+            let start = codex_rx.try_recv().unwrap();
+            assert_eq!(start["method"], "thread/start");
+            assert_eq!(occupied(), 1);
+            router.backend_message(
+                Side::Codex,
+                json!({"id":start["id"],"result":full_access_snapshot("child", cwd)}),
+            );
+            let turn = drain_messages(&mut codex_rx)
+                .into_iter()
+                .find(|msg| msg["method"] == "turn/start")
+                .unwrap();
+            if status == "missing_turn" {
+                router.backend_message(Side::Codex, json!({"id":turn["id"],"result":{}}));
+            } else if status == "start_error" {
+                router.backend_message(
+                    Side::Codex,
+                    json!({"id":turn["id"],"error":{"code":-1,"message":"failed"}}),
+                );
+            } else {
+                router.backend_message(
+                    Side::Codex,
+                    json!({"id":turn["id"],"result":{"turn":{"id":"work"}}}),
+                );
+                assert_eq!(occupied(), 1);
+                if status == "disconnect" {
+                    router.agent_backend_failed(Side::Codex);
+                } else {
+                    router.backend_message(Side::Codex, json!({"method":"turn/completed","params":{"threadId":"child","turn":{"id":"work","status":status,"items":[]}}}));
+                }
+            }
+            assert_eq!(occupied(), 0, "{status}");
+            if status == "completed" {
+                router.external_agent_call(ExternalCall {
+                    parent: "external:session".into(),
+                    snapshot: full_access_snapshot("unused", cwd),
+                    name: "followup_task".into(),
+                    arguments: json!({"agent_id":"child","message":"continue"}),
+                    reply,
+                });
+                let resume = drain_messages(&mut codex_rx)
+                    .into_iter()
+                    .find(|msg| msg["method"] == "thread/resume")
+                    .unwrap();
+                assert_eq!(occupied(), 1);
+                router.backend_message(
+                    Side::Codex,
+                    json!({"id":resume["id"],"result":full_access_snapshot("child", cwd)}),
+                );
+                let turn = drain_messages(&mut codex_rx)
+                    .into_iter()
+                    .find(|msg| msg["method"] == "turn/start")
+                    .unwrap();
+                router.backend_message(Side::Codex, json!({
+                    "method":"turn/completed",
+                    "params":{"threadId":"child","turn":{"id":"work","status":"completed","items":[]}}
+                }));
+                assert_eq!(occupied(), 1, "late completion during follow-up start");
+                router.backend_message(
+                    Side::Codex,
+                    json!({"id":turn["id"],"result":{"turn":{"id":"next"}}}),
+                );
+                for (id, remaining) in [("work", 1), ("next", 0)] {
+                    router.backend_message(Side::Codex, json!({
+                        "method":"turn/completed",
+                        "params":{"threadId":"child","turn":{"id":id,"status":"completed","items":[]}}
+                    }));
+                    assert_eq!(occupied(), remaining);
+                }
+            }
+        }
     }
 
     #[test]

@@ -46,7 +46,6 @@ const MAX_CARRIED_ON: usize = 10;
 /// How long the result of a turn is kept after it ends.
 pub const RESULT_RETENTION: Duration = Duration::from_secs(7 * 86_400);
 pub const MAX_DEPTH: u64 = 8;
-pub const MAX_RUNNING: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -91,7 +90,7 @@ pub fn task_catalog() -> Vec<Value> {
     vec![
         tool(
             "list_capabilities",
-            "List available delegation harnesses, advertised models, reasoning efforts, supported narrowing modes, and current launch pacing headroom. Optionally filter by harness or query.",
+            "List available delegation harnesses, advertised models, reasoning efforts, supported narrowing modes, and available agent slots. Optionally filter by harness or query.",
             json!({
                 "harness":{"type":"string","enum":["codex","claude","acp"]},
                 "query":{"type":"string","minLength":1,"maxLength":120}

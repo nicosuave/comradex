@@ -89,8 +89,14 @@ async fn deferred_quota_after_credential_replacement(replacement_workspace: &str
         dispatched.extensions().get::<auth::QuotaOwner>(),
         Some(&old.quota_owner())
     );
-    let response =
-        map_http_response_leased(dispatched, router.clone(), &selection, true, Vec::new());
+    let response = map_http_response_leased(
+        dispatched,
+        router.clone(),
+        &selection,
+        None,
+        true,
+        Vec::new(),
+    );
 
     assert!(router.begin_login("a").await);
     crate::auth::tests::write_managed_auth(&home, &token(replacement_workspace, "new"));

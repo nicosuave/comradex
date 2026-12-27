@@ -1,6 +1,6 @@
 //! Orchestration state: event-driven parent wakeups, blocked-request tracking,
 //! control-lane classification, shared cross-connection launch reservations,
-//! and pool-aware fan-out pacing.
+//! and agent concurrency limits.
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
@@ -18,7 +18,6 @@ use tokio::sync::Notify;
 use crate::delegation::Agent;
 
 pub const MAX_RUNNING_DEFAULT: usize = 10;
-const DEFAULT_PRESSURE_COOLDOWN: Duration = Duration::from_secs(15);
 const WAKE_RETRY_DELAY: Duration = Duration::from_secs(2);
 const WAKE_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_WAKE_ATTEMPTS: u8 = 3;
@@ -61,6 +60,7 @@ pub struct HarnessPoolHealth {
     pub fresh_available_accounts: usize,
     pub backoff_accounts: usize,
     pub quota_limited_accounts: usize,
+    /// Active inference turns, reported for diagnostics only.
     pub inflight_requests: u64,
 }
 
@@ -69,11 +69,18 @@ pub struct HarnessPoolHealth {
 /// listener is actually configured; `total_accounts == 0` means unpooled.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolPressureSnapshot {
+    #[serde(default)]
+    pub max_running_agents: Option<std::num::NonZeroUsize>,
     pub codex: HarnessPoolHealth,
     pub claude: HarnessPoolHealth,
 }
 
 impl PoolPressureSnapshot {
+    pub fn agent_limit(&self) -> usize {
+        self.max_running_agents
+            .map_or(MAX_RUNNING_DEFAULT, std::num::NonZeroUsize::get)
+    }
+
     pub fn for_harness(&self, harness: PacingHarness) -> Option<&HarnessPoolHealth> {
         let health = match harness {
             PacingHarness::Codex => &self.codex,
@@ -188,221 +195,6 @@ pub struct ChildSummary<'a> {
     pub status: &'a str,
     pub turn_id: Option<&'a str>,
     pub notify_parent: bool,
-}
-
-/// Whether a new delegated launch is admitted under current pool + error pressure.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LaunchAdmission {
-    Allow,
-    Deny(String),
-}
-
-#[derive(Clone, Debug)]
-struct HarnessPressure {
-    limit: usize,
-    cooldown_until: Instant,
-    consecutive_successes: usize,
-}
-
-/// Adaptive AIMD launch pacer combining live Comradex pool health and local
-/// rate-limit/overload turn errors.
-#[derive(Clone, Debug)]
-pub struct LaunchPacer {
-    max_running: usize,
-    cooldown: Duration,
-    pressure: BTreeMap<PacingHarness, HarnessPressure>,
-}
-
-impl Default for LaunchPacer {
-    fn default() -> Self {
-        Self::new(MAX_RUNNING_DEFAULT, DEFAULT_PRESSURE_COOLDOWN)
-    }
-}
-
-impl LaunchPacer {
-    pub fn new(max_running: usize, cooldown: Duration) -> Self {
-        Self {
-            max_running: max_running.max(1),
-            cooldown,
-            pressure: BTreeMap::new(),
-        }
-    }
-
-    /// Detect rate-limit, overload, or quota exhaustion errors using explicit
-    /// provider/HTTP error signatures rather than loose prose substrings.
-    pub fn is_pressure_error(message: &str) -> bool {
-        let lower = message.to_ascii_lowercase();
-        lower.contains("http 429")
-            || lower.contains("status 429")
-            || lower.contains("status: 429")
-            || lower.contains("429 too many requests")
-            || lower.contains("too many requests")
-            || lower.contains("http 529")
-            || lower.contains("status 529")
-            || lower.contains("api_error_529")
-            || lower.contains("rate_limit")
-            || lower.contains("rate limit exceeded")
-            || lower.contains("serveroverloaded")
-            || lower.contains("server_is_overloaded")
-            || lower.contains("server is overloaded")
-            || lower.contains("overloaded_error")
-            || lower.contains("usage_limit")
-            || lower.contains("usage limit reached")
-            || lower.contains("quota exceeded")
-            || lower.contains("insufficient capacity")
-            || lower.contains("at capacity")
-    }
-
-    pub fn record_error(&mut self, harness: PacingHarness, message: &str, now: Instant) -> bool {
-        if !Self::is_pressure_error(message) {
-            return false;
-        }
-        let next_limit = match self.pressure.get(&harness) {
-            Some(current) => (current.limit / 2).max(1),
-            None => (self.max_running / 2).max(1),
-        };
-        self.pressure.insert(
-            harness,
-            HarnessPressure {
-                limit: next_limit,
-                cooldown_until: now + self.cooldown,
-                consecutive_successes: 0,
-            },
-        );
-        true
-    }
-
-    pub fn record_success(&mut self, harness: PacingHarness, now: Instant) {
-        let Some(state) = self.pressure.get_mut(&harness) else {
-            return;
-        };
-        if now < state.cooldown_until {
-            return;
-        }
-        state.consecutive_successes += 1;
-        if state.consecutive_successes >= 2 {
-            state.consecutive_successes = 0;
-            state.limit = (state.limit + 1).min(self.max_running);
-            if state.limit >= self.max_running {
-                self.pressure.remove(&harness);
-            }
-        }
-    }
-
-    pub fn effective_limit(
-        &self,
-        harness: PacingHarness,
-        pool: &PoolPressureSnapshot,
-        now: Instant,
-    ) -> usize {
-        let mut limit = self.max_running;
-        if let Some(health) = pool.for_harness(harness) {
-            if health.available_accounts == 0 {
-                // Softly throttle to a single serialized probe slot rather than
-                // hard-denying, so direct-subscription auth or model-pinned
-                // accounts are never falsely blocked by relay pool state.
-                limit = limit.min(1);
-            } else if health.backoff_accounts > 0 || health.quota_limited_accounts > 0 {
-                let effective_fresh = health.fresh_available_accounts;
-                let scaled = (self.max_running * effective_fresh) / health.total_accounts;
-                // Keep at least 1 probe slot when accounts are still available
-                // (even if softly backed off).
-                limit = limit.min(scaled.max(1));
-            }
-            let high_water = (health.available_accounts as u64).saturating_mul(6);
-            if high_water > 0 && health.inflight_requests >= high_water {
-                limit = limit.min(health.available_accounts.max(1));
-            }
-        }
-        if let Some(state) = self.pressure.get(&harness) {
-            limit = limit.min(state.limit);
-            if now < state.cooldown_until {
-                limit = limit.min(1);
-            }
-        }
-        limit
-    }
-
-    pub fn admit(
-        &self,
-        harness: PacingHarness,
-        occupied_for_harness: usize,
-        pool: &PoolPressureSnapshot,
-        now: Instant,
-    ) -> LaunchAdmission {
-        let limit = self.effective_limit(harness, pool, now);
-        if limit == 0 {
-            return LaunchAdmission::Deny(format!(
-                "No available accounts in the {harness:?} pool (all accounts are quota-limited or unavailable)"
-            ));
-        }
-        if occupied_for_harness >= limit {
-            if let Some(state) = self.pressure.get(&harness)
-                && now < state.cooldown_until
-            {
-                let remaining = state
-                    .cooldown_until
-                    .saturating_duration_since(now)
-                    .as_secs()
-                    .max(1);
-                return LaunchAdmission::Deny(format!(
-                    "Delegation for {harness:?} is temporarily paced due to recent rate-limit/overload pressure (limit {limit}, retry in ~{remaining}s)"
-                ));
-            }
-            return LaunchAdmission::Deny(format!(
-                "Delegation concurrency limit ({limit}) reached for {harness:?} under current pool headroom"
-            ));
-        }
-        LaunchAdmission::Allow
-    }
-
-    pub fn status_json(
-        &self,
-        harness: PacingHarness,
-        occupied: usize,
-        pool: &PoolPressureSnapshot,
-        now: Instant,
-    ) -> Value {
-        let limit = self.effective_limit(harness, pool, now);
-        let remaining = limit.saturating_sub(occupied);
-        let phase = if pool
-            .for_harness(harness)
-            .is_some_and(|h| h.available_accounts == 0)
-        {
-            "pool_exhausted"
-        } else if let Some(state) = self.pressure.get(&harness) {
-            if now < state.cooldown_until {
-                "cooling_down"
-            } else {
-                "recovering"
-            }
-        } else if pool
-            .for_harness(harness)
-            .is_some_and(|h| h.backoff_accounts > 0 || h.quota_limited_accounts > 0)
-        {
-            "pool_pressured"
-        } else {
-            "healthy"
-        };
-        let mut status = json!({
-            "phase": phase,
-            "occupied": occupied,
-            "remaining": remaining,
-            "effective_limit": limit,
-            "max_limit": self.max_running,
-        });
-        if let Some(health) = pool.for_harness(harness) {
-            status["pool"] = json!({
-                "total_accounts": health.total_accounts,
-                "available_accounts": health.available_accounts,
-                "fresh_available_accounts": health.fresh_available_accounts,
-                "backoff_accounts": health.backoff_accounts,
-                "quota_limited_accounts": health.quota_limited_accounts,
-                "inflight_requests": health.inflight_requests,
-            });
-        }
-        status
-    }
 }
 
 /// Outcome when another operation already claimed `(parent, idempotency_key)`.
@@ -581,7 +373,18 @@ struct SharedState {
     /// rejected (e.g. cancelled parent or permission mismatch) so held
     /// `thread/started` notifications and queries drop them while async delete runs.
     rejected_agent_threads: VecDeque<String>,
-    pacer: LaunchPacer,
+}
+
+impl SharedState {
+    fn launch_counts(&self, root: &str, harness: PacingHarness) -> (usize, usize) {
+        let mut tree_count = 0;
+        let mut harness_count = 0;
+        for launch in self.launches.values() {
+            tree_count += usize::from(launch.root == root);
+            harness_count += usize::from(launch.harness == harness);
+        }
+        (tree_count, harness_count)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -599,7 +402,6 @@ pub struct LaunchRequest<'a> {
     pub reservation_id: &'a str,
     pub root: &'a str,
     pub harness: PacingHarness,
-    pub max_tree: usize,
 }
 
 impl SharedOrchestration {
@@ -691,7 +493,7 @@ impl SharedOrchestration {
         });
     }
 
-    /// Atomically check both per-tree (`max_tree`) and per-harness paced
+    /// Atomically check both per-tree and per-harness
     /// capacity, returning an exclusive RAII `LaunchGuard` for the slot.
     /// Rejects duplicate reservations for the same `reservation_id` so two
     /// connections can never concurrently own the same child launch.
@@ -699,7 +501,6 @@ impl SharedOrchestration {
         &self,
         req: LaunchRequest<'_>,
         pool: &PoolPressureSnapshot,
-        now: Instant,
     ) -> Result<LaunchGuard, String> {
         let mut state = self.inner.lock().unwrap();
         if state.launches.contains_key(req.reservation_id) {
@@ -707,23 +508,18 @@ impl SharedOrchestration {
                 "A launch or follow-up turn is already in progress for this agent; wait or steer it instead".into(),
             );
         }
-        let tree_count = state
-            .launches
-            .values()
-            .filter(|res| res.root == req.root)
-            .count();
-        if tree_count >= req.max_tree {
-            return Err("Delegation depth or concurrency limit reached".into());
+        let limit = pool.agent_limit();
+        let (tree, harness) = state.launch_counts(req.root, req.harness);
+        if tree >= limit {
+            return Err(format!(
+                "Delegation concurrency limit ({limit}) reached for this task tree"
+            ));
         }
-        let harness_count = state
-            .launches
-            .values()
-            .filter(|res| res.harness == req.harness)
-            .count();
-        if let LaunchAdmission::Deny(reason) =
-            state.pacer.admit(req.harness, harness_count, pool, now)
-        {
-            return Err(reason);
+        if harness >= limit {
+            return Err(format!(
+                "Delegation concurrency limit ({limit}) reached for {:?}",
+                req.harness
+            ));
         }
         state.next_id = state.next_id.saturating_add(1);
         let owner_token = state.next_id;
@@ -857,37 +653,27 @@ impl SharedOrchestration {
         state.deleting_worktrees.remove(worktree_root);
     }
 
-    pub fn record_success(&self, harness: PacingHarness, now: Instant) {
-        self.inner
-            .lock()
-            .unwrap()
-            .pacer
-            .record_success(harness, now);
-    }
-
-    pub fn record_error(&self, harness: PacingHarness, message: &str, now: Instant) -> bool {
-        self.inner
-            .lock()
-            .unwrap()
-            .pacer
-            .record_error(harness, message, now)
-    }
-
     pub fn pacing_status(
         &self,
         harness: PacingHarness,
+        root: &str,
         pool: &PoolPressureSnapshot,
-        now: Instant,
     ) -> (bool, Value) {
-        let state = self.inner.lock().unwrap();
-        let occupied = state
-            .launches
-            .values()
-            .filter(|res| res.harness == harness)
-            .count();
-        let limit = state.pacer.effective_limit(harness, pool, now);
-        let status = state.pacer.status_json(harness, occupied, pool, now);
-        (limit > 0, status)
+        let (tree, occupied) = self.inner.lock().unwrap().launch_counts(root, harness);
+        let limit = pool.agent_limit();
+        let remaining = limit.saturating_sub(occupied.max(tree));
+        let mut status = json!({
+            "phase": if remaining == 0 { "full" } else { "healthy" },
+            "occupied": occupied,
+            "tree_occupied": tree,
+            "remaining": remaining,
+            "effective_limit": limit,
+            "max_limit": limit,
+        });
+        if let Some(health) = pool.for_harness(harness) {
+            status["pool"] = json!(health);
+        }
+        (remaining > 0, status)
     }
 
     /// Begin tracking an in-flight delegated `thread/start` on `harness`.
@@ -2127,61 +1913,48 @@ mod tests {
     }
 
     #[test]
-    fn pacer_scales_with_fresh_availability_and_softly_throttles_exhausted_pool() {
-        let now = Instant::now();
-        let mut pacer = LaunchPacer::new(10, Duration::from_secs(10));
-        // Generic text containing "capacity" must NOT trip pressure cooldown.
-        assert!(!pacer.record_error(
-            PacingHarness::Codex,
-            "Vector capacity exceeded while parsing fixture",
-            now
-        ));
-        assert!(pacer.record_error(PacingHarness::Codex, "HTTP 429 Too Many Requests", now));
-        assert!(LaunchPacer::is_pressure_error("server is overloaded"));
-        assert!(LaunchPacer::is_pressure_error("server_is_overloaded"));
-
-        // 4 accounts: all 4 available for existing sessions, but 2 in capacity backoff => 2 fresh.
-        let pool = PoolPressureSnapshot {
+    fn agent_slots_respect_configured_limits_across_trees_and_harnesses() {
+        let shared = SharedOrchestration::new();
+        let mut pool = PoolPressureSnapshot {
+            max_running_agents: std::num::NonZeroUsize::new(2),
             codex: HarnessPoolHealth {
-                total_accounts: 4,
-                available_accounts: 4,
-                fresh_available_accounts: 2,
-                backoff_accounts: 2,
-                quota_limited_accounts: 0,
-                inflight_requests: 0,
+                total_accounts: 1,
+                quota_limited_accounts: 1,
+                inflight_requests: 30,
+                ..Default::default()
             },
-            claude: HarnessPoolHealth::default(),
+            ..Default::default()
         };
-        let fresh_pacer = LaunchPacer::new(10, Duration::from_secs(10));
-        assert_eq!(
-            fresh_pacer.effective_limit(PacingHarness::Codex, &pool, now),
-            5
-        );
-
-        // Exhausted relay pool throttles smoothly to 1 probe slot instead of hard-denying.
-        let exhausted = PoolPressureSnapshot {
-            codex: HarnessPoolHealth {
-                total_accounts: 2,
-                available_accounts: 0,
-                fresh_available_accounts: 0,
-                backoff_accounts: 0,
-                quota_limited_accounts: 2,
-                inflight_requests: 0,
-            },
-            claude: HarnessPoolHealth::default(),
+        let reserve = |id, root, harness, pool: &PoolPressureSnapshot| {
+            shared.try_reserve_launch(
+                LaunchRequest {
+                    connection_id: shared.next_connection_id(),
+                    reservation_id: id,
+                    root,
+                    harness,
+                },
+                pool,
+            )
         };
-        assert_eq!(
-            fresh_pacer.effective_limit(PacingHarness::Codex, &exhausted, now),
-            1
-        );
-        let status = fresh_pacer.status_json(PacingHarness::Codex, 0, &exhausted, now);
-        assert_eq!(status["phase"], "pool_exhausted");
+        use PacingHarness::{Claude, Codex};
+        let first = reserve("a", "one", Codex, &pool).unwrap();
+        let second = reserve("b", "two", Codex, &pool).unwrap();
+        assert!(reserve("c", "three", Codex, &pool).is_err());
+        assert!(!shared.pacing_status(Codex, "three", &pool).0);
+        let third = reserve("d", "one", Claude, &pool).unwrap();
+        assert!(reserve("e", "one", Claude, &pool).is_err());
+        assert_eq!(shared.pacing_status(Claude, "one", &pool).1["remaining"], 0);
+        drop(first);
+        assert_eq!(shared.pacing_status(Codex, "one", &pool).1["remaining"], 1);
+        pool.max_running_agents = std::num::NonZeroUsize::new(1);
+        assert!(!shared.pacing_status(Codex, "one", &pool).0);
+        drop((second, third));
+        assert!(reserve("f", "one", Codex, &pool).is_ok());
     }
 
     #[test]
     fn shared_orchestration_enforces_exclusive_ownership_committed_idempotency_and_worktree_consumers()
      {
-        let now = Instant::now();
         let shared = SharedOrchestration::new();
         let empty = PoolPressureSnapshot::default();
         let conn_a = shared.next_connection_id();
@@ -2214,10 +1987,8 @@ mod tests {
                     reservation_id: "call-1",
                     root: "p1",
                     harness: PacingHarness::Codex,
-                    max_tree: 2,
                 },
                 &empty,
-                now,
             )
             .unwrap();
         assert!(launch1.rekey("child-1"));
@@ -2229,10 +2000,8 @@ mod tests {
                         reservation_id: "child-1",
                         root: "p1",
                         harness: PacingHarness::Codex,
-                        max_tree: 2,
                     },
                     &empty,
-                    now,
                 )
                 .is_err(),
             "second connection must not acquire a duplicate guard for child-1"
@@ -2246,20 +2015,18 @@ mod tests {
                     reservation_id: "child-2",
                     root: "p1",
                     harness: PacingHarness::Codex,
-                    max_tree: 2,
                 },
                 &empty,
-                now,
             )
             .unwrap();
         launch_b.commit();
 
         // Connection A disconnects: only conn_a's slot is reclaimed; conn_b's remains.
         shared.release_connection_launches(conn_a);
-        let (_, status) = shared.pacing_status(PacingHarness::Codex, &empty, now);
+        let (_, status) = shared.pacing_status(PacingHarness::Codex, "p1", &empty);
         assert_eq!(status["occupied"], 1);
         shared.release_connection_launches(conn_b);
-        let (_, status) = shared.pacing_status(PacingHarness::Codex, &empty, now);
+        let (_, status) = shared.pacing_status(PacingHarness::Codex, "p1", &empty);
         assert_eq!(status["occupied"], 0);
 
         // Cross-connection worktree consumer tracking + exclusive cleanup claim.
