@@ -5922,8 +5922,18 @@ async fn delegation_v0209_catalog_migrates_and_dedicated_acp_discovery_roundtrip
 
     let v0209_spec = claude_codex_server::delegation::previous_dynamic_specs()
         .into_iter()
-        .nth(2)
-        .expect("v0.20.9 catalog spec");
+        .find(|spec| {
+            let tools = spec["tools"].as_array().unwrap();
+            spec["name"] == claude_codex_server::delegation::NAMESPACE
+                && tools.len() == 6
+                && tools.iter().any(|tool| {
+                    tool["name"] == "spawn_agent"
+                        && tool["inputSchema"]["properties"]["effort"]["enum"]
+                            .as_array()
+                            .is_some_and(|efforts| efforts.contains(&json!("persistent")))
+                })
+        })
+        .expect("v0.20.9 six-tool catalog with persistent effort");
     let thread = desktop
         .thread(json!({
             "model": "opus",
@@ -5961,18 +5971,20 @@ async fn delegation_v0209_catalog_migrates_and_dedicated_acp_discovery_roundtrip
     desktop
         .ok("thread/resume", json!({"threadId": thread}))
         .await;
+    let current = claude_codex_server::dynamic_tools::parse(&json!([
+        claude_codex_server::delegation::dynamic_spec()
+    ]))
+    .unwrap();
+    let expected = json!(current);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let updated: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
-        let has_list_caps = updated["settings"]["dynamic_tools"]
-            .as_array()
-            .is_some_and(|tools| tools.iter().any(|t| t["name"] == "list_capabilities"));
-        if has_list_caps {
+        if updated["settings"]["dynamic_tools"] == expected {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "v0.20.9 catalog was not migrated to 7-tool catalog: {updated}"
+            "v0.20.9 catalog was not migrated to the current Desktop catalog: {updated}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
