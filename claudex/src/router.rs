@@ -3508,6 +3508,11 @@ impl Router {
             {
                 self.facade_loaded.insert(thread.to_owned());
             }
+            if forwarded.method == "thread/start"
+                || (forwarded.method == "thread/resume" && forwarded.params["threadId"] == thread)
+            {
+                self.restore_parent_wakes(thread, result["thread"]["status"]["type"] == "active");
+            }
             if side == Side::Codex && forwarded.method == "thread/start" {
                 let effective_full_access = result["sandbox"]["type"] == "dangerFullAccess"
                     && result["activePermissionProfile"].is_null();

@@ -97,8 +97,17 @@ notification to collect the reports.
 - If the parent ends its turn while children are still running, the router
   automatically wakes the parent with a compact pointer turn when a child
   completes, errors, or blocks on an approval/input request.
-- Multiple updates arriving while the parent is active coalesce into a single
-  wake turn when the parent becomes idle.
+- Completion reports arriving while the parent is active coalesce into one
+  wake turn when the parent becomes idle. A blocking question or approval
+  goes immediately to the active turn. If that turn has ended or cannot
+  accept input, the router queues the notification for the next idle turn.
+  The user still decides the original request.
+- Uncollected reports from persistent children survive a restart. Resuming
+  the parent restores those notifications, even if the previous window is
+  still closing. Acknowledged notifications stay delivered. If the connection
+  breaks before acknowledgment, a notification may repeat. The router never
+  repeats the child's task to deliver its report. Requests from a closed
+  connection expire, and ephemeral chats keep notifications in memory only.
 - If a blocked approval/input request is resolved by the user before the queued
   wake fires, the router cancels the stale wake.
 - If the parent already collected a child's report, no duplicate completion
