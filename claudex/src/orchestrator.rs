@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
-use crate::delegation::Agent;
+use crate::delegation::{Agent, ParentWake};
 
 pub const MAX_RUNNING_DEFAULT: usize = 10;
 const DEFAULT_PRESSURE_COOLDOWN: Duration = Duration::from_secs(15);
@@ -787,6 +787,63 @@ impl SharedOrchestration {
         state
             .launches
             .retain(|_, res| res.connection_id != connection_id);
+        self.release_reports(&mut state, connection_id, |_| true);
+    }
+
+    /// Unsubscribing closes only this parent. A submitted turn can still be
+    /// acknowledged, so leave its claims with the submitting connection.
+    pub(crate) fn release_parent_reports(
+        &self,
+        connection_id: u64,
+        parent: &str,
+        submitted: &[(String, Option<String>)],
+    ) {
+        self.release_reports(&mut self.inner.lock().unwrap(), connection_id, |agent| {
+            agent.parent == parent
+                && !submitted
+                    .iter()
+                    .any(|(id, turn)| *id == agent.id && *turn == agent.turn_id)
+        });
+    }
+
+    fn release_reports(
+        &self,
+        state: &mut SharedState,
+        connection_id: u64,
+        release: impl Fn(&Agent) -> bool,
+    ) {
+        let mut released = false;
+        for entry in state.agents.values_mut() {
+            if entry.owner_connection_id == connection_id
+                && entry.agent.parent_wake == ParentWake::Pending
+                && release(&entry.agent)
+            {
+                entry.owner_connection_id = 0;
+                entry.revision = entry.revision.saturating_add(1);
+                released = true;
+            }
+        }
+        if released {
+            self.agents_version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Claim an undelivered report on resume. Only one live Desktop connection
+    /// may replay it, even when several windows open the same parent together.
+    pub(crate) fn claim_report(&self, agent: &Agent, connection_id: u64) -> bool {
+        let mut state = self.inner.lock().unwrap();
+        let Some(entry) = state.agents.get_mut(&agent.id) else {
+            return false;
+        };
+        if (entry.owner_connection_id != 0 && entry.owner_connection_id != connection_id)
+            || entry.agent.parent_wake != ParentWake::Pending
+            || entry.agent.parent != agent.parent
+            || entry.agent.turn_id != agent.turn_id
+        {
+            return false;
+        }
+        entry.owner_connection_id = connection_id;
+        true
     }
 
     /// Register `agent_id` as a live consumer of `worktree_root`.
@@ -1085,6 +1142,9 @@ struct InFlightWake {
 pub struct WakeMailbox {
     next_attempt_id: u64,
     pending_requests: BTreeMap<String, PendingRequest>,
+    /// Blocking requests sent into an active turn. Keep their idle fallback
+    /// queued until the backend acknowledges the steer or the deadline passes.
+    steering: HashMap<String, (String, Instant, u64)>,
     queued_wakes: HashMap<String, QueuedParentWakes>,
     in_flight_wakes: HashMap<String, InFlightWake>,
     /// Terminal reports already delivered to the child's immediate parent,
@@ -1113,6 +1173,7 @@ pub struct WakeMailbox {
 impl WakeMailbox {
     pub fn enter_shutdown(&mut self) {
         self.shutting_down = true;
+        self.steering.clear();
         self.queued_wakes.clear();
         self.in_flight_wakes.clear();
     }
@@ -1179,10 +1240,17 @@ impl WakeMailbox {
             self.delivered_turns
                 .insert((agent_id.to_owned(), turn_id.to_owned()));
         }
+        let keep = |entry: &WakeEntry| {
+            !(entry.agent_id == agent_id
+                && matches!(&entry.kind, WakeKind::Completion { turn_id: id, .. } if id.as_deref() == turn_id))
+        };
+        // Submitted reports are captured separately by the router. Prune
+        // retry state too, including failures that never acquired a turn ID.
+        if let Some(inflight) = self.in_flight_wakes.get_mut(agent_parent) {
+            inflight.entries.retain(keep);
+        }
         if let Some(queued) = self.queued_wakes.get_mut(agent_parent) {
-            queued.entries.retain(|entry| {
-                !(entry.agent_id == agent_id && matches!(entry.kind, WakeKind::Completion { .. }))
-            });
+            queued.entries.retain(keep);
             if queued.entries.is_empty() {
                 self.queued_wakes.remove(agent_parent);
             }
@@ -1224,6 +1292,9 @@ impl WakeMailbox {
         now: Instant,
     ) -> Option<WakeDispatch> {
         let kind = PendingRequestKind::classify(request.method, request.params)?;
+        if self.pending_requests.contains_key(request.request_id) {
+            return None;
+        }
         self.pending_requests.insert(
             request.request_id.to_owned(),
             PendingRequest {
@@ -1270,10 +1341,50 @@ impl WakeMailbox {
         }
     }
 
+    /// Steer only the urgent request, keeping completion reports coalesced.
+    pub fn begin_steer(&mut self, parent: &str, id: &str, now: Instant) -> Option<(u64, String)> {
+        if self.steering.contains_key(id) {
+            return None;
+        }
+        let entry = self.queued_wakes.get(parent)?.entries.iter().find(|entry| {
+            matches!(&entry.kind, WakeKind::BlockedRequest { request_id, .. } if request_id == id)
+        })?;
+        self.next_attempt_id = self.next_attempt_id.saturating_add(1);
+        let attempt = self.next_attempt_id;
+        self.steering
+            .insert(id.into(), (parent.into(), now, attempt));
+        Some((attempt, format_wake_message(std::slice::from_ref(entry))))
+    }
+
+    pub fn finish_steer(&mut self, id: &str, attempt: u64, accepted: bool) {
+        // A reconnected backend may reuse an earlier request ID.
+        if self
+            .steering
+            .get(id)
+            .is_none_or(|(_, _, current)| *current != attempt)
+        {
+            return;
+        }
+        let Some((parent, ..)) = self.steering.remove(id) else {
+            return;
+        };
+        if accepted && let Some(queue) = self.queued_wakes.get_mut(&parent) {
+            queue.entries.retain(|entry| {
+                !matches!(&entry.kind, WakeKind::BlockedRequest { request_id, .. } if request_id == id)
+            });
+            if queue.entries.is_empty() {
+                self.queued_wakes.remove(&parent);
+            }
+        }
+        // The original approval or question is still pending until the
+        // client actually responds. A steer must never resolve it.
+    }
+
     /// Resolve a server request and cancel any pending or resuming blocked wake
     /// for that request ID.
     pub fn on_server_request_resolved(&mut self, request_id: &str) -> bool {
         self.pending_requests.remove(request_id);
+        self.steering.remove(request_id);
         let mut cancelled = false;
         let matches_req = |entry: &WakeEntry| {
             matches!(
@@ -1329,6 +1440,15 @@ impl WakeMailbox {
                 .delivered_turns
                 .contains(&(child.id.to_owned(), turn_id.to_owned()))
         {
+            return None;
+        }
+        if self.in_flight_wakes.get(child.parent).is_some_and(|wake| {
+            wake.entries.iter().any(|entry| {
+                entry.agent_id == child.id
+                    && matches!(&entry.kind, WakeKind::Completion { turn_id, .. }
+                    if turn_id.as_deref() == child.turn_id)
+            })
+        }) {
             return None;
         }
         let key = format!("done:{}:{}", child.parent, child.id);
@@ -1396,6 +1516,7 @@ impl WakeMailbox {
             .entry(parent.to_owned())
             .and_modify(|prev| *prev = (*prev).max(watermark))
             .or_insert(watermark);
+        self.steering.retain(|_, (owner, ..)| owner != parent);
         self.suppressed_parents.insert(parent.to_owned());
         self.queued_wakes.remove(parent);
         self.in_flight_wakes.remove(parent);
@@ -1411,6 +1532,12 @@ impl WakeMailbox {
         }
     }
 
+    pub(crate) fn is_wake_resuming(&self, parent: &str, attempt_id: u64) -> bool {
+        self.in_flight_wakes
+            .get(parent)
+            .is_some_and(|wake| wake.attempt_id == attempt_id && wake.resuming)
+    }
+
     /// Revalidate a wake attempt after `thread/resume` finishes. Ignores late
     /// responses from obsolete attempts without mutating any newer attempt.
     pub fn prepare_resumed_wake(
@@ -1420,12 +1547,10 @@ impl WakeMailbox {
         attempt_id: u64,
         parent_active: bool,
     ) -> Option<String> {
-        let inflight = self.in_flight_wakes.get_mut(parent)?;
-        if inflight.attempt_id != attempt_id || !inflight.resuming {
-            // Late response from a timed-out or superseded attempt; leave the
-            // current attempt untouched.
+        if !self.is_wake_resuming(parent, attempt_id) {
             return None;
         }
+        let inflight = self.in_flight_wakes.get_mut(parent)?;
         if self.shutting_down
             || self.suppressed_parents.contains(parent)
             || inflight.generation != generation
@@ -1442,6 +1567,27 @@ impl WakeMailbox {
         }
         inflight.resuming = false;
         Some(format_wake_message(&inflight.entries))
+    }
+
+    /// Capture precisely the reports in this submission. A turn may finish
+    /// before its start RPC replies, or newer child work may begin meanwhile.
+    pub fn submitted_reports(
+        &self,
+        parent: &str,
+        attempt_id: u64,
+    ) -> Vec<(String, Option<String>)> {
+        self.in_flight_wakes
+            .get(parent)
+            .filter(|wake| wake.attempt_id == attempt_id)
+            .into_iter()
+            .flat_map(|wake| &wake.entries)
+            .filter_map(|entry| match &entry.kind {
+                WakeKind::Completion { turn_id, .. } => {
+                    Some((entry.agent_id.clone(), turn_id.clone()))
+                }
+                WakeKind::BlockedRequest { .. } => None,
+            })
+            .collect()
     }
 
     /// Confirm that the backend accepted a specific wake attempt's `turn/start`.
@@ -1485,9 +1631,25 @@ impl WakeMailbox {
         }
     }
 
+    /// Discard unsent notifications without cancelling the parent generation.
+    /// A submitted turn may still succeed or time out after unsubscribe.
+    pub(crate) fn on_parent_unloaded(&mut self, parent: &str) -> Vec<(String, Option<String>)> {
+        self.steering.retain(|_, (owner, ..)| owner != parent);
+        self.queued_wakes.remove(parent);
+        if let Some(wake) = self.in_flight_wakes.get(parent)
+            && !wake.resuming
+            && wake.accepted_turn_id.is_none()
+        {
+            return self.submitted_reports(parent, wake.attempt_id);
+        }
+        self.in_flight_wakes.remove(parent);
+        Vec::new()
+    }
+
     /// Clean up orchestration state when a thread is deleted.
     pub fn on_thread_removed(&mut self, thread_id: &str) {
         self.clear_thread_requests(thread_id);
+        self.steering.retain(|_, (owner, ..)| owner != thread_id);
         self.queued_wakes.remove(thread_id);
         self.in_flight_wakes.remove(thread_id);
         self.suppressed_parents.remove(thread_id);
@@ -1536,6 +1698,9 @@ impl WakeMailbox {
         if self.shutting_down {
             return Vec::new();
         }
+        self.steering.retain(|_, (_, started, _)| {
+            now.saturating_duration_since(*started) < WAKE_ACCEPT_TIMEOUT
+        });
         let expired: Vec<(String, u64)> = self
             .in_flight_wakes
             .iter()
@@ -1568,11 +1733,15 @@ impl WakeMailbox {
         dispatches
     }
 
+    pub fn has_wakes(&self) -> bool {
+        !self.queued_wakes.is_empty() || !self.in_flight_wakes.is_empty()
+    }
+
     pub fn queued_wake_count(&self, parent: &str) -> usize {
         self.queued_wakes.get(parent).map_or(0, |q| q.entries.len())
     }
 
-    fn is_child_suppressed(&self, parent: &str, child_id: &str) -> bool {
+    pub fn is_child_suppressed(&self, parent: &str, child_id: &str) -> bool {
         if self.suppressed_parents.contains(parent) {
             return true;
         }
@@ -1632,6 +1801,7 @@ impl WakeMailbox {
     fn try_flush_parent(&mut self, parent: &str, now: Instant) -> Option<WakeDispatch> {
         if self.shutting_down
             || self.in_flight_wakes.contains_key(parent)
+            || self.steering.values().any(|(owner, ..)| owner == parent)
             || self.suppressed_parents.contains(parent)
         {
             return None;
@@ -2017,6 +2187,27 @@ mod tests {
     }
 
     #[test]
+    fn failed_wake_does_not_retry_a_collected_report_without_a_turn_id() {
+        let now = Instant::now();
+        let mut mailbox = WakeMailbox::default();
+        let report = || child("c", "p", "Worker", "errored", None);
+        let wake = mailbox
+            .on_child_terminal(report(), false, false, now)
+            .unwrap();
+        mailbox.on_report_delivered("p", "p", "c", None);
+        mailbox.on_wake_failed("p", wake.attempt_id, now);
+        assert!(mailbox.tick(now + WAKE_RETRY_DELAY, |_| false).is_empty());
+
+        // A later launch of the same child can fail before it gets a turn, too.
+        mailbox.on_child_started("p", "c");
+        assert!(
+            mailbox
+                .on_child_terminal(report(), false, false, now)
+                .is_some()
+        );
+    }
+
+    #[test]
     fn blocked_wake_cancelled_during_resume_and_pruned_on_retry() {
         let now = Instant::now();
         let mut mailbox = WakeMailbox::default();
@@ -2061,6 +2252,44 @@ mod tests {
         mailbox.on_server_request_resolved("req-2");
         mailbox.on_wake_failed("p1", d2.attempt_id, now);
         assert_eq!(mailbox.queued_wake_count("p1"), 0);
+    }
+
+    #[test]
+    fn urgent_wake_preserves_completions_and_ignores_old_steer_acknowledgments() {
+        let now = Instant::now();
+        let mut mailbox = WakeMailbox::default();
+        mailbox.on_child_terminal(
+            child("c1", "parent", "Done", "completed", Some("t1")),
+            true,
+            false,
+            now,
+        );
+        let ask = |mailbox: &mut WakeMailbox| {
+            mailbox.on_server_request(
+                ServerRequestInfo {
+                    request_id: "request",
+                    thread_id: "c2",
+                    method: "item/commandExecution/requestApproval",
+                    params: &json!({}),
+                },
+                Some(child("c2", "parent", "Waiting", "running", Some("t2"))),
+                true,
+                false,
+                now,
+            );
+            mailbox.begin_steer("parent", "request", now).unwrap()
+        };
+        let (old, text) = ask(&mut mailbox);
+        assert!(text.contains("Waiting") && !text.contains("Done"));
+        assert!(mailbox.on_server_request_resolved("request"));
+        let (new, _) = ask(&mut mailbox);
+        mailbox.finish_steer("request", old, true);
+        assert!(mailbox.tick(now, |_| false).is_empty());
+        let wake = mailbox.tick(now + WAKE_ACCEPT_TIMEOUT, |_| false);
+        assert_eq!(wake.len(), 1);
+        assert!(wake[0].message.contains("Done") && wake[0].message.contains("Waiting"));
+        mailbox.finish_steer("request", new, true);
+        assert!(mailbox.pending_request_for("c2").is_some());
     }
 
     #[test]

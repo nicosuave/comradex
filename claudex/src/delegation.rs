@@ -754,6 +754,18 @@ pub fn permissions_within(child: &Value, parent: &Value, worktree_cwd: Option<&P
     }
 }
 
+/// Saved with the turn's report so a restart cannot lose a queued wake.
+/// Older records have no receipt and must not retroactively wake their parents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParentWake {
+    #[default]
+    None,
+    Pending,
+    Delivered,
+    Cancelled,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Agent {
     pub id: String,
@@ -773,6 +785,8 @@ pub struct Agent {
     pub archived: bool,
     #[serde(default = "default_notify_parent")]
     pub notify_parent: bool,
+    #[serde(default)]
+    pub parent_wake: ParentWake,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
     /// True once the initial `spawn_agent` native turn was accepted. Remains
@@ -860,6 +874,7 @@ impl Agent {
 
     /// Forget the turn that ended, before another one begins.
     pub fn clear_turn(&mut self) {
+        self.parent_wake = ParentWake::None;
         self.turn_id = None;
         self.refusals.clear();
         self.started_at = None;

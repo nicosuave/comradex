@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     agent_log::{self, AgentLog},
-    delegation::{self, Agent, Bridge, Harness, McpCall, Registry, SpawnOptions},
+    delegation::{self, Agent, Bridge, Harness, McpCall, ParentWake, Registry, SpawnOptions},
     orchestrator::{
         ChildSummary, IdempotencyConflict, IdempotencyGuard, InFlightStartGuard, LaunchGuard,
         LaunchRequest, PacingHarness, ServerRequestInfo, SharedAgentEntry, SharedOrchestration,
@@ -175,6 +175,12 @@ pub(super) enum Step {
     WakeStarted {
         parent: String,
         attempt_id: u64,
+        reports: Vec<(String, Option<String>)>,
+    },
+    WakeSteered {
+        attempt: u64,
+        request_id: String,
+        expected_turn: String,
     },
     Released,
 }
@@ -207,6 +213,12 @@ pub(super) struct State {
     /// refresh the cached transcript without reporting any permissions.
     remote_turns: HashMap<String, String>,
     active: HashMap<String, String>,
+    /// A resume may omit turns. An active thread without a turn ID must not
+    /// receive a new turn or a steer until its lifecycle is known.
+    active_without_turn: HashSet<String>,
+    /// Parents opened by this client or actively delegating here. A route
+    /// learned from history, a broadcast, or recovery is not a subscription.
+    opened_parents: HashSet<String>,
     /// Root turn ids of the `active` turns that reported one.
     roots: HashMap<String, String>,
     pending: HashMap<String, Call>,
@@ -319,6 +331,34 @@ impl State {
                 self.shared.register_cwd_consumer(Path::new(cwd), &agent.id);
             }
         }
+    }
+}
+
+/// Enqueue the whole batch before agent_tick flushes an idle parent.
+fn restore_report(
+    shared: &SharedOrchestration,
+    connection: u64,
+    mailbox: &mut WakeMailbox,
+    agent: &Agent,
+) {
+    if agent.parent_wake == ParentWake::Pending
+        && !agent.running()
+        && !agent.serves_external()
+        && shared.claim_report(agent, connection)
+    {
+        mailbox.on_child_terminal(
+            ChildSummary {
+                id: &agent.id,
+                parent: &agent.parent,
+                name: &agent.name,
+                status: &agent.status,
+                turn_id: agent.turn_id.as_deref(),
+                notify_parent: true,
+            },
+            true,
+            false,
+            std::time::Instant::now(),
+        );
     }
 }
 
@@ -1013,11 +1053,115 @@ impl Router {
         }
     }
 
+    fn save_wake_status(&mut self, id: &str, status: ParentWake) {
+        let Some(agent) = self.agents.registry.agents.get_mut(id) else {
+            return;
+        };
+        if agent.serves_external() || agent.parent_wake == status {
+            return;
+        }
+        agent.parent_wake = status;
+        let snapshot = agent.clone();
+        if let Err(error) = self.agents.registry.save(&snapshot) {
+            note!("Cannot persist delegation notification: {error:#}");
+        }
+        self.publish_agent_update(snapshot, false);
+    }
+
+    fn report_delivered(&mut self, parent: &str, id: &str, turn: Option<&str>) {
+        let Some(agent) = self.agents.registry.agents.get(id) else {
+            return;
+        };
+        if agent.parent != parent || agent.running() || agent.turn_id.as_deref() != turn {
+            return;
+        }
+        self.agents
+            .mailbox
+            .on_report_delivered(parent, parent, id, turn);
+        if agent.parent_wake == ParentWake::Pending {
+            self.save_wake_status(id, ParentWake::Delivered);
+        }
+    }
+
+    fn cancel_child_wakes(&mut self, parent: &str) {
+        let children: Vec<_> = self
+            .agents
+            .registry
+            .agents
+            .values()
+            .filter(|agent| {
+                agent.parent == parent
+                    && !agent.serves_external()
+                    && (agent.running() || agent.parent_wake == ParentWake::Pending)
+            })
+            .map(|agent| agent.id.clone())
+            .collect();
+        for child in children {
+            self.save_wake_status(&child, ParentWake::Cancelled);
+        }
+    }
+
+    /// Rebuild notifications only for the parent this client has actually
+    /// opened. Listing or reading a thread never starts work. Native request
+    /// IDs are connection-scoped, so a dead connection's prompts cannot replay.
+    pub(super) fn restore_parent_wakes(&mut self, parent: &str, active: bool) {
+        if self.serves_external || self.agents.stopping {
+            return;
+        }
+        self.sync_shared_agents();
+        self.agents.opened_parents.insert(parent.into());
+        if active && !self.agents.active.contains_key(parent) {
+            self.agents.active_without_turn.insert(parent.into());
+        } else {
+            self.agents.active_without_turn.remove(parent);
+        }
+        for agent in self.agents.registry.agents.values() {
+            if agent.parent == parent {
+                restore_report(
+                    &self.agents.shared,
+                    self.agents.connection_id,
+                    &mut self.agents.mailbox,
+                    agent,
+                );
+            }
+        }
+    }
+
+    fn release_parent_wakes(&mut self, parent: &str) {
+        let submitted = self.agents.mailbox.on_parent_unloaded(parent);
+        self.agents
+            .shared
+            .release_parent_reports(self.agents.connection_id, parent, &submitted);
+    }
+
+    fn submit_parent_wake(&mut self, side: Side, parent: String, attempt_id: u64, message: &str) {
+        let reports = self.agents.mailbox.submitted_reports(&parent, attempt_id);
+        self.agent_request(
+            side,
+            "turn/start",
+            json!({"threadId":parent,"input":text_input(message)}),
+            Step::WakeStarted {
+                parent,
+                attempt_id,
+                reports,
+            },
+        );
+    }
+
     fn dispatch_wake(&mut self, dispatch: Option<WakeDispatch>) {
         let Some(dispatch) = dispatch else {
             return;
         };
         let now = std::time::Instant::now();
+        // A turn submitted before unsubscribe may time out afterwards.
+        // Return its retry to the window that still has the parent open.
+        if !self.serves_external && !self.agents.opened_parents.contains(&dispatch.parent) {
+            self.agents
+                .mailbox
+                .on_wake_failed(&dispatch.parent, dispatch.attempt_id, now);
+            self.release_parent_wakes(&dispatch.parent);
+            return;
+        }
         let Some(side) = self.threads.get(&dispatch.parent).copied() else {
             self.agents
                 .mailbox
@@ -1050,14 +1194,11 @@ impl Router {
                 },
             );
         } else {
-            self.agent_request(
+            self.submit_parent_wake(
                 side,
-                "turn/start",
-                json!({"threadId": dispatch.parent, "input": text_input(&dispatch.message)}),
-                Step::WakeStarted {
-                    parent: dispatch.parent,
-                    attempt_id: dispatch.attempt_id,
-                },
+                dispatch.parent,
+                dispatch.attempt_id,
+                &dispatch.message,
             );
         }
     }
@@ -1076,12 +1217,16 @@ impl Router {
                 agent.name.clone(),
                 agent.status.clone(),
                 agent.turn_id.clone(),
-                agent.wakes_parent(),
+                agent.wakes_parent()
+                    && agent.parent_wake != ParentWake::Cancelled
+                    && (agent.serves_external()
+                        || self.agents.opened_parents.contains(&agent.parent)),
             )
         });
-        let parent_active = child
-            .as_ref()
-            .is_some_and(|(_, parent, ..)| self.agents.active.contains_key(parent));
+        let parent_active = child.as_ref().is_some_and(|(_, parent, ..)| {
+            self.agents.active.contains_key(parent)
+                || self.agents.active_without_turn.contains(parent)
+        });
         let has_parent_waiter = child
             .as_ref()
             .is_some_and(|(id, parent, ..)| self.has_parent_waiter(id, parent));
@@ -1109,6 +1254,19 @@ impl Router {
             std::time::Instant::now(),
         );
         self.dispatch_wake(dispatch);
+        if !self.serves_external
+            && let Some((_, parent, ..)) = &child
+            && let Some(expected_turn) = self.agents.active.get(parent).cloned()
+            && let Some(side) = self.threads.get(parent).copied()
+            && let Some((attempt, message)) =
+                self.agents
+                    .mailbox
+                    .begin_steer(parent, request_id, std::time::Instant::now())
+        {
+            self.agent_request(side, "turn/steer",
+                json!({"threadId":parent, "expectedTurnId":expected_turn, "input":text_input(&message)}),
+                Step::WakeSteered { attempt, request_id: request_id.into(), expected_turn });
+        }
     }
 
     pub(super) fn agent_server_request_resolved(&mut self, request_id: &str) {
@@ -1116,6 +1274,7 @@ impl Router {
     }
 
     pub(super) fn agent_thread_disconnected(&mut self, thread_id: &str) {
+        self.agents.active_without_turn.remove(thread_id);
         self.agents.active.remove(thread_id);
         self.agents.roots.remove(thread_id);
         self.agents.remote_turns.remove(thread_id);
@@ -1223,6 +1382,14 @@ impl Router {
                 deadline: Instant::now() + EARLY_CALL_GRACE,
             });
             return;
+        }
+        // Nested agents and remote-control callers can delegate without a
+        // client thread/start or thread/resume on this connection.
+        if !self.serves_external
+            && matches!(name.as_str(), "spawn_agent" | "followup_task")
+            && self.threads.contains_key(&parent)
+        {
+            self.agents.opened_parents.insert(parent.clone());
         }
         // Older Codex chats retain their original tool declarations. Refuse
         // polling before creating a pending call or a visible collaboration item.
@@ -1468,12 +1635,7 @@ impl Router {
                 .collect();
             for agent in &matching {
                 if !agent.running() {
-                    self.agents.mailbox.on_report_delivered(
-                        &parent,
-                        &agent.parent,
-                        &agent.id,
-                        agent.turn_id.as_deref(),
-                    );
+                    self.report_delivered(&parent, &agent.id, agent.turn_id.as_deref());
                 }
             }
             let agents: Vec<Value> = matching.iter().map(|a| self.agent_state(a)).collect();
@@ -1490,12 +1652,7 @@ impl Router {
         };
         if name == "wait_agent" {
             if !agent.running() {
-                self.agents.mailbox.on_report_delivered(
-                    &parent,
-                    &agent.parent,
-                    &agent.id,
-                    agent.turn_id.as_deref(),
-                );
+                self.report_delivered(&parent, &agent.id, agent.turn_id.as_deref());
                 self.finish_agent_call(&id, Ok(self.agent_state(&agent)));
             } else if timeout == 0 {
                 self.finish_agent_call(&id, Ok(self.agent_state(&agent)));
@@ -1690,6 +1847,7 @@ impl Router {
                     && !snapshot["approvalPolicy"].is_null()
                     && snapshot["approvalsReviewer"].is_string()
                 {
+                    self.threads.entry(parent.clone()).or_insert(side);
                     self.agents.remote_turns.insert(parent.clone(), turn.into());
                     self.restore_active_turn(side, snapshot);
                     for call in calls {
@@ -2375,24 +2533,31 @@ impl Router {
                 generation,
                 attempt_id,
             } => match result {
-                Ok(_) => {
+                Ok(snapshot) => {
+                    self.sync_shared_agents();
+                    // An older resume may reply after unsubscribe and a new
+                    // client resume. Its activity snapshot is no longer valid.
+                    if !self.agents.mailbox.is_wake_resuming(&parent, attempt_id) {
+                        return;
+                    }
                     if side != Side::Codex {
                         self.facade_loaded.insert(parent.clone());
                     }
                     self.hold_open(side, &parent);
-                    let parent_active = self.agents.active.contains_key(&parent);
+                    if snapshot["thread"]["status"]["type"] == "active"
+                        && !self.agents.active.contains_key(&parent)
+                    {
+                        self.agents.active_without_turn.insert(parent.clone());
+                    }
+                    let parent_active = self.agents.active.contains_key(&parent)
+                        || self.agents.active_without_turn.contains(&parent);
                     if let Some(message) = self.agents.mailbox.prepare_resumed_wake(
                         &parent,
                         generation,
                         attempt_id,
                         parent_active,
                     ) {
-                        self.agent_request(
-                            side,
-                            "turn/start",
-                            json!({"threadId": parent, "input": text_input(&message)}),
-                            Step::WakeStarted { parent, attempt_id },
-                        );
+                        self.submit_parent_wake(side, parent, attempt_id, &message);
                     }
                 }
                 Err(error) => {
@@ -2409,22 +2574,45 @@ impl Router {
                     note!("Could not release an agent's chat: {error}");
                 }
             }
-            Step::WakeStarted { parent, attempt_id } => match result {
-                Ok(result) => {
-                    let turn_id = result["turn"]["id"].as_str().map(str::to_owned);
+            Step::WakeSteered {
+                attempt,
+                request_id,
+                expected_turn,
+            } => {
+                let accepted = result.is_ok_and(|reply| reply["turnId"] == expected_turn);
+                self.agents
+                    .mailbox
+                    .finish_steer(&request_id, attempt, accepted);
+            }
+            Step::WakeStarted {
+                parent,
+                attempt_id,
+                reports,
+            } => {
+                if let Ok(reply) = &result
+                    && let Some(turn_id) = reply["turn"]["id"].as_str().filter(|id| !id.is_empty())
+                {
                     self.agents
                         .mailbox
-                        .on_wake_accepted(&parent, attempt_id, turn_id);
-                }
-                Err(error) => {
-                    note!("Could not start delegation wake turn on parent {parent}: {error}");
+                        .on_wake_accepted(&parent, attempt_id, Some(turn_id.into()));
+                    self.sync_shared_agents();
+                    for (child, turn) in reports {
+                        self.report_delivered(&parent, &child, turn.as_deref());
+                    }
+                } else {
+                    if let Err(error) = result {
+                        note!("Could not start delegation wake turn on parent {parent}: {error}");
+                    }
                     self.agents.mailbox.on_wake_failed(
                         &parent,
                         attempt_id,
                         std::time::Instant::now(),
                     );
                 }
-            },
+                if !self.serves_external && !self.agents.opened_parents.contains(&parent) {
+                    self.release_parent_wakes(&parent);
+                }
+            }
         }
     }
 
@@ -2534,6 +2722,7 @@ impl Router {
             owner_pid: self.owner_pid,
             archived: false,
             notify_parent: spawn.notify_parent,
+            parent_wake: Default::default(),
             idempotency_key: spawn.idempotency_key,
             spawn_accepted: false,
             worktree,
@@ -2764,7 +2953,18 @@ impl Router {
 
     fn publish_agent_update(&mut self, agent: Agent, claim_ownership: bool) {
         let id = agent.id.clone();
-        let owner = claim_ownership.then_some(self.agents.connection_id);
+        // A recovered task can finish in a different window from its parent.
+        // Only assign the report on completion. Metadata updates from a peer
+        // must preserve a claim already held by the delivering window.
+        let owner = claim_ownership.then(|| {
+            if agent.parent_wake == ParentWake::Pending
+                && !self.agents.opened_parents.contains(&agent.parent)
+            {
+                0
+            } else {
+                self.agents.connection_id
+            }
+        });
         if let Some(revision) = self.agents.shared.publish_agent(agent, owner) {
             self.agents.seen_revisions.insert(id, revision);
         }
@@ -2817,13 +3017,23 @@ impl Router {
         agent.note_finished();
         if !agent.running() {
             agent.thread["status"] = json!({"type":"idle"});
+            if !agent.serves_external() && agent.parent_wake == ParentWake::None {
+                agent.parent_wake = if self.agents.mailbox.is_child_suppressed(&agent.parent, id) {
+                    ParentWake::Cancelled
+                } else {
+                    ParentWake::Pending
+                };
+            }
         }
         sync_spawn_item_state(agent);
         let snapshot = agent.clone();
         if let Err(error) = self.agents.registry.save(&snapshot) {
             note!("Cannot persist delegation state: {error:#}");
         }
-        self.publish_agent_update(snapshot.clone(), false);
+        self.publish_agent_update(
+            snapshot.clone(),
+            snapshot.parent_wake == ParentWake::Pending,
+        );
         if !snapshot.running() {
             self.agents.shared.release_launch(&snapshot.id);
             self.agents.in_flight_followups.remove(&snapshot.id);
@@ -2853,7 +3063,8 @@ impl Router {
                 .map(|(call_id, call)| (call_id.clone(), call.parent.clone()))
                 .collect();
             let has_parent_waiter = waits.iter().any(|(_, caller)| caller == &snapshot.parent);
-            let parent_active = self.agents.active.contains_key(&snapshot.parent);
+            let parent_active = self.agents.active.contains_key(&snapshot.parent)
+                || self.agents.active_without_turn.contains(&snapshot.parent);
             let state = self.agent_state(&snapshot);
             for (wait, _) in waits {
                 self.finish_agent_call(&wait, Ok(state.clone()));
@@ -2865,12 +3076,18 @@ impl Router {
                     name: &snapshot.name,
                     status: &snapshot.status,
                     turn_id: snapshot.turn_id.as_deref(),
-                    notify_parent: snapshot.wakes_parent(),
+                    notify_parent: snapshot.wakes_parent()
+                        && (snapshot.serves_external()
+                            || self.agents.opened_parents.contains(&snapshot.parent))
+                        && matches!(snapshot.parent_wake, ParentWake::None | ParentWake::Pending),
                 },
                 parent_active,
                 has_parent_waiter,
                 now,
             );
+            if has_parent_waiter {
+                self.report_delivered(&snapshot.parent, id, snapshot.turn_id.as_deref());
+            }
             self.dispatch_wake(dispatch);
         }
     }
@@ -2931,6 +3148,7 @@ impl Router {
             }
             Some("turn/started") => {
                 if let Some(turn) = p["turn"]["id"].as_str() {
+                    self.agents.active_without_turn.remove(thread);
                     self.agents.mailbox.on_thread_turn_started(thread, turn);
                     if self
                         .agents
@@ -3037,6 +3255,10 @@ impl Router {
                 // Gate parent-turn cleanup and wake flushing on matching active
                 // turn ID so a stale late completion cannot cancel a newer turn.
                 if active_matches {
+                    self.agents.active_without_turn.remove(thread);
+                    if turn_status == "interrupted" && !self.agents.stopping {
+                        self.cancel_child_wakes(thread);
+                    }
                     self.cancel_parent_calls(thread);
                     let dispatch = self.agents.mailbox.on_parent_turn_completed(
                         thread,
@@ -3057,6 +3279,16 @@ impl Router {
                 }
             }
             Some("thread/status/changed") => {
+                // A resume with excludeTurns can be followed by only a status
+                // change. Never let it clear a known, potentially newer turn.
+                if p["status"]["type"] == "idle" {
+                    self.agents.active_without_turn.remove(thread);
+                } else if p["status"]["type"] == "active"
+                    && self.agents.opened_parents.contains(thread)
+                    && !self.agents.active.contains_key(thread)
+                {
+                    self.agents.active_without_turn.insert(thread.into());
+                }
                 if self.agents.owned.contains(thread)
                     && let Some(agent) = self.agents.registry.agents.get_mut(thread)
                 {
@@ -3091,7 +3323,9 @@ impl Router {
         removed: &HashSet<String>,
     ) {
         for id in removed {
-            self.agents.registry.agents.remove(id);
+            if self.agents.registry.agents.remove(id).is_some() {
+                self.agents.mailbox.on_thread_removed(id);
+            }
             self.agents.owned.remove(id);
             self.agents.emitted_spawn_started.remove(id);
             self.agents.seen_revisions.remove(id);
@@ -3105,6 +3339,28 @@ impl Router {
             }
             let seen = self.agents.seen_revisions.get(&id).copied().unwrap_or(0);
             if entry.revision > seen || !self.agents.registry.agents.contains_key(&id) {
+                if let Some(previous) = self.agents.registry.agents.get(&id)
+                    && previous.parent_wake == ParentWake::Pending
+                    && (entry.agent.parent_wake != ParentWake::Pending
+                        || entry.agent.turn_id != previous.turn_id)
+                {
+                    self.agents.mailbox.on_report_delivered(
+                        &previous.parent,
+                        &previous.parent,
+                        &id,
+                        previous.turn_id.as_deref(),
+                    );
+                }
+                if entry.owner_connection_id == 0
+                    && self.agents.opened_parents.contains(&entry.agent.parent)
+                {
+                    restore_report(
+                        &self.agents.shared,
+                        self.agents.connection_id,
+                        &mut self.agents.mailbox,
+                        &entry.agent,
+                    );
+                }
                 if let Some(side) = self.recorded_agent_side(&entry.agent) {
                     self.threads.entry(id.clone()).or_insert(side);
                 }
@@ -3876,6 +4132,7 @@ impl Router {
 
     pub(super) fn interrupt_descendants(&mut self, parent: &str) {
         self.agents.mailbox.on_parent_interrupted(parent);
+        self.cancel_child_wakes(parent);
         // Suppress and advance the generation for EVERY descendant in the
         // subtree (including idle intermediate parents like B in A -> B -> C),
         // so late interrupted completions from grandchildren can never restart
@@ -3890,6 +4147,7 @@ impl Router {
             .collect();
         for (descendant, running) in descendants {
             self.agents.mailbox.on_parent_interrupted(&descendant);
+            self.cancel_child_wakes(&descendant);
             self.cancel_parent_calls(&descendant);
             if running {
                 self.interrupt_agent_native(&descendant);
@@ -4017,13 +4275,27 @@ impl Router {
                 );
             }
         }
-        // Expire unaccepted wakes and flush retryable wakes for idle parents.
+        // A peer can collect a report or close after this client opens a parent.
+        if !self.agents.opened_parents.is_empty() || self.agents.mailbox.has_wakes() {
+            self.sync_shared_agents();
+        }
+        // Do not spend the bounded retries while the facade is disconnected.
+        let facades = &self.facades;
+        let threads = &self.threads;
         let active = &self.agents.active;
+        let unknown_turn = &self.agents.active_without_turn;
         let dispatches = self
             .agents
             .mailbox
             .tick(std::time::Instant::now(), |parent| {
                 active.contains_key(parent)
+                    || unknown_turn.contains(parent)
+                    || threads.get(parent).is_some_and(|side| {
+                        *side != Side::Codex
+                            && facades
+                                .get(side)
+                                .is_none_or(|f| f.sender.is_none() || !f.initialized)
+                    })
             });
         for dispatch in dispatches {
             self.dispatch_wake(Some(dispatch));
@@ -4188,6 +4460,7 @@ impl Router {
 
     pub(super) fn agent_thread_deleted(&mut self, thread: &str) {
         self.sync_shared_agents();
+        self.cancel_child_wakes(thread);
         self.agent_thread_unloaded(thread);
         self.agents.mailbox.on_thread_removed(thread);
         self.agents.shared.release_launch(thread);
@@ -4259,6 +4532,15 @@ impl Router {
     }
 
     pub(super) fn agent_thread_unloaded(&mut self, thread: &str) {
+        if self.agents.opened_parents.remove(thread) {
+            self.release_parent_wakes(thread);
+            // The turn may finish while unsubscribed. On reopen the snapshot
+            // is authoritative, including when it no longer has a turn.
+            self.agents.active.remove(thread);
+            self.agents.roots.remove(thread);
+            self.agents.remote_turns.remove(thread);
+        }
+        self.agents.active_without_turn.remove(thread);
         if self.agents.active.contains_key(thread) {
             return;
         }
@@ -4641,6 +4923,307 @@ mod tests {
         assert!(router.agents.stale_snapshots.contains("parent"));
     }
 
+    fn wake_child(parent: &str, name: &str) -> Agent {
+        serde_json::from_value(json!({
+            "id":uuid::Uuid::new_v4().to_string(), "parent":parent, "root":parent,
+            "harness":"codex", "name":name, "depth":1, "thread":{}, "turn_id":"work",
+            "status":"running", "queued":[], "spawn_parent_turn":"initial",
+            "spawn_item":{}, "owner_pid":std::process::id(), "archived":false
+        }))
+        .unwrap()
+    }
+
+    fn wake_connection(
+        state: &Path,
+        shared: SharedOrchestration,
+    ) -> (Router, mpsc::Receiver<Value>, mpsc::Receiver<Value>) {
+        let (client, client_rx) = mpsc::channel(64);
+        let (codex, codex_rx) = mpsc::channel(64);
+        let mut router = Router::new(client, codex, HashMap::new(), Vec::new());
+        router.agents.shared = shared;
+        router.agents.connection_id = router.agents.shared.next_connection_id();
+        router.agents.registry = Registry::open(state.to_owned()).unwrap();
+        router.agents.sync_registry_into_shared();
+        router.sync_shared_agents();
+        (router, codex_rx, client_rx)
+    }
+
+    fn parent_request(
+        router: &mut Router,
+        rx: &mut mpsc::Receiver<Value>,
+        method: &str,
+        active: bool,
+    ) {
+        let params = if method == "thread/start" {
+            json!({})
+        } else {
+            json!({"threadId":"p"})
+        };
+        router.forward(
+            Side::Codex,
+            json!({"method":method,"id":42,"params":params}),
+        );
+        assert_eq!(rx.try_recv().unwrap()["method"], method);
+        let mut snapshot = full_access_snapshot("p", "/tmp");
+        if method == "thread/unsubscribe" {
+            snapshot = json!({"status":"unsubscribed"});
+        } else if active {
+            snapshot["thread"]["status"]["type"] = json!("active");
+        }
+        router.backend_message(Side::Codex, json!({"id":42,"result":snapshot}));
+        router.agent_tick();
+    }
+
+    #[test]
+    fn desktop_wake_peer_report_reaches_the_window_that_started_the_parent() {
+        let state = tempfile::tempdir().unwrap();
+        let shared = SharedOrchestration::new();
+        let (mut parent, mut rx, _client) = wake_connection(state.path(), shared.clone());
+        let (mut observer, mut other_rx, _other_client) = wake_connection(state.path(), shared);
+        parent_request(&mut parent, &mut rx, "thread/start", false);
+
+        // A lookup and an internal recovery resume give the observer a route
+        // to the parent but must not turn it into a delivery window.
+        parent_request(&mut observer, &mut other_rx, "thread/read", false);
+        observer.internal_request(
+            Side::Codex,
+            "thread/resume",
+            json!({"threadId":"p"}),
+            Continuation::Ignore,
+        );
+        let resume = other_rx.try_recv().unwrap();
+        observer.backend_message(
+            Side::Codex,
+            json!({"id":resume["id"], "result":full_access_snapshot("p", "/tmp")}),
+        );
+        let agent = wake_child("p", "Recovered");
+        let id = agent.id.clone();
+        observer.agents.registry.agents.insert(id.clone(), agent);
+        observer.mark_agent(&id, "completed", Some("ready".into()));
+        observer.agent_tick();
+        assert!(other_rx.try_recv().is_err());
+        parent.agent_tick();
+        let wake = rx.try_recv().unwrap();
+        assert_eq!(wake["method"], "turn/start");
+        assert!(
+            wake["params"]["input"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Recovered")
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn desktop_wake_unsubscribe_hands_off_queued_reports_but_waits_for_submitted_turns() {
+        for accepted in [false, true] {
+            let state = tempfile::tempdir().unwrap();
+            let shared = SharedOrchestration::new();
+            let (mut first, mut rx, _client) = wake_connection(state.path(), shared.clone());
+            let (mut peer, mut peer_rx, _peer_client) = wake_connection(state.path(), shared);
+            parent_request(&mut first, &mut rx, "thread/resume", true);
+            let agent = wake_child("p", "Worker");
+            let id = agent.id.clone();
+            first.agents.registry.agents.insert(id.clone(), agent);
+            first.mark_agent(&id, "completed", Some("ready".into()));
+            parent_request(&mut peer, &mut peer_rx, "thread/resume", true);
+            parent_request(&mut first, &mut rx, "thread/unsubscribe", false);
+            peer.agent_tick();
+            assert!(rx.try_recv().is_err() && peer_rx.try_recv().is_err());
+
+            // The active snapshot omitted turns and only an idle status follows.
+            peer.backend_message(
+                Side::Codex,
+                json!({"method":"thread/status/changed",
+                "params":{"threadId":"p","status":{"type":"idle"}}}),
+            );
+            peer.agent_tick();
+            let wake = peer_rx.try_recv().unwrap();
+            assert_eq!(wake["method"], "turn/start");
+            parent_request(&mut peer, &mut peer_rx, "thread/unsubscribe", false);
+            parent_request(&mut first, &mut rx, "thread/resume", false);
+            assert!(
+                rx.try_recv().is_err(),
+                "submitted report replayed before acknowledgment"
+            );
+            // A late internal resume cannot mark the newly reopened parent
+            // active and prevent it from taking back a rejected submission.
+            first.agent_continue(
+                Side::Codex,
+                Step::WakeResumed {
+                    parent: "p".into(),
+                    generation: 0,
+                    attempt_id: 1,
+                },
+                Ok(json!({"thread":{"id":"p","status":{"type":"active"}}})),
+            );
+            let response = if accepted {
+                json!({"id":wake["id"],"result":{"turn":{"id":"accepted"}}})
+            } else {
+                json!({"id":wake["id"],"error":{"message":"busy"}})
+            };
+            peer.backend_message(Side::Codex, response);
+            first.agent_tick();
+            if !accepted {
+                assert_eq!(rx.try_recv().unwrap()["method"], "turn/start");
+            }
+            assert!(rx.try_recv().is_err() && peer_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn desktop_wake_replays_only_uncollected_reports_on_parent_resume() {
+        let state = tempfile::tempdir().unwrap();
+        let connect = |shared: SharedOrchestration| wake_connection(state.path(), shared);
+        let resume =
+            |router: &mut Router, rx: &mut mpsc::Receiver<Value>, thread: &str, active: bool| {
+                router.forward(
+                    Side::Codex,
+                    json!({"method":"thread/resume","id":41,"params":{"threadId":thread}}),
+                );
+                assert_eq!(rx.try_recv().unwrap()["method"], "thread/resume");
+                let mut snapshot = full_access_snapshot(thread, "/tmp");
+                if active {
+                    snapshot["thread"]["status"]["type"] = json!("active");
+                }
+                router.backend_message(Side::Codex, json!({"id":41, "result":snapshot}));
+                router.agent_tick();
+            };
+
+        {
+            let (mut router, mut rx, _client) = connect(SharedOrchestration::new());
+            for (parent, name) in [
+                ("parent", "One"),
+                ("parent", "Two"),
+                ("read", "Collected"),
+                ("stop", "Cancelled"),
+                ("other", "Unrelated"),
+            ] {
+                router.threads.insert(parent.into(), Side::Codex);
+                router.restore_parent_wakes(parent, false);
+                router.agents.active.insert(parent.into(), "busy".into());
+                let agent = wake_child(parent, name);
+                let id = agent.id.clone();
+                router.agents.registry.agents.insert(id.clone(), agent);
+                router.mark_agent(&id, "completed", Some("done".into()));
+            }
+            router.agent_call(
+                Side::Codex,
+                "read".into(),
+                "list_agents".into(),
+                json!({}),
+                Reply::Dynamic {
+                    side: Side::Codex,
+                    id: json!("read"),
+                },
+            );
+            assert_eq!(rx.try_recv().unwrap()["id"], "read");
+            router.interrupt_descendants("stop");
+            router.stop_agents();
+            assert!(rx.try_recv().is_err());
+        }
+        // No implicit replay on startup, unrelated resume, interruption, or
+        // collection by the parent. The same report may not wake two windows.
+        let shared = SharedOrchestration::new();
+        let (mut router, mut rx, _client) = connect(shared.clone());
+        router.recover_agents();
+        router.agent_tick();
+        assert!(rx.try_recv().is_err());
+        for parent in ["read", "stop", "parent"] {
+            resume(&mut router, &mut rx, parent, parent == "parent");
+            assert!(rx.try_recv().is_err());
+        }
+        let (mut peer, mut peer_rx, _peer_client) = connect(shared);
+        resume(&mut peer, &mut peer_rx, "parent", false);
+        assert!(peer_rx.try_recv().is_err());
+        router.backend_message(
+            Side::Codex,
+            json!({"method":"turn/completed","params":{
+            "threadId":"parent","turn":{"id":"busy","status":"completed","items":[]}}}),
+        );
+        let wake = rx.try_recv().unwrap();
+        assert_eq!(wake["method"], "turn/start");
+        let text = wake["params"]["input"][0]["text"].as_str().unwrap();
+        assert!(text.contains("One") && text.contains("Two") && !text.contains("Unrelated"));
+        router.backend_message(
+            Side::Codex,
+            json!({"id":wake["id"],"result":{"turn":{"id":"accepted"}}}),
+        );
+        drop(router);
+        // The acknowledgment has reached disk and the live peer.
+        resume(&mut peer, &mut peer_rx, "parent", false);
+        assert!(peer_rx.try_recv().is_err());
+        let (mut after, mut after_rx, _after_client) = connect(SharedOrchestration::new());
+        resume(&mut after, &mut after_rx, "parent", false);
+        assert!(after_rx.try_recv().is_err());
+        resume(&mut after, &mut after_rx, "other", false);
+        assert_eq!(after_rx.try_recv().unwrap()["method"], "turn/start");
+
+        // A new window can resume before its predecessor has dropped. If
+        // the old connection never got the acknowledgment, the new one
+        // delivers it without requiring another resume.
+        let (mut next, mut next_rx, _next_client) = connect(after.agents.shared.clone());
+        resume(&mut next, &mut next_rx, "other", false);
+        assert!(next_rx.try_recv().is_err());
+        drop(after);
+        next.agent_tick();
+        assert_eq!(next_rx.try_recv().unwrap()["method"], "turn/start");
+    }
+
+    #[test]
+    fn desktop_wake_steers_only_blocking_requests_and_falls_back_on_rejection() {
+        for accepted in [true, false] {
+            let (client, _client_rx) = mpsc::channel(32);
+            let (codex, mut rx) = mpsc::channel(32);
+            let mut router = Router::new(client, codex, HashMap::new(), Vec::new());
+            let agent = wake_child("parent", "Asker");
+            let id = agent.id.clone();
+            router.agents.registry.agents.insert(id.clone(), agent);
+            router.threads.insert("parent".into(), Side::Codex);
+            router.restore_parent_wakes("parent", false);
+            router.agents.active.insert("parent".into(), "busy".into());
+            router.agent_server_request(
+                "nonblocking",
+                &id,
+                "item/tool/requestUserInput",
+                &json!({"isBlocking":false}),
+            );
+            assert!(rx.try_recv().is_err());
+            router.agent_server_request("question", &id, "item/tool/requestUserInput", &json!({}));
+            let steer = rx.try_recv().unwrap();
+            assert_eq!(steer["method"], "turn/steer");
+            assert_eq!(steer["params"]["expectedTurnId"], "busy");
+            assert_eq!(steer["params"]["threadId"], "parent");
+            assert!(
+                steer["params"]["input"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Asker")
+            );
+            // Completion may arrive before the steer response.
+            router.backend_message(
+                Side::Codex,
+                json!({"method":"turn/completed","params":{
+                "threadId":"parent","turn":{"id":"busy","status":"completed","items":[]}}}),
+            );
+            assert!(rx.try_recv().is_err());
+            let reply = if accepted {
+                json!({"id":steer["id"],"result":{"turnId":"busy"}})
+            } else {
+                json!({"id":steer["id"],"error":{"message":"turn ended"}})
+            };
+            router.backend_message(Side::Codex, reply);
+            router.agent_tick();
+            if !accepted {
+                assert_eq!(rx.try_recv().unwrap()["method"], "turn/start");
+            }
+            assert!(rx.try_recv().is_err());
+            assert!(router.agents.mailbox.pending_request_for(&id).is_some());
+            router.agent_server_request_resolved("question");
+            assert!(router.agents.mailbox.pending_request_for(&id).is_none());
+        }
+    }
+
     #[test]
     fn backend_disconnect_preserves_another_routers_running_agent() {
         let (client, _client_rx) = mpsc::channel(32);
@@ -4673,6 +5256,7 @@ mod tests {
                 owner_pid: std::process::id(),
                 archived: false,
                 notify_parent: true,
+                parent_wake: Default::default(),
                 idempotency_key: None,
                 spawn_accepted: true,
                 worktree: None,
@@ -5192,6 +5776,7 @@ mod tests {
             owner_pid: std::process::id(),
             archived: false,
             notify_parent: true,
+            parent_wake: Default::default(),
             idempotency_key: None,
             spawn_accepted: true,
             worktree: None,
@@ -5482,6 +6067,7 @@ mod tests {
             owner_pid: std::process::id(),
             archived: false,
             notify_parent: true,
+            parent_wake: Default::default(),
             idempotency_key: None,
             spawn_accepted: true,
             worktree: None,
@@ -5605,6 +6191,7 @@ mod tests {
             owner_pid: std::process::id(),
             archived: false,
             notify_parent: true,
+            parent_wake: Default::default(),
             idempotency_key: None,
             spawn_accepted: true,
             worktree: None,
@@ -5839,6 +6426,7 @@ mod tests {
             unsent: None,
             access: None,
             notify_parent: true,
+            parent_wake: Default::default(),
             idempotency_key: None,
             spawn_accepted: true,
         };
