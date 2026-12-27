@@ -555,6 +555,33 @@ impl State {
         }
     }
 
+    /// iOS asks for a parent's children under the directory shown by its
+    /// last listing, which may be a project root or a synthetic path.
+    pub(super) fn parent_display_cwd(
+        &self,
+        parent: &str,
+        cwd: &Value,
+        filter: &Value,
+    ) -> Option<Value> {
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = shared.rewritten_cwds.get(parent)?;
+        if cwd != entry.real_cwd.as_str() {
+            return None;
+        }
+        entry
+            .display_cwds
+            .iter()
+            .rev()
+            .find(|alias| {
+                filter.is_null()
+                    || filter == alias.as_str()
+                    || filter
+                        .as_array()
+                        .is_some_and(|dirs| dirs.iter().any(|d| d == alias.as_str()))
+            })
+            .map(|alias| json!(alias))
+    }
+
     pub(super) fn forget_thread(&self, thread_id: &str) {
         self.shared
             .lock()
@@ -1409,6 +1436,14 @@ mod tests {
         ));
 
         assert_eq!(data[3]["cwd"], json!(scratch));
+        assert_eq!(
+            state.parent_display_cwd("t-scratch", &json!(scratch), &json!([scratch_display])),
+            Some(json!(scratch_display))
+        );
+        assert_eq!(
+            state.parent_display_cwd("t-scratch", &json!(scratch), &json!(repo)),
+            None
+        );
 
         // Simulate stream reconnect sharing SharedCache.
         let mut reconnected = State::with_shared(shared);

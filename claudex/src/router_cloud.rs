@@ -9,6 +9,7 @@ mod desktop;
 #[path = "cloud_ops.rs"]
 pub(super) mod ops;
 pub use cli::CloudCommand;
+pub(super) use cli::uncertain;
 pub(super) use desktop::{picker_provider, selected};
 
 use super::{Input, MAX_FRAME, error};
@@ -116,6 +117,8 @@ pub(super) struct Config {
     pub(super) claude_cli: Option<PathBuf>,
     #[serde(default)]
     pub(super) writable: bool,
+    #[serde(default)]
+    pub(super) delegation: bool,
     #[serde(default)]
     pub(super) remote_control: bool,
     pub(super) repo: Option<String>,
@@ -331,6 +334,33 @@ impl History {
             opened: None,
         }
     }
+    // A delegated launch has an authoritative native ID even before the
+    // provider lists it. Preserve its placement and honor this connection's
+    // reader and write settings, which may differ from the launching window.
+    pub(super) fn delegated(&self, agent: &crate::delegation::Agent) -> Option<Entry> {
+        let run = agent.cloud.as_ref()?;
+        let provider = Provider::from_params(&json!({"threadId":agent.id}))?;
+        self.config.reader(provider)?;
+        if run
+            .principal
+            .as_deref()
+            .zip(self.config.bound_account())
+            .is_some_and(|(a, b)| a != b)
+            || !provider.valid(&run.session)
+            || provider.public_id(&run.session) != agent.id
+        {
+            return None;
+        }
+        let mut row = agent.thread.clone();
+        agent.decorate(&mut row);
+        row["canAcceptDirectInput"] = json!(self.config.can_send(provider));
+        Some(Entry {
+            principal: run.principal.clone(),
+            native: run.session.clone(),
+            row,
+        })
+    }
+
     fn matches(&self, p: &Value) -> bool {
         let cwd = json!(self.config.cwd);
         (p["cwd"].is_null()
@@ -1150,7 +1180,7 @@ mod tests {
     fn cloud_remote_control_requires_separate_opt_in() {
         let mut cfg = Config {
             writable: true,
-
+            delegation: true,
             ..Default::default()
         };
         assert!(History::for_connection(cfg.clone(), true).is_none());

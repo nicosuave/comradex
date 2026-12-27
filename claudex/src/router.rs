@@ -267,6 +267,7 @@ enum Input {
     Client(Value),
     ClientClosed,
     CloudCatalog(Vec<cloud::Entry>),
+    CloudAgent(Box<agents::CloudEvent>),
     Backend(Side, Value),
     BackendClosed(Side),
     FacadeConnected(Side, mpsc::Sender<Value>),
@@ -993,6 +994,13 @@ where
             router.agents.registry.events = Some(host.events.clone());
         }
         router.agents.sync_registry_into_shared();
+    } else if router.cloud.as_ref().is_some_and(|c| c.config.delegation)
+        && let Some(mut path) = cloud::config_path()
+    {
+        path.as_mut_os_string().push(".sessions");
+        crate::native_profile::private_directory(&path)?;
+        router.agents.registry = crate::delegation::Registry::open(path.join("agents"))?;
+        router.agents.sync_registry_into_shared();
     }
     router.sync_shared_agents();
     let agent_start_completed = router.agents.shared.start_completed_notifier();
@@ -1025,6 +1033,7 @@ where
                     router.send_client(notification);
                 }
             }
+            Input::CloudAgent(event) => router.cloud_agent_event(*event),
             Input::CloudCatalog(rows) => {
                 if let Some(cloud) = &mut router.cloud {
                     cloud.update(rows);
@@ -1059,11 +1068,15 @@ where
     let shutdown = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     while router.agents.has_shutdown_work() && tokio::time::Instant::now() < shutdown {
         match tokio::time::timeout_at(shutdown, receiver.recv()).await {
+            Ok(Some(Input::CloudAgent(event))) => router.cloud_agent_event(*event),
             Ok(Some(Input::Backend(side, message))) => router.backend_message(side, message),
             Ok(Some(Input::BackendClosed(side))) => router.agent_backend_failed(side),
             _ => break,
         }
     }
+    // A cloud mutation can outlive the window. Drain its receipt and persist
+    // the binding before dropping the reservation. Never resubmit on loss.
+    router.drain_cloud_submissions(&mut receiver).await;
     if let Some(history) = &router.cloud {
         history.drain_writes().await;
     }
@@ -2131,8 +2144,13 @@ impl Router {
                 "thread/start" | "turn/start" | "thread/settings/update"
             ) && cloud::selected(&message["params"]).is_some())
         {
+            self.sync_shared_agents();
             if let Some(cloud) = &mut self.cloud {
-                cloud.request(self.client.clone(), message, None);
+                let agent = message["params"]["threadId"]
+                    .as_str()
+                    .and_then(|id| self.agents.registry.agents.get(id))
+                    .and_then(|agent| cloud.delegated(agent));
+                cloud.request(self.client.clone(), message, agent);
             } else {
                 self.send_client(error(id, "Cloud history is disabled for this connection"));
             }

@@ -5,7 +5,7 @@ follow-ups and reads conversations as JSON. Comradex reads prompts from stdin.
 Claude Code uses a private terminal for launch and full transcript imports. No
 command falls back to a local agent. Desktop opens
 conversations from other devices. You can separately enable
-writes.
+writes and allow agents to delegate work to a configured cloud target.
 
 ## Launch a session
 
@@ -132,7 +132,7 @@ The built-in Claude watcher checks every three seconds at first. Each
 unchanged response doubles the interval up to 24 seconds, even during long
 turns. New activity restores the three-second interval. Each check reads
 the full paginated log through the signed-in CLI. It consumes no model turn.
-A disconnected Codex stream exits with an error. Desktop
+A disconnected Codex stream exits with an error. Desktop and delegated
 observers also reconcile with history to recover missed completions.
 `send` and `queue` both enqueue messages. Claude does not expose a confirmed
 turn-specific steer or interrupt through this adapter.
@@ -162,10 +162,10 @@ Point `codex` directly at `comradex-cloud-history`. Run the helper with
 `list` to check discovery or `read <thread-uuid>` to fetch a conversation.
 Both commands print private data. Your account needs Cloud access.
 
-Rebuild the helper when upgrading. Desktop uses its
+Rebuild the helper when upgrading. Desktop and delegated agents use its
 local `identity` command to bind history, controls and recovery to the
 selected ChatGPT user and workspace. Reconnect Desktop after switching
-accounts.
+accounts. Restore the original account to continue an existing agent.
 The helper uses the base configuration from `CODEX_HOME`. It does not
 select a command-specific `--profile`.
 
@@ -259,15 +259,16 @@ codex = "/Users/me/.local/bin/comradex-cloud-history"
 # claude = "/Users/me/.local/bin/cloud-sessions" # optional raw reader override
 codex_cli = "/opt/homebrew/bin/codex"
 claude_cli = "/Users/me/.local/bin/claude"
-claude_repo = "/Users/me/Code/comradex" # trusted checkout for Desktop launches
+claude_repo = "/Users/me/Code/comradex" # trusted checkout for Desktop and agent launches
 # claude_auto_import = false # disable automatic recovery of shortened replies
 
 # Optional Desktop launch targets. Choose repo or environment for Codex.
 repo = "nicosuave/comradex"
 # environment = "asenvcfg_..."
 
-# Both default to false.
+# All three default to false.
 writable = false
+delegation = false
 remote_control = false
 ```
 
@@ -279,7 +280,7 @@ Desktop client after starting the configured host. To disable, unset the
 variable on the host and restart it. To make cloud sessions available
 on your phone, also set `remote_control = true` on the host. This grants
 connected Remote Control clients access to the same cloud history and any
-enabled write privileges. External MCP sessions are excluded.
+enabled write or delegation privileges. External MCP sessions are excluded.
 
 ## Using Desktop
 
@@ -297,13 +298,71 @@ The router saves Desktop-to-provider ID mappings in a private
 Resuming fetches fresh history and reconnects to a running turn. If updates
 disconnect, reopen the conversation before deciding whether to send again.
 
+## Delegating hosted work
+
+Also set `delegation = true` and configure a specific target with a reader.
+A persistent parent through Desktop or enabled Remote Control with full
+access, approval policy `never` and no disabled plugins can use the following `spawn_agent` arguments.
+
+```json
+{
+  "harness": "codex",
+  "execution": "cloud",
+  "repo": "nicosuave/comradex",
+  "model": "gpt-6.3-astra",
+  "message": "Review the latest pushed changes and report findings.",
+  "idempotency_key": "review-pushed-changes"
+}
+```
+
+`repo` checks the configured Codex slug. It cannot change the destination.
+Omit it for saved environments and for `harness: "claude"`. Claude uses
+the pushed branch of `claude_repo`. Comradex passes model and effort flags
+to the CLI, but the launch receipt does not confirm the effective model.
+Codex uses the hosted checkout for the selected repository or environment.
+Comradex never pushes a commit. Confirm the revision in the result when an
+exact checkout matters.
+
+Use `read_agent` to inspect work and `list_agents` for the report.
+For Codex, a declared final answer takes precedence over progress messages.
+`report_metadata` identifies the source messages and any formatting or
+truncation flags. While a reply can still change, its preview appears in
+`writing` and does not advance the history cursor.
+Replies over 4,000 characters span numbered entries. Start with `after=0`,
+then pass `next_after` as `after` while `has_more` is true. For each
+`message_seq`, concatenate the `text` fields in `part` order without a
+separator. The last part equals `parts`. Consecutive pages of a completed
+task can reuse one snapshot for up to 60 seconds between pages on the
+same connection. Up to four agents can be paged concurrently. Start at
+zero to fetch fresh history. If you imported the session after
+completion, restart at zero to read the updated text. The previously delivered
+report is a snapshot.
+
+An idle `send_message` queues text for the next `followup_task`. The
+65,536-character limit includes separators and any delegation instructions.
+If an older queue exceeds this limit, use `drain_queue: true` on a follow-up
+to send one fitting prefix with your message. An oversized entry can be
+split. Check `queued_remaining` before sending more.
+
+Active steering and interruption require Codex. Stop Claude in the provider session. Closing the
+window leaves hosted work running. Reconnection resumes observation of the
+same session. An `observation_error` means the task may still be running.
+Restore the original login and reader, then use `read_agent` or reconnect
+to resume monitoring. If a launch receipt is lost, a supplied
+`idempotency_key` stays reserved across restarts. Check the provider before
+using a different key. Cancellation during submission can leave remote work
+running, especially on Claude. Verify it in the provider session.
+Review patches in the cloud history before applying any changes locally.
+Hosted Antigravity sessions have no supported ACP transport in agy 1.6.1.
+
 ## History behavior and limits
 
 - `thread/list` merges cloud rows into the normal paginated list. The router
   refreshes the catalog on demand after 60 seconds. A reader failure or
   10-second discovery timeout leaves other providers available. Archived,
   relation, section, project-specific and current-account-only views exclude
-  top-level cloud rows. Search matches titles and previews.
+  top-level cloud rows. Delegated children appear under their parent and
+  inherit its folder for relation listings. Search matches titles and previews.
 - Desktop uses stable, provider-specific UUIDs. A cold read or resume resolves
   the ID against the reader's catalog. `thread/read` with `includeTurns`
   and `thread/resume` fetch fresh history. Read-only configurations never launch workers.

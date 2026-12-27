@@ -175,7 +175,6 @@ impl Run<'_> {
     }
 }
 
-#[cfg(test)]
 pub(in super::super) async fn observe_run(
     cfg: &Config,
     provider: Provider,
