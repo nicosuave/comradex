@@ -583,7 +583,7 @@ pub(crate) struct Connection<'a> {
     pub remote_control: Option<crate::remote_control::RemoteControlHandle>,
     pub is_remote_client: bool,
     /// Tool calls from sessions outside the router, relayed by the daemon.
-    pub external_calls: Option<mpsc::Receiver<ExternalCall>>,
+    pub external_calls: Option<crate::agent_host::ExternalCalls>,
 }
 
 pub(crate) struct NativeEnvironment<'a> {
@@ -980,6 +980,9 @@ where
     if let Some(socket) = &claude_socket {
         router.agents.registry =
             crate::delegation::Registry::open(socket.with_extension("agents"))?;
+        if let Some(host) = &external_calls {
+            router.agents.registry.events = Some(host.events.clone());
+        }
         router.agents.sync_registry_into_shared();
     }
     router.sync_shared_agents();
@@ -990,7 +993,7 @@ where
             _ = shutdown.cancelled() => break,
             input = receiver.recv() => match input { Some(input) => input, None => break },
             Some(call) = agent_calls.recv() => { router.agent_mcp_call(call); continue; },
-            Some(call) = async { external_calls.as_mut()?.recv().await } => {
+            Some(call) = async { external_calls.as_mut()?.incoming.recv().await } => {
                 router.external_agent_call(call);
                 continue;
             }

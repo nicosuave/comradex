@@ -803,6 +803,9 @@ pub struct Agent {
     /// harness stopped under it. It counts as running meanwhile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_at: Option<u64>,
+    /// Distinguishes completions when work fails before it has a native turn.
+    #[serde(default)]
+    pub start_generation: u64,
     /// Earlier turns of the work that `turn_id` carries on, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier_turns: Vec<String>,
@@ -862,6 +865,7 @@ impl Agent {
         self.started_at = None;
         self.finished_at = None;
         self.stopped_at = None;
+        self.start_generation += 1;
         self.earlier_turns.clear();
     }
 
@@ -1036,6 +1040,7 @@ const RESULTS: &str = "results";
 #[derive(Default)]
 pub struct Registry {
     pub agents: BTreeMap<String, Agent>,
+    pub(crate) events: Option<Arc<crate::agent_host::events::Journal>>,
     directory: Option<PathBuf>,
 }
 
@@ -1141,24 +1146,38 @@ impl Registry {
         let Some(directory) = &self.directory else {
             return Ok(());
         };
+        let mut finished = None;
         // First, so that no later turn replaces a result that was not kept.
         if agent.serves_external() && !agent.running() {
             let results = directory.join(RESULTS);
-            for turn in agent.turns() {
-                fs::create_dir_all(&results)?;
-                let path = Self::result_path(directory, &agent.id, &turn_mark(turn));
-                let new = !path.exists();
-                Self::write(&results, &path, &serde_json::to_vec(&agent.state())?)?;
-                if new {
-                    Self::prune_results(&results);
-                }
+            fs::create_dir_all(&results)?;
+            let state = serde_json::to_vec(&agent.state())?;
+            // Carried-on work has one completion under its oldest turn. A failed
+            // start uses a separate mark that cannot be a native task's turn.
+            let mut marks = agent.turns().map(|turn| turn_mark(turn));
+            let first = marks
+                .next()
+                .unwrap_or_else(|| format!("start-{}", agent.start_generation));
+            let mut new = false;
+            for mark in std::iter::once(first.clone()).chain(marks) {
+                let path = Self::result_path(directory, &agent.id, &mark);
+                new |= !path.exists();
+                Self::write(&results, &path, &state)?;
+            }
+            if new {
+                finished = Some(first);
+                Self::prune_results(&results);
             }
         }
         Self::write(
             directory,
             &directory.join(agent.filename()),
             &serde_json::to_vec(agent)?,
-        )
+        )?;
+        if let (Some(mark), Some(events)) = (finished, &self.events) {
+            events.finished(agent, &mark);
+        }
+        Ok(())
     }
 
     fn result_path(directory: &Path, agent: &str, mark: &str) -> PathBuf {

@@ -61,6 +61,29 @@ show it, so Comradex declines it there.
 
 In Antigravity, the call runs in the background and returns the report.
 
+### Optional Claude Code events
+
+Claude Code already delivers task reports. To also hear when **any** agent in
+the session finishes, including a nested agent, enable
+[Claude Code MCP events](https://code.claude.com/docs/en/mcp#subscribe-to-events)
+in a supported local terminal session with Code Mode off.
+
+```sh
+CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1 claude
+```
+
+Ask Claude to subscribe to `agent.finished` from Comradex and approve the
+subscription. In `/tasks`, select the subscription and press `x` to stop it.
+The event contains an agent ID and status. Use `list_agents` for reports.
+Subscribing can wake Claude in addition to its ordinary task notifications.
+
+Comradex supports [MCP Events](https://modelcontextprotocol.org/extensions/events/overview)
+push and poll on the local stdio connection. The relay resumes active streams
+when the daemon restarts. A reconnecting client can replay up to the last 128
+completions from the past week using its cursor. If the cursor expires,
+`truncated` signals a gap and `list_agents` shows current results. Starting
+a subscription without a cursor only delivers future events.
+
 ### Where their chats are
 
 Agents keep their chats in `~/.comradex/subagents`, in `codex`, `claude` and
