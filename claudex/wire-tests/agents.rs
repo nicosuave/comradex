@@ -689,6 +689,240 @@ async fn a_message_that_crosses_with_the_result_starts_no_second_task() {
 }
 
 #[tokio::test]
+async fn mcp_events_resume_at_the_last_delivered_completion() {
+    const EVENTS: &str = "io.modelcontextprotocol/events";
+    const SUBSCRIPTION: &str = "io.modelcontextprotocol/subscriptionId";
+    let mut daemon = Daemon::start().await;
+    // A task and a subscription can use separate stdio connections to one session.
+    let mut worker = daemon.session("session-a", "cli", &[]);
+    let mut listener = daemon.session("session-a", "cli", &[]);
+    listener.meta["io.modelcontextprotocol/clientCapabilities"]["extensions"] = json!({EVENTS:{}});
+    let found = listener.request("server/discover", json!({})).await;
+    let extensions = &found["result"]["capabilities"]["extensions"];
+    assert!(extensions[EVENTS].is_object() && extensions[TASKS].is_object());
+    let catalog = listener.request("events/list", json!({})).await;
+    let event = &catalog["result"]["events"][0];
+    assert_eq!(event["name"], "agent.finished");
+    assert_eq!(event["delivery"], json!(["push", "poll"]));
+    // A network project cannot opt in to stdio notifications.
+    let mut remote = daemon.session("remote-project", "cli", &[]);
+    let discovery = remote.request("server/discover", json!({})).await;
+    assert!(discovery["result"]["capabilities"]["extensions"][EVENTS].is_null());
+    assert_eq!(
+        remote.request("events/list", json!({})).await["error"]["code"],
+        -32601
+    );
+    let invalid = listener
+        .request(
+            "events/stream",
+            json!({"name":"agent.finished","arguments":{"session":"other"}}),
+        )
+        .await;
+    assert_eq!(invalid["error"]["code"], -32602);
+    let stream = listener
+        .start(
+            "events/stream",
+            json!({"name":"agent.finished","heartbeatMs":30000}),
+        )
+        .await;
+    let active = listener.next().await;
+    assert_eq!(active["method"], "notifications/events/active", "{active}");
+    let first_cursor = &active["params"]["cursor"];
+    assert!(first_cursor.is_string());
+    assert_eq!(active["params"]["_meta"][SUBSCRIPTION], stream);
+    assert_eq!(active["params"]["truncated"], false);
+
+    let task = worker
+        .task("spawn_agent", spawn("scout", "private report"))
+        .await;
+    let notification = listener.next().await;
+    assert_eq!(
+        notification["method"], "notifications/events/event",
+        "{notification}"
+    );
+    let first = &notification["params"];
+    assert_eq!(first["_meta"][SUBSCRIPTION], stream);
+    assert_eq!(first["name"], "agent.finished");
+    assert_eq!(
+        first["data"],
+        json!({"agent_id":task.split('.').nth(1).unwrap(),"status":"completed"})
+    );
+    assert!(!first.to_string().contains("private report"));
+    assert_eq!(
+        text(&worker.until(&task, "completed").await["result"]),
+        "Codex: private report"
+    );
+
+    // The surviving relay resumes the cursor automatically. Cancelling before
+    // the next restart must also remove that stream from its replay queue.
+    daemon.restart().await;
+    let resumed = listener.next().await;
+    assert_eq!(
+        resumed["method"], "notifications/events/active",
+        "{resumed}"
+    );
+    assert_eq!(resumed["params"]["cursor"], first["cursor"]);
+    assert_eq!(resumed["params"]["truncated"], false);
+    listener
+        .send(json!({
+            "jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":stream}
+        }))
+        .await;
+    listener.request("ping", json!({})).await;
+    let next = worker
+        .task(
+            "followup_task",
+            json!({"agent_id":"scout","message":"again"}),
+        )
+        .await;
+    worker.until(&next, "completed").await;
+    let ping = listener.start("ping", json!({})).await;
+    assert_eq!(listener.next().await["id"], ping);
+    daemon.restart().await;
+    let ping = listener.start("ping", json!({})).await;
+    assert_eq!(listener.next().await["id"], ping);
+
+    // Poll and push share ordering and stable IDs. Neither mode can use the
+    // other session's cursor to read that session's metadata.
+    let page = listener
+        .request(
+            "events/poll",
+            json!({"name":"agent.finished","cursor":first_cursor,"maxEvents":1}),
+        )
+        .await;
+    assert_eq!(page["result"]["hasMore"], true, "{page}");
+    assert_eq!(page["result"]["events"][0]["eventId"], first["eventId"]);
+    assert_eq!(page["result"]["cursor"], first["cursor"]);
+    let stream = listener
+        .start(
+            "events/stream",
+            json!({"name":"agent.finished","cursor":first["cursor"],"heartbeatMs":1000}),
+        )
+        .await;
+    assert_eq!(
+        listener.next().await["method"],
+        "notifications/events/active"
+    );
+    let second = listener.next().await;
+    assert_eq!(second["method"], "notifications/events/event");
+    assert_eq!(second["params"]["_meta"][SUBSCRIPTION], stream);
+    assert_ne!(second["params"]["eventId"], first["eventId"]);
+    let beat = listener.next().await;
+    assert_eq!(beat["method"], "notifications/events/heartbeat");
+    assert_eq!(beat["params"]["cursor"], second["params"]["cursor"]);
+
+    let mut other = daemon.session("session-b", "cli", &[]);
+    let foreign = other
+        .request(
+            "events/poll",
+            json!({"name":"agent.finished","cursor":first_cursor}),
+        )
+        .await;
+    assert_eq!(foreign["result"]["events"], json!([]));
+    assert_eq!(foreign["result"]["truncated"], true);
+    let now = worker
+        .request(
+            "events/poll",
+            json!({"name":"agent.finished","cursor":null}),
+        )
+        .await;
+    assert_eq!(now["result"]["events"], json!([]));
+    let stale = worker
+        .request(
+            "events/poll",
+            json!({"name":"agent.finished","cursor":first_cursor,"maxAgeMs":0}),
+        )
+        .await;
+    assert_eq!(stale["result"]["events"], json!([]));
+    assert_eq!(stale["result"]["truncated"], true);
+}
+
+#[tokio::test]
+async fn mcp_events_age_limit_does_not_drop_live_work_during_reconnect() {
+    let mut daemon = Daemon::start().await;
+    let mut listener = daemon.session("session-a", "cli", &[]);
+    listener
+        .start(
+            "events/stream",
+            json!({"name":"agent.finished","maxAgeMs":0}),
+        )
+        .await;
+    let active = listener.next().await;
+    assert_eq!(active["method"], "notifications/events/active");
+
+    // Hold the test relay offline until a completion is in the new daemon's journal.
+    let pid = listener._child.id().unwrap() as libc::pid_t;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    daemon.restart().await;
+    let mut worker = daemon.session("session-a", "cli", &[]);
+    let task = worker.task("spawn_agent", spawn("scout", "done")).await;
+    worker.until(&task, "completed").await;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+
+    let resumed = listener.next().await;
+    assert_eq!(resumed["method"], "notifications/events/active");
+    assert_eq!(resumed["params"]["truncated"], false, "{resumed}");
+    assert_eq!(resumed["params"]["cursor"], active["params"]["cursor"]);
+    let event = listener.next().await;
+    assert_eq!(event["method"], "notifications/events/event");
+    assert_eq!(
+        event["params"]["data"]["agent_id"],
+        task.split('.').nth(1).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn mcp_events_report_each_failed_start_once() {
+    let mut daemon = Daemon::start().await;
+    let mut client = daemon.session("session-a", "cli", &[]);
+    let start = client
+        .request("events/poll", json!({"name":"agent.finished"}))
+        .await;
+    let poll = json!({"name":"agent.finished","cursor":start["result"]["cursor"]});
+    let failed = client
+        .call("spawn_agent", spawn("scout", "fail-turn-start"))
+        .await;
+    assert_eq!(failed["isError"], true, "{failed}");
+    let listed = result(&client.call("list_agents", json!({})).await);
+    let scout = &listed["agents"][0];
+    assert_eq!(scout["status"], "errored", "{listed}");
+    assert!(scout["turn_id"].is_null());
+
+    // Queueing saves the same terminal record again. Only the next attempt
+    // should get another event, even if neither attempt has a turn ID.
+    let queued = client
+        .call("send_message", json!({"agent_id":"scout","message":"note"}))
+        .await;
+    assert_eq!(result(&queued)["queued"], true);
+    let first = client.request("events/poll", poll.clone()).await;
+    assert_eq!(
+        first["result"]["events"].as_array().unwrap().len(),
+        1,
+        "{first}"
+    );
+    let failed = client
+        .call(
+            "followup_task",
+            json!({"agent_id":"scout","message":"fail-turn-start"}),
+        )
+        .await;
+    assert_eq!(failed["isError"], true, "{failed}");
+    let page = client.request("events/poll", poll.clone()).await;
+    let events = &page["result"]["events"];
+    assert_eq!(events.as_array().unwrap().len(), 2, "{page}");
+    for event in events.as_array().unwrap() {
+        assert_eq!(
+            event["data"],
+            json!({"agent_id":scout["agent_id"],"status":"errored"})
+        );
+    }
+    assert_ne!(events[0]["eventId"], events[1]["eventId"]);
+    daemon.restart().await;
+    let replay = client.request("events/poll", poll).await;
+    assert_eq!(replay["result"]["events"], *events);
+}
+
+#[tokio::test]
 async fn a_session_without_an_id_keeps_its_agents_across_a_restart() {
     let mut daemon = Daemon::start().await;
     let mut claude = daemon.session("", "cli", &[]);
