@@ -1989,6 +1989,17 @@ esac"#,
                 assert_eq!(thread["turns"][0]["id"], "t1");
             }
         }
+        peer.client_message(
+            json!({"id":3,"method":"thread/turns/list","params":{"threadId":child}}),
+        );
+        let page = tokio::time::timeout(Duration::from_secs(4), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            page["result"]["data"][0]["items"][0]["text"], "done",
+            "{page}"
+        );
         assert!(requests.try_recv().is_err());
 
         let listed = |router: &mut Router, params: Value| {
@@ -1999,8 +2010,22 @@ esac"#,
         let children = json!({"parentThreadId":"p","cwd":[parent]});
         assert_eq!(
             listed(&mut owner, children.clone())[0]["canAcceptDirectInput"],
-            true
+            false
         );
+        for params in [json!({}), json!({"sourceKinds":["appServer","subAgent"]})] {
+            assert_eq!(listed(&mut owner, params), json!([]));
+        }
+        peer.cloud.as_mut().unwrap().config.writable = true;
+        peer.client_message(json!({"id":2,"method":"turn/start","params":{
+            "threadId":child,"input":[{"type":"text","text":"direct follow-up"}]
+        }}));
+        assert!(
+            replies.try_recv().unwrap()["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("read-only")
+        );
+        assert!(requests.try_recv().is_err());
         let rows = listed(&mut peer, children.clone());
         assert_eq!(rows[0]["id"], child);
         assert_eq!(rows[0]["canAcceptDirectInput"], false);

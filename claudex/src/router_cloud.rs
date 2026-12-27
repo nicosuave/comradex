@@ -1,4 +1,4 @@
-//! Opt-in cloud sessions for the local desktop router.
+//! Hosted CLI sessions and read-only history for delegated cloud children.
 //! A cloud id must never fall through to a local harness, including on cold resume.
 #[path = "cloud_claude_log.rs"]
 mod claude_log;
@@ -10,9 +10,8 @@ mod desktop;
 pub(super) mod ops;
 pub use cli::CloudCommand;
 pub(super) use cli::uncertain;
-pub(super) use desktop::{picker_provider, selected};
 
-use super::{Input, MAX_FRAME, error};
+use super::{MAX_FRAME, error};
 use crate::{
     protocol, server,
     store::{Record, Settings},
@@ -290,13 +289,6 @@ impl Config {
 
 pub(super) struct History {
     pub(super) config: Config,
-    sessions: desktop::Sessions,
-    writes: tokio_util::task::TaskTracker,
-    shutdown: tokio_util::sync::CancellationToken,
-    rows: Vec<Entry>,
-    refreshing: bool,
-    rechecking: bool,
-    updated: Option<Instant>,
     permits: Arc<Semaphore>,
     // Share one immutable snapshot across Desktop's parallel page requests.
     opened: Option<(String, Instant, Arc<OnceCell<Record>>)>,
@@ -323,20 +315,13 @@ impl History {
         config.principal = Some(Arc::new(OnceCell::new()));
         Self {
             config,
-            sessions: Default::default(),
-            writes: tokio_util::task::TaskTracker::new(),
-            shutdown: Default::default(),
-            rows: vec![],
-            refreshing: false,
-            rechecking: false,
-            updated: None,
             permits: Arc::new(Semaphore::new(4)),
             opened: None,
         }
     }
-    // A delegated launch has an authoritative native ID even before the
-    // provider lists it. Preserve its placement and honor this connection's
-    // reader and write settings, which may differ from the launching window.
+
+    // Only registered children can be opened through the router. Catalog
+    // discovery and control of standalone sessions belong to the CLI.
     pub(super) fn delegated(&self, agent: &crate::delegation::Agent) -> Option<Entry> {
         let run = agent.cloud.as_ref()?;
         let provider = Provider::from_params(&json!({"threadId":agent.id}))?;
@@ -353,7 +338,7 @@ impl History {
         }
         let mut row = agent.thread.clone();
         agent.decorate(&mut row);
-        row["canAcceptDirectInput"] = json!(self.config.can_send(provider));
+        row["canAcceptDirectInput"] = json!(false);
         Some(Entry {
             principal: run.principal.clone(),
             native: run.session.clone(),
@@ -361,87 +346,6 @@ impl History {
         })
     }
 
-    fn matches(&self, p: &Value) -> bool {
-        let cwd = json!(self.config.cwd);
-        (p["cwd"].is_null()
-            || p["cwd"] == cwd
-            || p["cwd"].as_array().is_some_and(|dirs| dirs.contains(&cwd)))
-            && p["archived"] != true
-            && p["currentAccountOnly"] != true
-            && [
-                "parentThreadId",
-                "ancestorThreadId",
-                "attachedToThreadId",
-                "projectId",
-                "sectionId",
-            ]
-            .iter()
-            .all(|&k| p[k].is_null())
-            && passes(&p["sourceKinds"], &json!("appServer"))
-    }
-    pub(super) fn visible<'a>(&'a self, p: &'a Value) -> impl Iterator<Item = &'a Value> {
-        let enabled = self.matches(p);
-        let needle = p["searchTerm"].as_str().unwrap_or_default().to_lowercase();
-        self.rows.iter().map(|entry| &entry.row).filter(move |row| {
-            enabled
-                && passes(&p["modelProviders"], &row["modelProvider"])
-                && passes(&p["originators"], &row["originator"])
-                && (needle.is_empty()
-                    || ["name", "preview"].iter().any(|&key| {
-                        row[key]
-                            .as_str()
-                            .is_some_and(|v| v.to_lowercase().contains(&needle))
-                    }))
-        })
-    }
-    pub(super) fn refresh(&mut self, p: &Value, tx: Option<&mpsc::Sender<Input>>) -> bool {
-        if !self.matches(p) {
-            return false;
-        }
-        let fresh = self.updated.is_some_and(|at| at.elapsed() < TTL);
-        if fresh && self.config.bound_account().is_none() {
-            return false;
-        }
-        if self.refreshing {
-            return true;
-        }
-        let Some(tx) = tx.cloned() else { return false };
-        self.refreshing = true;
-        let config = self.config.clone();
-        self.rechecking = fresh;
-        if fresh {
-            // Reuse catalog rows only after checking that the helper is still
-            // signed in to this connection's original account.
-            let mut rows = self.rows.clone();
-            tokio::spawn(async move {
-                if config.verify_cached_account().await.is_err() {
-                    rows.retain(|e| {
-                        Provider::from_params(&json!({"threadId":e.row["id"]}))
-                            != Some(Provider::Codex)
-                    });
-                }
-                let _ = tx.send(Input::CloudCatalog(rows)).await;
-            });
-            return true;
-        }
-        tokio::spawn(async move {
-            let (mut rows, claude) = tokio::join!(
-                catalog(&config, Provider::Codex),
-                catalog(&config, Provider::Claude)
-            );
-            rows.extend(claude);
-            let _ = tx.send(Input::CloudCatalog(rows)).await;
-        });
-        true
-    }
-    pub(super) fn update(&mut self, rows: Vec<Entry>) {
-        self.rows = rows;
-        if !self.rechecking {
-            self.updated = Some(Instant::now());
-        }
-        self.rechecking = false;
-        self.refreshing = false;
-    }
     pub(super) fn request(
         &mut self,
         client: mpsc::Sender<Value>,
@@ -452,19 +356,8 @@ impl History {
         let rpc_id = message["id"].clone();
         let id = &p["threadId"];
         let method = message["method"].as_str().unwrap_or_default();
-        if method == "thread/start" {
-            self.start(client, message);
-            return;
-        }
-        let Some(provider) = Provider::from_params(p) else {
-            let _ = client.try_send(error(
-                rpc_id,
-                "Start a new chat to change cloud execution target",
-            ));
-            return;
-        };
-        if self.config.reader(provider).is_none() {
-            let _ = client.try_send(error(rpc_id, "Unknown cloud thread or reader disabled"));
+        let (Some(provider), Some(entry)) = (Provider::from_params(p), agent) else {
+            let _ = client.try_send(error(rpc_id, "Unknown cloud agent or reader disabled"));
             return;
         };
         if method == "thread/unsubscribe" {
@@ -475,38 +368,10 @@ impl History {
             {
                 self.opened = None;
             }
-            let status = if self.sessions.remove(id.as_str().unwrap()) {
-                "unsubscribed"
-            } else {
-                "notSubscribed"
-            };
-            let _ = client.try_send(protocol::response(rpc_id, json!({"status":status})));
-            return;
-        }
-        if method.starts_with("thread/queue/") && method != "thread/queue/add" {
-            let _ = client.try_send(error(
+            let _ = client.try_send(protocol::response(
                 rpc_id,
-                "Hosted queues cannot be listed or edited here. Check the provider's cloud session",
+                json!({"status":"notSubscribed"}),
             ));
-            return;
-        }
-        if method == "thread/resume"
-            && let Err(failure) = desktop::validate_settings(p, provider)
-        {
-            let _ = client.try_send(error(rpc_id, failure.to_string()));
-            return;
-        }
-        if self.config.can_send(provider)
-            && matches!(
-                method,
-                "turn/start"
-                    | "turn/steer"
-                    | "turn/interrupt"
-                    | "thread/queue/add"
-                    | "thread/settings/update"
-            )
-        {
-            self.write(provider, client, message);
             return;
         }
         if !matches!(
@@ -523,29 +388,14 @@ impl History {
         {
             let _ = client.try_send(error(
                 rpc_id,
-                "Unsupported cloud operation or writes are disabled",
+                "Cloud agent history is read-only. Use delegation tools to control this agent.",
             ));
             return;
         }
         let key = id.as_str().unwrap();
-        if let Some(draft) = self.sessions.draft(key) {
-            let _ = client.try_send(snapshot(&draft, &message));
-            return;
-        }
         let Ok(permit) = self.permits.clone().try_acquire_owned() else {
             let _ = client.try_send(error(rpc_id, "Cloud history reader busy; retry"));
             return;
-        };
-        let resume = if method == "thread/resume" && self.config.can_send(provider) {
-            match self.sessions.reserve(key) {
-                Ok(resume) => Some(resume),
-                Err(failure) => {
-                    let _ = client.try_send(error(rpc_id, failure.to_string()));
-                    return;
-                }
-            }
-        } else {
-            None
         };
         let metadata_only = method == "thread/read" && p["includeTurns"] != true;
         let cell = if metadata_only {
@@ -560,27 +410,12 @@ impl History {
                 self.opened = None;
             }
             self.opened
-                .get_or_insert_with(|| {
-                    (
-                        id.as_str().unwrap().into(),
-                        Instant::now(),
-                        Arc::new(OnceCell::new()),
-                    )
-                })
+                .get_or_insert_with(|| (key.into(), Instant::now(), Arc::new(OnceCell::new())))
                 .2
                 .clone()
         };
-        let entry = agent
-            .or_else(|| self.rows.iter().find(|e| e.row["id"] == *id).cloned())
-            .or_else(|| {
-                self.config
-                    .aliases
-                    .entry(&self.config, provider, id.as_str().unwrap())
-            });
         let mut config = self.config.clone();
-        if let Err(failure) =
-            config.bind_account(entry.as_ref().and_then(|e| e.principal.as_deref()))
-        {
+        if let Err(failure) = config.bind_account(entry.principal.as_deref()) {
             let _ = client.try_send(error(rpc_id, failure.to_string()));
             return;
         }
@@ -595,19 +430,10 @@ impl History {
                 return;
             }
             let load = async {
-                let entry = match entry {
-                    Some(entry) => entry,
-                    None => catalog(&config, provider)
-                        .await
-                        .into_iter()
-                        .find(|e| e.row["id"] == message["params"]["threadId"])
-                        .context("Cloud thread not found in reader catalog")?,
-                };
                 let raw = entry.native;
                 let cwd = entry.row["cwd"].as_str().map(Path::new).unwrap_or(&cwd);
                 let mut record = record_for(cwd, provider, &raw, Some(&entry.row));
                 record.session_id = raw.clone();
-                config.decorate(&mut record, provider);
                 if !metadata_only {
                     record.turns = config.read_turns(provider, &raw).await?;
                     if record
@@ -627,23 +453,9 @@ impl History {
                     Err(failure)=>error(rpc_id, failure.to_string())
                 }
             };
-            match (resume, cell.get()) {
-                (Some(resume), Some(record)) if reply.get("result").is_some() => {
-                    resume.finish(config, provider, record, client, reply).await;
-                }
-                (reservation, _) => {
-                    drop(reservation);
-                    let _ = client.send(reply).await;
-                }
-            }
+            let _ = client.send(reply).await;
         });
     }
-}
-
-fn passes(filter: &Value, value: &Value) -> bool {
-    filter
-        .as_array()
-        .is_none_or(|v| v.is_empty() || v.contains(value))
 }
 
 // Only use a configured executable. Neither a thread id nor a remote cwd can select a command.
@@ -791,16 +603,6 @@ fn timestamp(v: &Value) -> Option<i64> {
         .filter(|t| *t >= 0)
 }
 
-async fn catalog(config: &Config, provider: Provider) -> Vec<Entry> {
-    if config.reader(provider).is_none() {
-        return vec![];
-    }
-    load_catalog(config, provider).await.unwrap_or_else(|_| {
-        eprintln!("comradex: {} cloud list unavailable", provider.key());
-        vec![]
-    })
-}
-
 async fn load_catalog(config: &Config, provider: Provider) -> Result<Vec<Entry>> {
     let reader = config.reader(provider).context("Cloud reader disabled")?;
     config.aliases.refresh(provider).await?;
@@ -913,11 +715,7 @@ fn snapshot(record: &Record, message: &Value) -> Value {
         }
         Some("thread/resume") => {
             let mut result = record.response(p["excludeTurns"] != true, true);
-            result["modelProvider"] = if record.thread["canAcceptDirectInput"] == true {
-                json!(record.settings.model)
-            } else {
-                record.thread["modelProvider"].clone()
-            };
+            result["modelProvider"] = record.thread["modelProvider"].clone();
             server::resume_pages(record, p, &mut result).map(|_| result)
         }
         Some("thread/turns/list") => server::turns_page(record, p),
@@ -1248,180 +1046,44 @@ if [ "$1" = identity ]; then echo '{{"principal":"{tag}"}}'; exit 0; fi
     }
 
     #[tokio::test]
-    async fn desktop_lists_and_opens_both_cloud_histories_without_forwarding() {
+    async fn cloud_delegation_leaves_native_models_and_sidebar_alone() {
+        let (client, mut replies) = mpsc::channel(8);
+        let (native, mut requests) = mpsc::channel(8);
+        let mut router = Router::new(client, native, HashMap::new(), vec![]);
         let tmp = tempfile::tempdir().unwrap();
-        let codex = tmp.path().join("codex-reader");
-        let claude = tmp.path().join("claude-reader");
-        let turn = json!({"id":"t1","items":[{"type":"agentMessage","id":"item","text":"old reply"}],"status":"completed","itemsView":"full"});
-        executable(
-            &codex,
-            &format!(
-                r#"case "$*" in
-        list) echo '{}' ;;
-        'read {CODEX}') echo '{}' ;;
-        *) exit 1 ;;
-        esac"#,
-                json!({"data":[{"id":CODEX,"createdAt":10,"updatedAt":25,"name":"Cloud work","model":"gpt"}]}),
-                json!({"id":CODEX,"turns":[turn]})
-            ),
-        );
-        executable(
-            &claude,
-            &format!(
-                r#"case "$*" in
-        'list --json') echo '{}' ;;
-        'events cse_123 --raw') printf '%s\n' '{}' ;;
-        *) exit 1 ;;
-        esac"#,
-                json!({"ok":true,"sessions":[{"session_id":"cse_123","title":"Job","last_activity":"1970-01-01T00:00:30Z"}]}),
-                fixture()
-            ),
-        );
+        let reader = tmp.path().join("reader");
+        executable(&reader, "exit 1");
         let cfg = Config {
             cwd: tmp.path().into(),
-            codex: Some(codex),
-            claude: Some(claude),
-            claude_cli: None,
+            codex: Some(reader.clone()),
+            claude_cli: Some(reader),
+            claude_repo: Some(tmp.path().into()),
+            repo: Some("org/repo".into()),
+            writable: true,
+            delegation: true,
             ..Config::default()
         };
-        let (client, mut replies) = mpsc::channel(10);
-        let (native, mut requests) = mpsc::channel(10);
-        let (events, mut rx) = mpsc::channel(10);
-        let mut router = Router::new(client, native, HashMap::new(), vec![]);
         router.cloud = Some(History::new(cfg));
-        router.events = Some(events);
-        let mut params = json!({"limit":2,"sortKey":"updated_at","sortDirection":"desc"});
-        router.client_message(json!({"id":1,"method":"thread/list","params":params}));
-        let req = requests.try_recv().unwrap();
-        let native_page = json!({"data":[{"id":"native","updatedAt":26}],"nextCursor":null});
-        router.backend_message(Side::Codex, json!({"id":req["id"],"result":native_page}));
-        assert!(replies.try_recv().is_err());
-        let Input::CloudCatalog(rows) = timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(rows.len(), 2);
-        router.cloud.as_mut().unwrap().update(rows);
-        for m in router.merges.values_mut() {
-            m.pending_cloud = false;
+        for (method, row) in [
+            ("model/list", json!({"id":"gpt-native"})),
+            (
+                "thread/list",
+                json!({"id":CODEX, "name":"Native cloud session"}),
+            ),
+        ] {
+            router.client_message(json!({"id":1,"method":method,"params":{}}));
+            let req = requests.try_recv().unwrap();
+            assert_eq!(req["method"], method);
+            let page = json!({"data":[row],"nextCursor":null});
+            router.backend_message(Side::Codex, json!({"id":req["id"],"result":page}));
+            assert_eq!(replies.try_recv().unwrap()["result"]["data"], page["data"]);
         }
-        router.finish_merges();
-        let page = replies.try_recv().unwrap();
-        let claude_id = Provider::Claude.public_id("cse_123");
-        let codex_id = Provider::Codex.public_id(CODEX);
-        assert_eq!(page["result"]["data"][0]["id"], claude_id);
-        assert_eq!(page["result"]["data"][1]["id"], "native");
-        params["cursor"] = page["result"]["nextCursor"].clone();
-        router.client_message(json!({"id":2,"method":"thread/list","params":params}));
-        let req = requests.try_recv().unwrap();
-        router.backend_message(Side::Codex, json!({"id":req["id"],"result":native_page}));
-        // A cached page still checks that the signed-in user hasn't changed.
-        let Input::CloudCatalog(rows) = timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap()
-        else {
-            panic!("missing account check")
-        };
-        router.cloud.as_mut().unwrap().update(rows);
-        for m in router.merges.values_mut() {
-            m.pending_cloud = false;
-        }
-        router.finish_merges();
-        let second = replies.try_recv().unwrap();
-        assert_eq!(second["result"]["data"][0]["id"], codex_id);
-        assert!(second["result"]["nextCursor"].is_null());
-        let history = router.cloud.as_ref().unwrap();
-        assert_eq!(
-            history
-                .visible(&json!({"modelProviders":["anthropic"]}))
-                .count(),
-            1
-        );
-        assert_eq!(history.visible(&json!({"cwd":"/elsewhere"})).count(), 0);
-        assert_eq!(history.visible(&json!({"archived":true})).count(), 0);
-        router.client_message(json!({"id":3,"method":"thread/read","params":{"threadId":codex_id,"includeTurns":true}}));
-        let reply = timeout(Duration::from_secs(5), replies.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            reply["result"]["thread"]["turns"][0]["items"][0]["text"],
-            "old reply"
-        );
-        assert_eq!(reply["result"]["thread"]["canAcceptDirectInput"], false);
-        router.client_message(json!({"id":4,"method":"thread/resume","params":{"threadId":claude_id,"excludeTurns":true,"initialTurnsPage":{"limit":1}}}));
-        let reply = timeout(Duration::from_secs(5), replies.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let page = &reply["result"]["initialTurnsPage"];
-        // Further hydration must use that same snapshot, even if the reader goes offline.
-        fs::remove_file(tmp.path().join("claude-reader")).unwrap();
-        assert_eq!(page["data"][0]["id"], "p2");
-        assert_eq!(reply["result"]["thread"]["turns"], json!([]));
-        router.client_message(json!({"id":5,"method":"thread/turns/list","params":{"threadId":claude_id,"cursor":page["nextCursor"]}}));
-        let next = timeout(Duration::from_secs(5), replies.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(next["result"]["data"][0]["id"], "p1");
-        router.client_message(json!({"id":6,"method":"thread/items/list","params":{"threadId":claude_id,"turnId":"p1"}}));
-        let items = timeout(Duration::from_secs(5), replies.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(items["result"]["data"].as_array().unwrap().len(), 4);
-        router.client_message(json!({"id":9,"method":"thread/items/read","params":{"threadId":claude_id,"turnId":"p1","itemIds":["input:1"]}}));
-        let item = timeout(Duration::from_secs(5), replies.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            item["result"]["data"][0]["item"]["contentItems"][0]["text"],
-            "first line\nsecond line"
-        );
-        let pins = json!({"includedThreadIds":[claude_id,codex_id]});
-        assert_eq!(
-            protocol::thread_id_filter(&pins, "includedThreadIds")
-                .unwrap()
-                .unwrap()
-                .len(),
-            2
-        );
-        router.cloud.as_mut().unwrap().rows.clear();
-        router.client_message(
-            json!({"id":8,"method":"thread/resume","params":{"threadId":codex_id}}),
-        );
-        let cold = timeout(Duration::from_secs(5), replies.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            cold["result"]["thread"]["turns"][0]["items"][0]["text"],
-            "old reply"
-        );
-        for id in [claude_id, codex_id, Provider::Claude.public_id("unknown")] {
-            router.client_message(json!({"id":7,"method":"turn/start","params":{"threadId":id}}));
-            assert!(replies.try_recv().unwrap()["error"].is_object());
+        for provider in [Provider::Claude, Provider::Codex] {
+            let id = provider.public_id("unregistered");
+            router.client_message(json!({"id":2,"method":"thread/read","params":{"threadId":id}}));
+            assert!(replies.try_recv().unwrap().get("error").is_some());
         }
         assert!(requests.try_recv().is_err());
-    }
-
-    async fn next_message(rx: &mut mpsc::Receiver<Value>, key: &str, expected: Value) -> Value {
-        timeout(Duration::from_secs(5), async {
-            while let Some(msg) = rx.recv().await {
-                if msg[key] == expected {
-                    return msg;
-                }
-            }
-            panic!("Missing {key}={expected}")
-        })
-        .await
-        .unwrap()
     }
 
     #[tokio::test]
@@ -1479,23 +1141,15 @@ esac
             format!("cwd={:?}\ncodex={reader:?}\nclaude={reader:?}", dir.path()),
         )
         .unwrap();
-        let (client, mut replies) = mpsc::channel(4);
-        let (native, _requests) = mpsc::channel(4);
-        let mut router = Router::new(client, native, HashMap::new(), vec![]);
-        router.cloud = Some(History::new(Config::load(path.clone()).unwrap()));
         let listing = Config::load(path.clone()).unwrap();
 
-        // Another Desktop creates two bindings. Neither reader lists them yet.
+        // CLI bindings created by another process remain discoverable.
         let bindings = dir.path().join("cloud.toml.sessions");
         fs::create_dir(&bindings).unwrap();
         let sessions = [(Provider::Codex, CODEX), (Provider::Claude, "cse_123")];
         for (provider, raw) in sessions {
             let id = provider.public_id("draft");
             fs::write(bindings.join(&id), raw).unwrap();
-            router.client_message(json!({"id":1,"method":"thread/read","params":{"threadId":id}}));
-            let read = next_message(&mut replies, "id", json!(1)).await;
-            assert_eq!(read["result"]["thread"]["id"], id, "{read}");
-            assert_eq!(read["result"]["thread"]["sessionId"], id);
         }
 
         executable(
@@ -1535,375 +1189,5 @@ esac
             rows.iter()
                 .any(|entry| entry.row["id"] == Provider::Claude.public_id("draft"))
         );
-    }
-
-    #[tokio::test]
-    async fn cloud_desktop_drafts_recover_from_preflight_and_drain_detached_launches() {
-        let tmp = tempfile::tempdir().unwrap();
-        let helper = tmp.path().join("reader");
-        let cfg_path = tmp.path().join("cloud.toml");
-        executable(
-            &helper,
-            &format!(
-                r#"
-            [ "$1" = start ] && [ "$(cat)" = "task" ] || exit 1
-            printf '{{"sessionId":"{CODEX}","messageId":"%s","status":"started","turnId":"t"}}\n' "$2""#
-            ),
-        );
-        let mut history = History::new(Config {
-            cwd: tmp.path().into(),
-            codex: Some(helper),
-            writable: true,
-            repo: Some("bad slug".into()),
-            aliases: desktop::Aliases::open(cfg_path.clone()).unwrap(),
-            ..Default::default()
-        });
-        let (tx, mut rx) = mpsc::channel(8);
-        history.request(tx.clone(), json!({"id":1,"method":"thread/start","params":{
-            "model":"cloud:codex","effort":"none","approvalPolicy":"on-request","approvalsReviewer":"user",
-            "sandbox":"danger-full-access","config":{"features.some_feature":true}
-        }}), None);
-        let draft = next_message(&mut rx, "id", json!(1)).await;
-        let id = draft["result"]["thread"]["id"].clone();
-        let mut send = json!({"id":2,"method":"turn/start","params":{"threadId":id,
-            "clientUserMessageId":"bad id","input":[{"type":"text","text":"task"}]}});
-        history.request(tx.clone(), send.clone(), None);
-        assert!(next_message(&mut rx, "id", json!(2)).await["error"].is_object());
-        send["params"]["clientUserMessageId"] = json!("valid-id");
-        history.request(tx.clone(), send.clone(), None);
-        assert!(next_message(&mut rx, "id", json!(2)).await["error"].is_object());
-        for method in ["thread/read", "thread/resume"] {
-            history.request(
-                tx.clone(),
-                json!({"id":3,"method":method,"params":{"threadId":id,"includeTurns":true}}),
-                None,
-            );
-            let result = next_message(&mut rx, "id", json!(3)).await;
-            assert_eq!(result["result"]["thread"]["id"], id);
-            assert_eq!(result["result"]["thread"]["turns"], json!([]));
-        }
-        history.config.repo = None;
-        history.request(tx, send, None);
-        assert_eq!(history.loaded(), vec![id.clone()]);
-        drop(rx);
-        history.drain_writes().await;
-        let aliases = desktop::Aliases::open(cfg_path).unwrap();
-        assert_eq!(
-            aliases.public(Provider::Codex, CODEX).as_deref(),
-            id.as_str()
-        );
-    }
-
-    #[tokio::test]
-    async fn cloud_desktop_failed_resume_releases_reservation() {
-        let tmp = tempfile::tempdir().unwrap();
-        let helper = tmp.path().join("reader");
-        executable(&helper, r#"echo '{"data":[]}'"#);
-        let mut history = History::new(Config {
-            cwd: tmp.path().into(),
-            codex: Some(helper),
-            writable: true,
-            ..Default::default()
-        });
-        let (tx, mut rx) = mpsc::channel(8);
-        let id = Provider::Codex.public_id(CODEX);
-        history.request(
-            tx.clone(),
-            json!({"id":1,"method":"thread/resume","params":{"threadId":id}}),
-            None,
-        );
-        assert!(next_message(&mut rx, "id", json!(1)).await["error"].is_object());
-        history.request(
-            tx,
-            json!({"id":2,"method":"thread/unsubscribe","params":{"threadId":id}}),
-            None,
-        );
-        assert_eq!(
-            next_message(&mut rx, "id", json!(2)).await["result"]["status"],
-            "notSubscribed"
-        );
-    }
-
-    #[tokio::test]
-    async fn cloud_desktop_duplicate_followup_does_not_reopen_a_finished_turn() {
-        let tmp = tempfile::tempdir().unwrap();
-        let helper = tmp.path().join("reader");
-        executable(
-            &helper,
-            &format!(
-                r#"
-            case "$1" in
-                list) echo '{{"data":[{{"id":"{CODEX}"}}]}}' ;;
-                read) echo '{{"id":"{CODEX}","turns":[{{"id":"old","items":[],"status":"completed"}}]}}' ;;
-                send)
-                    cat >/dev/null
-                    if [ "$3" = first ]; then
-                        printf '{{"sessionId":"{CODEX}","messageId":"first","status":"duplicate","turnId":"old"}}\n'
-                    else
-                        printf '{{"sessionId":"{CODEX}","messageId":"second","status":"started","turnId":"new"}}\n'
-                    fi ;;
-                watch) echo '{{"method":"cloud/attached","params":{{"threadId":"{CODEX}"}}}}' ;;
-            esac"#
-            ),
-        );
-        let mut history = History::new(Config {
-            cwd: tmp.path().into(),
-            codex: Some(helper),
-            writable: true,
-            ..Default::default()
-        });
-        let (tx, mut rx) = mpsc::channel(16);
-        let id = Provider::Codex.public_id(CODEX);
-        history.request(
-            tx.clone(),
-            json!({"id":1,"method":"thread/resume","params":{"threadId":id}}),
-            None,
-        );
-        assert!(next_message(&mut rx, "id", json!(1)).await["result"].is_object());
-        next_message(&mut rx, "method", json!("warning")).await;
-        for key in ["first", "second"] {
-            history.request(
-                tx.clone(),
-                json!({"id":key,"method":"turn/start","params":{"threadId":id,
-                "clientUserMessageId":key,"input":[{"type":"text","text":"task"}]}}),
-                None,
-            );
-            let reply = next_message(&mut rx, "id", json!(key)).await;
-            if key == "first" {
-                assert!(reply["error"].is_object());
-                // The original observer was cancelled at send. A fresh
-                // attach ending before the next submission warns the client.
-                let warning = next_message(&mut rx, "method", json!("warning")).await;
-                assert_eq!(warning["params"]["threadId"], id);
-                assert!(warning["params"].get("turnId").is_none());
-            } else {
-                assert_eq!(reply["result"]["turn"]["id"], "new");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn cloud_desktop_launches_on_first_text_only_and_reopens_the_same_id() {
-        let tmp = tempfile::tempdir().unwrap();
-        let codex = tmp.path().join("reader");
-        let calls = tmp.path().join("calls");
-        let cfg_path = tmp.path().join("cloud.toml");
-        executable(
-            &codex,
-            &format!(
-                r#"
-            printf '%s\n' "$1" >> '{}'
-            case "$1" in
-                start-repo)
-                    [ "$3" = org/repo ] && [ "$(cat)" = "Review it" ] || exit 1
-                    printf '{{"sessionId":"{CODEX}","messageId":"%s","status":"started","turnId":"t1"}}\n' "$2" ;;
-                watch)
-                    [ "$2" = "{CODEX}" ] || exit 1
-                    echo '{{"method":"cloud/attached","params":{{"threadId":"{CODEX}"}}}}' ;;
-                read)
-                    [ "$2" = "{CODEX}" ] || exit 1
-                    echo '{{"id":"{CODEX}","turns":[{{"id":"t1","items":[{{"id":"a","type":"agentMessage","text":"done"}}],"status":"completed"}}]}}' ;;
-                list) echo '{{"data":[{{"id":"{CODEX}"}}]}}' ;;
-                *) exit 1 ;;
-            esac"#,
-                calls.display()
-            ),
-        );
-        fs::write(
-            &cfg_path,
-            format!(
-                "cwd = {:?}\ncodex = {codex:?}\nwritable = true\nrepo = \"org/repo\"\n",
-                tmp.path()
-            ),
-        )
-        .unwrap();
-        let (client, mut replies) = mpsc::channel(32);
-        let (native, mut requests) = mpsc::channel(8);
-        let mut router = Router::new(client, native, HashMap::new(), vec![]);
-        let start = json!({"id":1,"method":"thread/start","params":{"model":"cloud:codex"}});
-        // Clients without a cloud configuration must never dispatch locally.
-        router.client_message(start.clone());
-        assert!(replies.try_recv().unwrap()["error"].is_object());
-        router.cloud = Some(History::new(Config::load(cfg_path.clone()).unwrap()));
-        router.client_message(json!({"id":0,"method":"model/list","params":{}}));
-        let req = requests.try_recv().unwrap();
-        router.backend_message(
-            Side::Codex,
-            json!({"id":req["id"],"result":{"data":[],"nextCursor":null}}),
-        );
-        let picker = next_message(&mut replies, "id", json!(0)).await;
-        assert_eq!(picker["result"]["data"][0]["id"], "cloud:codex");
-        router.client_message(start);
-        let draft = next_message(&mut replies, "id", json!(1)).await;
-        let id = draft["result"]["thread"]["id"].clone();
-        assert!(is_cloud(&json!({"threadId":id})));
-        assert_eq!(draft["result"]["thread"]["canAcceptDirectInput"], true);
-        for (method, patch) in [
-            ("thread/resume", json!({"approvalPolicy":"never"})),
-            (
-                "thread/resume",
-                json!({"config":{"shell_environment_policy.set":{"A":"B"}}}),
-            ),
-            ("thread/resume", json!({"model":"cloud:claude"})),
-            (
-                "thread/settings/update",
-                json!({"approvalsReviewer":"auto_review"}),
-            ),
-            (
-                "thread/settings/update",
-                json!({"environments":[{"environmentId":"other"}]}),
-            ),
-            ("turn/start", json!({"additionalContext":{"key":"extra"}})),
-            ("turn/start", json!({"additionalContext":{}})),
-            ("turn/start", json!({"environments":[]})),
-            ("turn/start", json!({"effort":"high"})),
-            ("turn/start", json!({"serviceTierForTurn":"priority"})),
-            (
-                "turn/start",
-                json!({"collaborationMode":{"mode":"default","settings":{"developer_instructions":"extra"}}}),
-            ),
-        ] {
-            let mut params = patch;
-            params["threadId"] = id.clone();
-            if method == "turn/start" {
-                params["input"] = json!([{"type":"text","text":"Review it"}]);
-            }
-            router.client_message(json!({"id":10,"method":method,"params":params}));
-            assert!(next_message(&mut replies, "id", json!(10)).await["error"].is_object());
-        }
-        for input in [json!([{"type":"localImage","path":"not-read"}]), json!([])] {
-            router.client_message(
-                json!({"id":2,"method":"turn/start","params":{"threadId":id,"input":input}}),
-            );
-            assert!(next_message(&mut replies, "id", json!(2)).await["error"].is_object());
-        }
-        assert!(!calls.exists());
-        let send = json!({"id":3,"method":"turn/start","params":{"threadId":id,"clientUserMessageId":"req1","input":[{"type":"text","text":"Review it"}]}});
-        router.client_message(send.clone());
-        assert_eq!(
-            next_message(&mut replies, "id", json!(3)).await["result"]["turn"]["id"],
-            "t1"
-        );
-        let event = next_message(&mut replies, "method", json!("item/completed")).await;
-        assert_eq!(event["params"]["threadId"], id);
-        assert_eq!(event["params"]["item"]["text"], "done");
-        let done = next_message(&mut replies, "method", json!("turn/completed")).await;
-        assert_eq!(done["params"]["turn"]["id"], "t1");
-        router.client_message(send);
-        assert!(next_message(&mut replies, "id", json!(3)).await["error"].is_object());
-        router
-            .client_message(json!({"id":4,"method":"thread/unsubscribe","params":{"threadId":id}}));
-        assert_eq!(
-            next_message(&mut replies, "id", json!(4)).await["result"]["status"],
-            "unsubscribed"
-        );
-        let cfg = Config::load(cfg_path).unwrap();
-        let listed = load_catalog(&cfg, Provider::Codex).await.unwrap();
-        assert_eq!(listed[0].row["id"], id);
-        router.cloud = Some(History::new(cfg));
-        router.client_message(json!({"id":5,"method":"thread/resume","params":{"threadId":id}}));
-        let resumed = next_message(&mut replies, "id", json!(5)).await;
-        assert_eq!(resumed["result"]["thread"]["id"], id);
-        assert_eq!(resumed["result"]["thread"]["turns"][0]["id"], "t1");
-        assert_eq!(
-            fs::read_to_string(calls)
-                .unwrap()
-                .matches("start-repo")
-                .count(),
-            1
-        );
-        assert!(requests.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn cloud_desktop_uses_active_turn_for_steer_queue_and_interrupt() {
-        let tmp = tempfile::tempdir().unwrap();
-        let codex = tmp.path().join("reader");
-        executable(
-            &codex,
-            &format!(
-                r#"
-            case "$1" in
-                list) echo '{{"data":[{{"id":"{CODEX}"}}]}}' ;;
-                read) echo '{{"id":"{CODEX}","turns":[{{"id":"t","status":"inProgress","items":[]}}]}}' ;;
-                watch) echo '{{"method":"cloud/attached","params":{{"threadId":"{CODEX}"}}}}' ;;
-                steer)
-                    [ "$COMRADEX_CLOUD_EXPECTED_TURN" = t ] && [ "$2" = "{CODEX}" ] && [ "$(cat)" = "st" ] || exit 1
-                    printf '{{"sessionId":"{CODEX}","turnId":"t","messageId":"%s","status":"steered"}}\n' "$3" ;;
-                queue)
-                    if [ "$3" = duplicate ]; then
-                        cat >/dev/null
-                        echo '{{"sessionId":"{CODEX}","messageId":"duplicate","status":"duplicate"}}'
-                        exit 0
-                    fi
-                    [ "$2" = "{CODEX}" ] && [ "$3" = client-q ] && [ "$(cat)" = "next" ] || exit 1
-                    printf '{{"sessionId":"{CODEX}","submissionId":"q","messageId":"%s","status":"queued"}}\n' "$3" ;;
-                interrupt)
-                    [ "$2" = "{CODEX}" ] && [ "$3" = t ] || exit 1
-                    echo '{{"sessionId":"{CODEX}","turnId":"t","status":"interrupted"}}' ;;
-                *) exit 1 ;;
-            esac"#
-            ),
-        );
-        let mut history = History::new(Config {
-            cwd: tmp.path().into(),
-            codex: Some(codex),
-            writable: true,
-            ..Default::default()
-        });
-        let (tx, mut rx) = mpsc::channel(32);
-        let id = Provider::Codex.public_id(CODEX);
-        for (n, (method, mut p)) in [
-            ("thread/resume", json!({})),
-            (
-                "turn/steer",
-                json!({"expectedTurnId":"old","input":[{"type":"text","text":"st"}]}),
-            ),
-            (
-                "turn/steer",
-                json!({"expectedTurnId":"t","input":[{"type":"text","text":"st"}]}),
-            ),
-            (
-                "thread/queue/add",
-                json!({"clientUserMessageId":"client-q","input":[{"type":"text","text":"next"}]}),
-            ),
-            (
-                "thread/queue/add",
-                json!({"clientUserMessageId":"duplicate","input":[{"type":"text","text":"next"}]}),
-            ),
-            ("thread/queue/list", json!({})),
-            ("turn/interrupt", json!({"turnId":"t"})),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            p["threadId"] = json!(id);
-            history.request(tx.clone(), json!({"id":n,"method":method,"params":p}), None);
-            let reply = next_message(&mut rx, "id", json!(n)).await;
-            match n {
-                0 => assert_eq!(reply["result"]["thread"]["status"]["type"], "active"),
-                1 => assert!(
-                    reply["error"]["message"]
-                        .as_str()
-                        .unwrap()
-                        .contains("expectedTurnId")
-                ),
-                2 => assert_eq!(reply["result"]["turnId"], "t"),
-                3 => assert_eq!(reply["result"]["queuedSubmission"]["id"], "q"),
-                4 => assert!(
-                    reply["error"]["message"]
-                        .as_str()
-                        .unwrap()
-                        .contains("already accepted")
-                ),
-                5 => assert!(
-                    reply["error"]["message"]
-                        .as_str()
-                        .unwrap()
-                        .contains("cannot be listed")
-                ),
-                _ => assert_eq!(reply["result"], json!({})),
-            }
-        }
     }
 }

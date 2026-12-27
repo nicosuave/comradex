@@ -3,9 +3,9 @@
 On macOS and Linux, `comradex cloud` starts hosted coding sessions, sends
 follow-ups and reads conversations as JSON. Comradex reads prompts from stdin.
 Claude Code uses a private terminal for launch and full transcript imports. No
-command falls back to a local agent. Desktop opens
-conversations from other devices. You can separately enable
-writes and allow agents to delegate work to a configured cloud target.
+command falls back to a local agent. Desktop parents can also delegate work to
+a hosted Codex or Claude child. Comradex leaves the native cloud sidebar
+and model picker unchanged.
 
 ## Launch a session
 
@@ -26,7 +26,7 @@ printf '%s' 'Investigate this failure' | comradex cloud exec codex --environment
 printf '%s' 'Explain the changes' | comradex cloud exec codex --resume "$CODEX_ID"
 ```
 
-For history, live controls and Desktop, build the Codex helper below and
+For history, live controls and delegation, build the Codex helper below and
 set `COMRADEX_CLOUD_HISTORY` in your shell. Choose the default managed environment, a GitHub repository the
 cloud account can access, or an existing saved environment.
 
@@ -93,7 +93,7 @@ History requires the separate reader below.
 
 Use the native `sessionId` from the receipt or Claude session link for subsequent calls.
 For Codex this is the Cloud thread UUID. `desktopThreadId` identifies
-the corresponding Desktop row. A receipt acknowledges submission only.
+the stable local ID used for a delegated child. A receipt acknowledges submission only.
 On a timeout or ambiguous result, check the session before resubmitting.
 Comradex never automatically repeats a submission.
 
@@ -132,8 +132,8 @@ The built-in Claude watcher checks every three seconds at first. Each
 unchanged response doubles the interval up to 24 seconds, even during long
 turns. New activity restores the three-second interval. Each check reads
 the full paginated log through the signed-in CLI. It consumes no model turn.
-A disconnected Codex stream exits with an error. Desktop and delegated
-observers also reconcile with history to recover missed completions.
+A disconnected Codex stream exits with an error. Delegated agents also
+check history to recover missed completions.
 `send` and `queue` both enqueue messages. Claude does not expose a confirmed
 turn-specific steer or interrupt through this adapter.
 
@@ -142,7 +142,7 @@ turn-specific steer or interrupt through this adapter.
 Use either reader or both. History readers use JSON over pipes. Automatic
 Claude imports also open a private terminal.
 Keep the config and executables in a trusted location outside project
-checkouts. The reader account determines which history Desktop can see.
+checkouts. The reader account determines which history you can see.
 
 ### Codex Cloud
 
@@ -162,7 +162,7 @@ Point `codex` directly at `comradex-cloud-history`. Run the helper with
 `list` to check discovery or `read <thread-uuid>` to fetch a conversation.
 Both commands print private data. Your account needs Cloud access.
 
-Rebuild the helper when upgrading. Desktop and delegated agents use its
+Rebuild the helper when upgrading. Delegated agents use its
 local `identity` command to bind history, controls and recovery to the
 selected ChatGPT user and workspace. Reconnect Desktop after switching
 accounts. Restore the original account to continue an existing agent.
@@ -247,11 +247,10 @@ that signal additional pages or truncation. A provider may still omit older
 messages without reporting it. Discovery includes the recent routine runs returned by the reader
 (up to three per routine with 0.2.5).
 
-## Configure the CLI and Desktop
+## Configure the CLI and delegation
 
 Create a TOML file with absolute paths and omit the key for any unused
-reader. The display directory must already exist. It groups all conversations
-from the configured readers and does not have to contain a checkout.
+reader. The directory in `cwd` must already exist. It does not need a checkout.
 
 ```toml
 cwd = "/Users/me/Cloud history"
@@ -259,10 +258,10 @@ codex = "/Users/me/.local/bin/comradex-cloud-history"
 # claude = "/Users/me/.local/bin/cloud-sessions" # optional raw reader override
 codex_cli = "/opt/homebrew/bin/codex"
 claude_cli = "/Users/me/.local/bin/claude"
-claude_repo = "/Users/me/Code/comradex" # trusted checkout for Desktop and agent launches
+claude_repo = "/Users/me/Code/comradex" # trusted checkout for native imports and delegation
 # claude_auto_import = false # disable automatic recovery of shortened replies
 
-# Optional Desktop launch targets. Choose repo or environment for Codex.
+# Optional delegation targets. Choose repo or environment for Codex.
 repo = "nicosuave/comradex"
 # environment = "asenvcfg_..."
 
@@ -273,34 +272,20 @@ remote_control = false
 ```
 
 Set `COMRADEX_CLOUD_HISTORY` to the absolute TOML path in the shell
-running the CLI. For optional Desktop discovery, also set it on the
-**Comradex process hosting the Desktop router**. A running daemon
-does not inherit new environment variables from a shell. Connect a new
-Desktop client after starting the configured host. To disable, unset the
-variable on the host and restart it. To make cloud sessions available
-on your phone, also set `remote_control = true` on the host. This grants
-connected Remote Control clients access to the same cloud history and any
-enabled write or delegation privileges. External MCP sessions are excluded.
-
-## Using Desktop
-
-Set `writable = true` to continue existing cloud conversations or select
-**Codex Cloud** or **Claude Code Cloud** when starting a new chat.
-For Claude creation, configure `claude_cli` and `claude_repo`.
-A draft starts no worker until the first text prompt. Local threads keep
-their original execution location. Hosted permissions come from the provider.
-Use plain text with the default cloud settings. Comradex rejects unsupported
-context, permission and environment changes. You can add a queued message.
-Inspect or edit the hosted queue in the provider's own session.
-
-The router saves Desktop-to-provider ID mappings in a private
-`<config>.sessions` directory beside the TOML file. Keep it with your config.
-Resuming fetches fresh history and reconnects to a running turn. If updates
-disconnect, reopen the conversation before deciding whether to send again.
+running the CLI. For delegation, also set it on the Comradex process hosting
+the Desktop router. Connect a new client after starting the configured host.
 
 ## Delegating hosted work
 
-Also set `delegation = true` and configure a specific target with a reader.
+Set `writable = true` and `delegation = true` and configure a target and
+reader for each provider you use. To allow Remote Control clients to view
+and delegate cloud work, also set `remote_control = true` on the host.
+External MCP sessions are excluded.
+
+Open a cloud child under its parent to read its history. Send follow-ups
+through the parent using `followup_task`. Standalone sessions stay in the
+provider’s own interface and are also accessible through the CLI.
+
 A persistent parent through Desktop or enabled Remote Control with full
 access, approval policy `never` and no disabled plugins can use the following `spawn_agent` arguments.
 
@@ -357,15 +342,8 @@ Hosted Antigravity sessions have no supported ACP transport in agy 1.6.1.
 
 ## History behavior and limits
 
-- `thread/list` merges cloud rows into the normal paginated list. The router
-  refreshes the catalog on demand after 60 seconds. A reader failure or
-  10-second discovery timeout leaves other providers available. Archived,
-  relation, section, project-specific and current-account-only views exclude
-  top-level cloud rows. Delegated children appear under their parent and
-  inherit its folder for relation listings. Search matches titles and previews.
-- Desktop uses stable, provider-specific UUIDs. A cold read or resume resolves
-  the ID against the reader's catalog. `thread/read` with `includeTurns`
-  and `thread/resume` fetch fresh history. Read-only configurations never launch workers.
+- Delegated children inherit their parent’s folder. Opening a child fetches
+  its history using the session ID saved with the delegation.
 - The most recently opened snapshot is reused for page requests for up to
   60 seconds. The router supports turn, item and metadata pagination, item
   lookup and deferred inline image reads. Claude’s native import retains

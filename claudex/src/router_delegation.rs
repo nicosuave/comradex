@@ -4119,8 +4119,7 @@ impl Router {
             if self.agents.shared.is_rejected_agent_thread(id) {
                 return false;
             }
-            // The provider catalog lacks parent placement. Reinsert hosted
-            // children below only if the relation and connection permit it.
+            // Insert hosted children only through their registered parent below.
             self.agents.registry.agents.get(id).is_none_or(|agent| {
                 agent.is_external() || (include_children && agent.cloud.is_none())
             })
@@ -4159,7 +4158,9 @@ impl Router {
                     .is_some_and(|p| p.contains_key("projectId"))
                     && params["projectId"].is_null()
                     && !agent.thread["projectId"].is_null()
-                || (agent.cloud.is_some() && params["currentAccountOnly"] == true)
+                || (agent.cloud.is_some()
+                    && (params["currentAccountOnly"] == true
+                        || (parent.is_none() && ancestor.is_none())))
                 || params["modelProviders"]
                     .as_array()
                     .is_some_and(|providers| {

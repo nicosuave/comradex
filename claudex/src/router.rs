@@ -266,7 +266,6 @@ impl Side {
 enum Input {
     Client(Value),
     ClientClosed,
-    CloudCatalog(Vec<cloud::Entry>),
     CloudAgent(Box<agents::CloudEvent>),
     Backend(Side, Value),
     BackendClosed(Side),
@@ -379,7 +378,6 @@ struct Merge {
     /// Read receipts reported with facade pages, by thread id.
     facade_read_states: serde_json::Map<String, Value>,
     pending_facades: HashSet<Side>,
-    pending_cloud: bool,
 }
 
 struct Forwarded {
@@ -1034,15 +1032,6 @@ where
                 }
             }
             Input::CloudAgent(event) => router.cloud_agent_event(*event),
-            Input::CloudCatalog(rows) => {
-                if let Some(cloud) = &mut router.cloud {
-                    cloud.update(rows);
-                }
-                for merge in router.merges.values_mut() {
-                    merge.pending_cloud = false;
-                }
-                router.finish_merges();
-            }
             Input::Client(message) => router.client_message(message),
             Input::Backend(side, message) => router.backend_message(side, message),
             Input::ClientClosed | Input::BackendClosed(Side::Codex) => break,
@@ -1077,9 +1066,6 @@ where
     // A cloud mutation can outlive the window. Drain its receipt and persist
     // the binding before dropping the reservation. Never resubmit on loss.
     router.drain_cloud_submissions(&mut receiver).await;
-    if let Some(history) = &router.cloud {
-        history.drain_writes().await;
-    }
     // Closing Codex's stdin lets it finish its own shutdown.
     drop(router);
     if let Some(child) = &mut child {
@@ -2138,12 +2124,7 @@ impl Router {
             }
             return;
         };
-        if cloud::is_cloud(&message["params"])
-            || (matches!(
-                method.as_str(),
-                "thread/start" | "turn/start" | "thread/settings/update"
-            ) && cloud::selected(&message["params"]).is_some())
-        {
+        if cloud::is_cloud(&message["params"]) {
             self.sync_shared_agents();
             if let Some(cloud) = &mut self.cloud {
                 let agent = message["params"]["threadId"]
@@ -2200,10 +2181,7 @@ impl Router {
             return;
         }
         if method == "thread/list"
-            && (!self.facades.is_empty()
-                || routed_list_cursor
-                || self.has_known_agents()
-                || self.cloud.is_some())
+            && (!self.facades.is_empty() || routed_list_cursor || self.has_known_agents())
         {
             for field in ["includedThreadIds", "excludedThreadIds"] {
                 if let Err(error) = crate::protocol::thread_id_filter(&params, field) {
@@ -2264,12 +2242,7 @@ impl Router {
             }
             "model/list"
                 if params["modelProvider"].is_null()
-                    && (!self.available_facades().is_empty()
-                        || self.local_provider.is_some()
-                        || self
-                            .cloud
-                            .as_ref()
-                            .is_some_and(|cloud| cloud.config.writable)) =>
+                    && (!self.available_facades().is_empty() || self.local_provider.is_some()) =>
             {
                 self.request_local_provider_models();
                 for side in self.available_facades() {
@@ -2290,15 +2263,6 @@ impl Router {
                     .collect();
                 self.send_client(json!({"id":id,"result":{"data":models,"nextCursor":null}}));
             }
-            "model/list" if cloud::picker_provider(&params["modelProvider"]).is_some() => {
-                let models: Vec<_> = self
-                    .cloud
-                    .iter()
-                    .flat_map(|history| history.models())
-                    .filter(|model| model["id"] == params["modelProvider"])
-                    .collect();
-                self.send_client(json!({"id":id,"result":{"data":models,"nextCursor":null}}));
-            }
             // The desktop scopes an existing chat's picker to its provider.
             "model/list" => {
                 let side = params["modelProvider"]
@@ -2306,9 +2270,7 @@ impl Router {
                     .map_or(Side::Codex, |provider| self.provider_side(provider));
                 self.forward(side, message);
             }
-            "thread/loaded/list"
-                if !self.available_facades().is_empty() || self.cloud.is_some() =>
-            {
+            "thread/loaded/list" if !self.available_facades().is_empty() => {
                 self.start_merge(id, MergeKind::Loaded, params);
             }
             "thread/attachmentOwner/list" if !self.available_facades().is_empty() => {
@@ -2338,7 +2300,6 @@ impl Router {
             }
             "thread/list"
                 if !self.available_facades().is_empty()
-                    || self.cloud.is_some()
                     || routed_list_cursor
                     || self.has_known_agents()
                     || (!self.facades.is_empty() && params["includedThreadIds"].is_array()) =>
@@ -2799,11 +2760,6 @@ impl Router {
         } else {
             vec![]
         };
-        let pending_cloud = matches!(kind, MergeKind::Threads)
-            && self
-                .cloud
-                .as_mut()
-                .is_some_and(|cloud| cloud.refresh(&params, self.events.as_ref()));
         self.merges.insert(
             merge,
             Merge {
@@ -2817,7 +2773,6 @@ impl Router {
                 facade_items: vec![],
                 facade_read_states: serde_json::Map::new(),
                 pending_facades: facades.iter().copied().collect(),
-                pending_cloud,
             },
         );
         self.internal_request(
@@ -2936,7 +2891,6 @@ impl Router {
             .filter(|(_, m)| {
                 m.codex.is_some()
                     && m.pending_facades.is_empty()
-                    && !m.pending_cloud
                     && (!matches!(m.kind, MergeKind::Models) || models_ready)
             })
             .map(|(id, _)| *id)
@@ -2970,13 +2924,6 @@ impl Router {
                                     .cloned(),
                             );
                         }
-                    }
-                    if let Some(cloud) = &self.cloud {
-                        data.extend(
-                            cloud
-                                .models()
-                                .filter(|model| seen.insert(model["id"].clone())),
-                        );
                     }
                     if let Some(local_provider) = &self.local_provider {
                         self.local_provider_conflicts = local_provider
@@ -3019,9 +2966,6 @@ impl Router {
                 }
                 if last_page && let Some(data) = result["data"].as_array_mut() {
                     data.extend(state.facade_items.into_iter().map(|(_, item)| item));
-                    if let Some(cloud) = &self.cloud {
-                        data.extend(cloud.loaded());
-                    }
                     let mut seen = HashSet::new();
                     data.retain(|id| seen.insert(id.to_string()));
                 }
@@ -3108,14 +3052,6 @@ impl Router {
                     }
                 }
                 if !section_order {
-                    if let Some(cloud) = &self.cloud {
-                        merged.extend(
-                            cloud
-                                .visible(&state.params)
-                                .filter(|row| in_window(sort_value(row, field)))
-                                .cloned(),
-                        );
-                    }
                     merged.sort_by_key(|item| {
                         let value = sort_value(item, field);
                         if descending { -value } else { value }
