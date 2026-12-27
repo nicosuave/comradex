@@ -2330,7 +2330,7 @@ impl Router {
                     .as_str()
                     .or_else(|| agent?.turn_id.as_deref())
                     .filter(|id| !id.is_empty());
-                if turn.is_none() && !agent.is_some_and(|a| a.cloud.is_some()) {
+                if turn.is_none() && agent.is_none_or(|a| a.cloud.is_none()) {
                     return Err("Native turn/start did not return a turn ID".to_owned());
                 }
                 Ok(turn.map(str::to_owned))
