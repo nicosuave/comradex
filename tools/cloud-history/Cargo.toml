@@ -1,0 +1,30 @@
+[workspace]
+
+[package]
+name = "comradex-cloud-history"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+anyhow = "1"
+codex-cloud-client = { path = "../../target/cloud-source/codex-rs/cloud-client" }
+codex-login = { path = "../../target/cloud-source/codex-rs/login" }
+codex-protocol = { path = "../../target/cloud-source/codex-rs/protocol" }
+codex-utils-home-dir = { path = "../../target/cloud-source/codex-rs/utils/home-dir" }
+codex-config = { path = "../../target/cloud-source/codex-rs/config" }
+codex-exec-server = { path = "../../target/cloud-source/codex-rs/exec-server" }
+codex-http-client = { path = "../../target/cloud-source/codex-rs/http-client" }
+futures-util = { version = "0.3", default-features = false }
+serde_json = "1"
+sha2 = "0.10"
+uuid = "1"
+tokio = { version = "1", features = ["macros","rt-multi-thread"] }
+
+[dev-dependencies]
+base64 = "0.22"
+tempfile = "3"
+
+[patch.crates-io]
+tokio-tungstenite = { path = "../../target/cloud-ws" }
+tungstenite = { path = "../../target/cloud-ws-core" }
