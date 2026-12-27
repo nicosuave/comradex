@@ -87,6 +87,9 @@ pub(super) async fn read(
                 .any(|item| item["type"] == "agentMessage")
         {
             client.imports.restore(repo, id, turns).await;
+            if cfg.auto_import() {
+                client.imports.automate(path, repo, id, turns).await;
+            }
         }
     })
     .await;
