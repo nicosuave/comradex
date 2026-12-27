@@ -522,6 +522,11 @@ impl State {
             } else {
                 item
             };
+            // A cloud cwd is already a display directory. A generated path
+            // here would never match the cloud reader's exact cwd filter.
+            if thread["originator"] == "comradex-cloud" {
+                continue;
+            }
             let Some(raw_cwd) = thread["cwd"].as_str().map(str::to_owned) else {
                 continue;
             };
@@ -548,6 +553,33 @@ impl State {
                 shared.remove_rewrite(&id);
             }
         }
+    }
+
+    /// iOS asks for a parent's children under the directory shown by its
+    /// last listing, which may be a project root or a synthetic path.
+    pub(super) fn parent_display_cwd(
+        &self,
+        parent: &str,
+        cwd: &Value,
+        filter: &Value,
+    ) -> Option<Value> {
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = shared.rewritten_cwds.get(parent)?;
+        if cwd != entry.real_cwd.as_str() {
+            return None;
+        }
+        entry
+            .display_cwds
+            .iter()
+            .rev()
+            .find(|alias| {
+                filter.is_null()
+                    || filter == alias.as_str()
+                    || filter
+                        .as_array()
+                        .is_some_and(|dirs| dirs.iter().any(|d| d == alias.as_str()))
+            })
+            .map(|alias| json!(alias))
     }
 
     pub(super) fn forget_thread(&self, thread_id: &str) {
@@ -1389,6 +1421,7 @@ mod tests {
                 {"id": "t-wt", "path": &rollout_wt, "cwd": &worktree, "createdAt": 1797724800},
                 {"id": "t-wt-sub", "cwd": &worktree_subpkg, "createdAt": 1797724800},
                 {"id": "t-scratch", "cwd": &scratch, "createdAt": 1797638400},
+                {"id": "t-cloud", "cwd": &scratch, "originator": "comradex-cloud"},
             ]
         });
         state.normalize_thread_list(&json!({}), &mut list_result);
@@ -1401,6 +1434,16 @@ mod tests {
             &scratch_display,
             Some("t-scratch")
         ));
+
+        assert_eq!(data[3]["cwd"], json!(scratch));
+        assert_eq!(
+            state.parent_display_cwd("t-scratch", &json!(scratch), &json!([scratch_display])),
+            Some(json!(scratch_display))
+        );
+        assert_eq!(
+            state.parent_display_cwd("t-scratch", &json!(scratch), &json!(repo)),
+            None
+        );
 
         // Simulate stream reconnect sharing SharedCache.
         let mut reconnected = State::with_shared(shared);

@@ -590,6 +590,7 @@ struct LaunchReservation {
     harness: PacingHarness,
     owner_token: u64,
     connection_id: u64,
+    observer_paused: bool,
 }
 
 /// Parameters for reserving an exclusive launch slot in `SharedOrchestration`.
@@ -734,6 +735,7 @@ impl SharedOrchestration {
                 harness: req.harness,
                 owner_token,
                 connection_id: req.connection_id,
+                observer_paused: false,
             },
         );
         Ok(LaunchGuard {
@@ -772,6 +774,59 @@ impl SharedOrchestration {
         {
             state.launches.remove(id);
         }
+    }
+
+    pub(crate) fn launch_pending(&self, id: &str) -> bool {
+        self.inner.lock().unwrap().launches.contains_key(id)
+    }
+
+    // An unobserved cloud task still counts against admission. A parent can
+    // request observation from a different window while the old one is open.
+    pub(crate) fn pause_cloud_observer(&self, id: &str, connection_id: u64) {
+        let mut state = self.inner.lock().unwrap();
+        if let Some(slot) = state.launches.get_mut(id)
+            && slot.connection_id == connection_id
+        {
+            slot.observer_paused = true;
+        }
+    }
+
+    // The provider already admitted this work. Reattach one observer without
+    // asking the launch pacer to approve another task, even during cooldown.
+    pub(crate) fn claim_cloud_observer(
+        &self,
+        agent: &Agent,
+        connection_id: u64,
+        retry: bool,
+    ) -> bool {
+        let mut state = self.inner.lock().unwrap();
+        if state
+            .launches
+            .get(&agent.id)
+            .is_some_and(|slot| !retry || !slot.observer_paused)
+            || state.removed_agents.contains(&agent.id)
+            || state.agents.get(&agent.id).is_some_and(|entry| {
+                !entry.agent.running()
+                    || entry.agent.turn_id != agent.turn_id
+                    || entry.agent.cloud.as_ref().map(|c| &c.generation)
+                        != agent.cloud.as_ref().map(|c| &c.generation)
+            })
+        {
+            return false;
+        }
+        state.next_id = state.next_id.saturating_add(1);
+        let owner_token = state.next_id;
+        state.launches.insert(
+            agent.id.clone(),
+            LaunchReservation {
+                root: agent.root.clone(),
+                harness: agent.harness.into(),
+                owner_token,
+                connection_id,
+                observer_paused: false,
+            },
+        );
+        true
     }
 
     pub fn release_launch(&self, id: &str) {

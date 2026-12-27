@@ -10,7 +10,6 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::time::{Instant as TokioInstant, timeout_at};
 use tokio_util::codec::{FramedRead, LinesCodec};
 
-#[cfg(test)]
 impl Config {
     // Match the representation in get_run_log without changing what gets
     // submitted. The CLI flattens whitespace and clips to 1000 JS code units.

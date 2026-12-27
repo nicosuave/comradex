@@ -448,7 +448,15 @@ impl Desktop {
     async fn delegate(&mut self, parent: &str, model: &str, actions: Value) -> Vec<Value> {
         let request = self.turn(parent, model, &script(actions)).await;
         assert!(request.get("error").is_none(), "{request}");
-        reports(&self.completed(parent).await)
+        let turn_id = request["result"]["turn"]["id"].as_str().unwrap();
+        let completed = self
+            .until(|v| {
+                v["method"] == "turn/completed"
+                    && v["params"]["threadId"] == parent
+                    && v["params"]["turn"]["id"] == turn_id
+            })
+            .await;
+        reports(&completed)
     }
 
     async fn collect(&mut self, parent: &str, model: &str, child: &str) -> Value {
@@ -2462,21 +2470,23 @@ async fn nested_delegation_keeps_one_tree_across_both_harnesses() {
     let nested = script(json!([
         {"tool":"spawn_agent","arguments":{"harness":"codex","model":"gpt-fake","message":"nested task"}}
     ]));
-    desktop.turn(&parent,"gpt-fake",&script(json!([
+    let reports = desktop.delegate(&parent, "gpt-fake", json!([
         {"tool":"spawn_agent","arguments":{"harness":"claude","model":"opus","message":nested}}
-    ]))).await;
-    let completed = desktop.completed(&parent).await;
-    let reports = reports(&completed);
+    ])).await;
     let outer = result(&reports[0])["agent_id"].clone();
-    desktop
-        .completion_wakes(&parent, &[outer.as_str().unwrap()])
-        .await;
+    // A nested completion can wake the same parent again before list_agents
+    // replies. Keep a real wake buffered to exercise that ordering every time.
+    let wake = desktop.completed(&parent).await;
+    desktop.history.push(wake);
     let listed = desktop
         .delegate(
             &parent,
             "gpt-fake",
             json!([{"tool":"list_agents","arguments":{}}]),
         )
+        .await;
+    desktop
+        .completion_wakes(&parent, &[outer.as_str().unwrap()])
         .await;
     assert_eq!(result(&listed[0])["agents"].as_array().unwrap().len(), 2);
     let all = desktop
@@ -5912,8 +5922,18 @@ async fn delegation_v0209_catalog_migrates_and_dedicated_acp_discovery_roundtrip
 
     let v0209_spec = claude_codex_server::delegation::previous_dynamic_specs()
         .into_iter()
-        .nth(2)
-        .expect("v0.20.9 catalog spec");
+        .find(|spec| {
+            let tools = spec["tools"].as_array().unwrap();
+            spec["name"] == claude_codex_server::delegation::NAMESPACE
+                && tools.len() == 6
+                && tools.iter().any(|tool| {
+                    tool["name"] == "spawn_agent"
+                        && tool["inputSchema"]["properties"]["effort"]["enum"]
+                            .as_array()
+                            .is_some_and(|efforts| efforts.contains(&json!("persistent")))
+                })
+        })
+        .expect("v0.20.9 six-tool catalog with persistent effort");
     let thread = desktop
         .thread(json!({
             "model": "opus",
@@ -5951,18 +5971,20 @@ async fn delegation_v0209_catalog_migrates_and_dedicated_acp_discovery_roundtrip
     desktop
         .ok("thread/resume", json!({"threadId": thread}))
         .await;
+    let current = claude_codex_server::dynamic_tools::parse(&json!([
+        claude_codex_server::delegation::dynamic_spec()
+    ]))
+    .unwrap();
+    let expected = json!(current);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let updated: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
-        let has_list_caps = updated["settings"]["dynamic_tools"]
-            .as_array()
-            .is_some_and(|tools| tools.iter().any(|t| t["name"] == "list_capabilities"));
-        if has_list_caps {
+        if updated["settings"]["dynamic_tools"] == expected {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "v0.20.9 catalog was not migrated to 7-tool catalog: {updated}"
+            "v0.20.9 catalog was not migrated to the current Desktop catalog: {updated}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }

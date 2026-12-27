@@ -1,4 +1,4 @@
-//! Opt-in cloud sessions for the local desktop router.
+//! Hosted CLI sessions and read-only history for delegated cloud children.
 //! A cloud id must never fall through to a local harness, including on cold resume.
 #[path = "cloud_claude_log.rs"]
 mod claude_log;
@@ -9,10 +9,11 @@ mod desktop;
 #[path = "cloud_ops.rs"]
 pub(super) mod ops;
 pub use cli::CloudCommand;
+pub(super) use cli::uncertain;
 
-use super::MAX_FRAME;
+use super::{MAX_FRAME, error};
 use crate::{
-    protocol,
+    protocol, server,
     store::{Record, Settings},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -22,16 +23,17 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::{OnceCell, mpsc},
+    sync::{OnceCell, Semaphore, mpsc},
     time::timeout,
 };
 
 use sha2::{Digest, Sha256};
+const TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Provider {
@@ -93,9 +95,13 @@ impl Provider {
             .find(|k| id.get_version_num() == 8 && id.as_bytes().starts_with(&k.prefix()))
     }
 }
+pub(super) fn is_cloud(p: &Value) -> bool {
+    Provider::from_params(p).is_some()
+}
 
 #[derive(Clone)]
 pub(super) struct Entry {
+    principal: Option<String>,
     native: String,
     pub(super) row: Value,
 }
@@ -110,6 +116,10 @@ pub(super) struct Config {
     pub(super) claude_cli: Option<PathBuf>,
     #[serde(default)]
     pub(super) writable: bool,
+    #[serde(default)]
+    pub(super) delegation: bool,
+    #[serde(default)]
+    pub(super) remote_control: bool,
     pub(super) repo: Option<String>,
     pub(super) environment: Option<String>,
     pub(super) claude_repo: Option<PathBuf>,
@@ -122,6 +132,10 @@ pub(super) struct Config {
     principal: Option<Arc<OnceCell<String>>>,
     #[serde(skip)]
     expected_principal: Option<String>,
+}
+
+pub(super) fn config_path() -> Option<PathBuf> {
+    std::env::var_os("COMRADEX_CLOUD_HISTORY").map(PathBuf::from)
 }
 
 impl Config {
@@ -140,6 +154,21 @@ impl Config {
             .to_owned())
     }
 
+    pub(super) fn bind_account(&mut self, tag: Option<&str>) -> Result<()> {
+        if let Some(tag) = tag {
+            ensure!(
+                self.bound_account().is_none_or(|current| current == tag),
+                "Codex account changed. Restore the original login to continue this agent"
+            );
+            self.expected_principal = Some(tag.to_owned());
+        }
+        Ok(())
+    }
+
+    pub(super) fn bound_account(&self) -> Option<&str> {
+        self.principal.as_ref()?.get().map(String::as_str)
+    }
+
     pub(super) async fn codex_principal(&self) -> Result<Option<&str>> {
         let Some(cell) = &self.principal else {
             return Ok(None);
@@ -152,6 +181,17 @@ impl Config {
             "Restore the original Codex login to continue this agent"
         );
         Ok(Some(tag))
+    }
+
+    // On cache hits there is no read RPC to check the pinned identity.
+    pub(super) async fn verify_cached_account(&self) -> Result<()> {
+        if let Some(bound) = self.codex_principal().await? {
+            ensure!(
+                self.identity().await? == bound,
+                "Codex account changed. Reconnect to refresh cloud history"
+            );
+        }
+        Ok(())
     }
 
     async fn codex_query(&self, args: &[&str], seconds: u64) -> Result<Value> {
@@ -247,6 +287,178 @@ impl Config {
     }
 }
 
+pub(super) struct History {
+    pub(super) config: Config,
+    permits: Arc<Semaphore>,
+    // Share one immutable snapshot across Desktop's parallel page requests.
+    opened: Option<(String, Instant, Arc<OnceCell<Record>>)>,
+}
+
+impl History {
+    pub(super) fn configured(remote: bool) -> Option<Self> {
+        let path = config_path()?;
+        match Config::load(path) {
+            Ok(config) => Self::for_connection(config, remote),
+            Err(_) => {
+                eprintln!(
+                    "comradex: invalid COMRADEX_CLOUD_HISTORY configuration; cloud history disabled"
+                );
+                None
+            }
+        }
+    }
+    fn for_connection(config: Config, remote: bool) -> Option<Self> {
+        (!remote || config.remote_control).then(|| Self::new(config))
+    }
+
+    pub(super) fn new(mut config: Config) -> Self {
+        config.principal = Some(Arc::new(OnceCell::new()));
+        Self {
+            config,
+            permits: Arc::new(Semaphore::new(4)),
+            opened: None,
+        }
+    }
+
+    // Only registered children can be opened through the router. Catalog
+    // discovery and control of standalone sessions belong to the CLI.
+    pub(super) fn delegated(&self, agent: &crate::delegation::Agent) -> Option<Entry> {
+        let run = agent.cloud.as_ref()?;
+        let provider = Provider::from_params(&json!({"threadId":agent.id}))?;
+        self.config.reader(provider)?;
+        if run
+            .principal
+            .as_deref()
+            .zip(self.config.bound_account())
+            .is_some_and(|(a, b)| a != b)
+            || !provider.valid(&run.session)
+            || provider.public_id(&run.session) != agent.id
+        {
+            return None;
+        }
+        let mut row = agent.thread.clone();
+        agent.decorate(&mut row);
+        row["canAcceptDirectInput"] = json!(false);
+        Some(Entry {
+            principal: run.principal.clone(),
+            native: run.session.clone(),
+            row,
+        })
+    }
+
+    pub(super) fn request(
+        &mut self,
+        client: mpsc::Sender<Value>,
+        message: Value,
+        agent: Option<Entry>,
+    ) {
+        let p = &message["params"];
+        let rpc_id = message["id"].clone();
+        let id = &p["threadId"];
+        let method = message["method"].as_str().unwrap_or_default();
+        let (Some(provider), Some(entry)) = (Provider::from_params(p), agent) else {
+            let _ = client.try_send(error(rpc_id, "Unknown cloud agent or reader disabled"));
+            return;
+        };
+        if method == "thread/unsubscribe" {
+            if self
+                .opened
+                .as_ref()
+                .is_some_and(|(key, _, _)| id == key.as_str())
+            {
+                self.opened = None;
+            }
+            let _ = client.try_send(protocol::response(
+                rpc_id,
+                json!({"status":"notSubscribed"}),
+            ));
+            return;
+        }
+        if !matches!(
+            method,
+            "thread/read"
+                | "thread/resume"
+                | "thread/turns/list"
+                | "thread/items/list"
+                | "thread/items/read"
+                | "thread/images/read"
+                | "thread/metadata/list"
+        ) || !p["history"].is_null()
+            || !p["path"].is_null()
+        {
+            let _ = client.try_send(error(
+                rpc_id,
+                "Cloud agent history is read-only. Use delegation tools to control this agent.",
+            ));
+            return;
+        }
+        let key = id.as_str().unwrap();
+        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+            let _ = client.try_send(error(rpc_id, "Cloud history reader busy; retry"));
+            return;
+        };
+        let metadata_only = method == "thread/read" && p["includeTurns"] != true;
+        let cell = if metadata_only {
+            Arc::new(OnceCell::new())
+        } else {
+            if matches!(method, "thread/read" | "thread/resume")
+                || self
+                    .opened
+                    .as_ref()
+                    .is_some_and(|(key, at, _)| id != key.as_str() || at.elapsed() >= TTL)
+            {
+                self.opened = None;
+            }
+            self.opened
+                .get_or_insert_with(|| (key.into(), Instant::now(), Arc::new(OnceCell::new())))
+                .2
+                .clone()
+        };
+        let mut config = self.config.clone();
+        if let Err(failure) = config.bind_account(entry.principal.as_deref()) {
+            let _ = client.try_send(error(rpc_id, failure.to_string()));
+            return;
+        }
+        let cwd = self.config.cwd.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if provider == Provider::Codex
+                && (metadata_only || cell.initialized())
+                && let Err(failure) = config.verify_cached_account().await
+            {
+                let _ = client.send(error(rpc_id, failure.to_string())).await;
+                return;
+            }
+            let load = async {
+                let raw = entry.native;
+                let cwd = entry.row["cwd"].as_str().map(Path::new).unwrap_or(&cwd);
+                let mut record = record_for(cwd, provider, &raw, Some(&entry.row));
+                record.session_id = raw.clone();
+                if !metadata_only {
+                    record.turns = config.read_turns(provider, &raw).await?;
+                    if record
+                        .turns
+                        .last()
+                        .is_some_and(|turn| turn["status"] == "inProgress")
+                    {
+                        record.thread["status"] = json!({"type":"active","activeFlags":[]});
+                    }
+                }
+                Ok::<_, anyhow::Error>(record)
+            };
+            let reply = tokio::select! {
+                _=client.closed()=>return,
+                result=cell.get_or_try_init(||load)=>match result {
+                    Ok(record)=>snapshot(record,&message),
+                    Err(failure)=>error(rpc_id, failure.to_string())
+                }
+            };
+            let _ = client.send(reply).await;
+        });
+    }
+}
+
+// Only use a configured executable. Neither a thread id nor a remote cwd can select a command.
 pub(super) enum Reader<'a> {
     Codex(&'a Config),
     Raw(&'a Path),
@@ -467,6 +679,7 @@ fn catalog_rows(config: &Config, provider: Provider, body: &Value) -> Vec<Entry>
             row["sessionId"] = json!(alias);
         }
         rows.push(Entry {
+            principal: None,
             native: id.to_owned(),
             row,
         });
@@ -491,6 +704,41 @@ pub(super) fn record_for(cwd: &Path, k: Provider, id: &str, row: Option<&Value>)
     record.thread["modelProvider"] = json!(k.model_provider());
     record.thread["canAcceptDirectInput"] = json!(false);
     record
+}
+
+fn snapshot(record: &Record, message: &Value) -> Value {
+    let id = message["id"].clone();
+    let p = &message["params"];
+    let result = match message["method"].as_str() {
+        Some("thread/read") => {
+            Ok(json!({"thread":record.view(p["includeTurns"]==true,true),"readState":null}))
+        }
+        Some("thread/resume") => {
+            let mut result = record.response(p["excludeTurns"] != true, true);
+            result["modelProvider"] = record.thread["modelProvider"].clone();
+            server::resume_pages(record, p, &mut result).map(|_| result)
+        }
+        Some("thread/turns/list") => server::turns_page(record, p),
+        Some("thread/items/list") => server::items_page(record, p),
+        Some("thread/items/read") => server::read_items(record, p),
+        Some("thread/images/read") => server::read_image(record, p),
+        Some("thread/metadata/list") => server::metadata_page(record, p),
+        _ => return error(id, "Unsupported cloud history request"),
+    };
+    match result {
+        Ok(result) => {
+            let response = protocol::response(id.clone(), result);
+            if serde_json::to_vec(&response).is_ok_and(|bytes| bytes.len() <= MAX_FRAME) {
+                response
+            } else {
+                error(
+                    id,
+                    "Cloud reply exceeds 32 MiB; request smaller pages using thread/items/list",
+                )
+            }
+        }
+        Err(e) => e.response(id),
+    }
 }
 
 fn codex_turns(mut body: Value, id: &str) -> Result<Vec<Value>> {
@@ -708,7 +956,11 @@ fn claude_turns(mut body: Value, id: &str) -> Result<Vec<Value>> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Router, Side};
     use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
     const CODEX: &str = "a7f94e11-0c42-4aa5-9b11-58c50a2904ad";
     fn fixture() -> Value {
         json!({"ok":true,"session_id":"cse_123","raw":{"data":[
@@ -720,6 +972,19 @@ mod tests {
           {"event_id":"input","sequence_num":2,"event_type":"assistant","payload":{"message":{"content":[{"type":"text","text":"checking"},{"type":"tool_use","id":"tool","name":"Bash","input":{"command":"pwd"}}]}}},
           {"event_id":"p1","sequence_num":1,"event_type":"user","payload":{"message":{"content":"first"}}}
         ]}})
+    }
+
+    #[test]
+    fn cloud_remote_control_requires_separate_opt_in() {
+        let mut cfg = Config {
+            writable: true,
+            delegation: true,
+            ..Default::default()
+        };
+        assert!(History::for_connection(cfg.clone(), true).is_none());
+        assert!(History::for_connection(cfg.clone(), false).is_some());
+        cfg.remote_control = true;
+        assert!(History::for_connection(cfg, true).is_some());
     }
 
     #[test]
@@ -762,5 +1027,167 @@ mod tests {
         assert!(claude_turns(partial, "cse_123").is_err());
         assert!(claude_turns(fixture(), "cse_124").is_err());
         assert!(codex_turns(json!({"id":CODEX,"turns":[{"id":"a"}]}), CODEX).is_err());
+    }
+
+    fn executable(path: &Path, script: &str) {
+        fs::write(
+            path,
+            format!(
+                r#"#!/bin/sh
+set -eu
+if [ "$1" = identity ]; then echo '{{"principal":"{tag}"}}'; exit 0; fi
+{script}
+"#,
+                tag = "a".repeat(64)
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cloud_delegation_leaves_native_models_and_sidebar_alone() {
+        let (client, mut replies) = mpsc::channel(8);
+        let (native, mut requests) = mpsc::channel(8);
+        let mut router = Router::new(client, native, HashMap::new(), vec![]);
+        let tmp = tempfile::tempdir().unwrap();
+        let reader = tmp.path().join("reader");
+        executable(&reader, "exit 1");
+        let cfg = Config {
+            cwd: tmp.path().into(),
+            codex: Some(reader.clone()),
+            claude_cli: Some(reader),
+            claude_repo: Some(tmp.path().into()),
+            repo: Some("org/repo".into()),
+            writable: true,
+            delegation: true,
+            ..Config::default()
+        };
+        router.cloud = Some(History::new(cfg));
+        for (method, row) in [
+            ("model/list", json!({"id":"gpt-native"})),
+            (
+                "thread/list",
+                json!({"id":CODEX, "name":"Native cloud session"}),
+            ),
+        ] {
+            router.client_message(json!({"id":1,"method":method,"params":{}}));
+            let req = requests.try_recv().unwrap();
+            assert_eq!(req["method"], method);
+            let page = json!({"data":[row],"nextCursor":null});
+            router.backend_message(Side::Codex, json!({"id":req["id"],"result":page}));
+            assert_eq!(replies.try_recv().unwrap()["result"]["data"], page["data"]);
+        }
+        for provider in [Provider::Claude, Provider::Codex] {
+            let id = provider.public_id("unregistered");
+            router.client_message(json!({"id":2,"method":"thread/read","params":{"threadId":id}}));
+            assert!(replies.try_recv().unwrap().get("error").is_some());
+        }
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn cloud_cached_history_and_recovery_require_original_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("codex");
+        let identity = dir.path().join("identity");
+        let one = "a".repeat(64);
+        let two = "b".repeat(64);
+        fs::write(&identity, &one).unwrap();
+        fs::write(
+            &helper,
+            format!(
+                r#"#!/bin/sh
+set -eu
+tag=$(cat '{}')
+case "$1" in
+identity) printf '{{"principal":"%s"}}' "$tag" ;;
+read) test "$COMRADEX_CLOUD_PRINCIPAL" = "$tag"; printf '{{"id":"%s","turns":[]}}' "$2" ;;
+*) exit 1 ;;
+esac
+"#,
+                identity.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg = Config {
+            cwd: dir.path().into(),
+            codex: Some(helper),
+            ..Default::default()
+        };
+        let first = History::new(cfg.clone());
+        let read = || first.config.read_turns(Provider::Codex, CODEX);
+        read().await.unwrap();
+        first.config.verify_cached_account().await.unwrap();
+        fs::write(&identity, &two).unwrap();
+        assert!(first.config.verify_cached_account().await.is_err());
+        assert!(read().await.is_err());
+        let mut other = History::new(cfg).config;
+        other.bind_account(Some(&one)).unwrap();
+        assert!(other.read_turns(Provider::Codex, CODEX).await.is_err());
+        fs::write(&identity, &one).unwrap();
+        read().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cloud_aliases_follow_other_windows_and_reader_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cloud.toml");
+        let reader = dir.path().join("reader");
+        executable(&reader, "exit 1");
+        fs::write(
+            &path,
+            format!("cwd={:?}\ncodex={reader:?}\nclaude={reader:?}", dir.path()),
+        )
+        .unwrap();
+        let listing = Config::load(path.clone()).unwrap();
+
+        // CLI bindings created by another process remain discoverable.
+        let bindings = dir.path().join("cloud.toml.sessions");
+        fs::create_dir(&bindings).unwrap();
+        let sessions = [(Provider::Codex, CODEX), (Provider::Claude, "cse_123")];
+        for (provider, raw) in sessions {
+            let id = provider.public_id("draft");
+            fs::write(bindings.join(&id), raw).unwrap();
+        }
+
+        executable(
+            &reader,
+            &format!(
+                r#"case "$*" in
+            list) echo '{{"data":[{{"id":"{CODEX}"}}]}}' ;;
+            'list --json') echo '{{"sessions":[{{"session_id":"cse_123"}}]}}' ;;
+            *) exit 1 ;;
+        esac"#
+            ),
+        );
+        for (provider, _) in sessions {
+            let rows = load_catalog(&listing, provider).await.unwrap();
+            assert_eq!(rows[0].row["id"], provider.public_id("draft"));
+            assert_eq!(rows[0].row["sessionId"], rows[0].row["id"]);
+        }
+
+        // Switching back to the built-in reader retains CLI launches made
+        // while the external reader was enabled.
+        listing
+            .remember_claude(&json!({"sessionId":"cse_cli"}))
+            .await;
+        fs::write(
+            &path,
+            format!("cwd={:?}\nclaude_cli={reader:?}", dir.path()),
+        )
+        .unwrap();
+        let builtin = Config::load(path).unwrap();
+        let rows = load_catalog(&builtin, Provider::Claude).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .any(|entry| entry.row["id"] == Provider::Claude.public_id("cse_cli"))
+        );
+        assert!(
+            rows.iter()
+                .any(|entry| entry.row["id"] == Provider::Claude.public_id("draft"))
+        );
     }
 }

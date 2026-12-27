@@ -39,7 +39,6 @@ pub(super) fn unconfirmed(reason: impl Into<String>) -> anyhow::Error {
     AdmissionError::Unconfirmed(reason.into()).into()
 }
 
-#[cfg(test)]
 pub(in super::super) fn uncertain(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<AdmissionError>(),

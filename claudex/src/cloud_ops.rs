@@ -157,7 +157,7 @@ async fn deliver(tx: &mpsc::Sender<Value>, event: Value) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("Cloud listener closed"))
 }
 
-// Delegates own one turn, whereas Desktop observes the whole thread. Select
+// Delegates own one turn, whereas the CLI watches the whole thread. Select
 // before building notifications or applying their (smaller) frame limit.
 type SelectTurn<'a> = dyn FnMut(&[Value]) -> Option<String> + Send + 'a;
 
@@ -175,7 +175,6 @@ impl Run<'_> {
     }
 }
 
-#[cfg(test)]
 pub(in super::super) async fn observe_run(
     cfg: &Config,
     provider: Provider,

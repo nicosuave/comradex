@@ -266,6 +266,7 @@ impl Side {
 enum Input {
     Client(Value),
     ClientClosed,
+    CloudAgent(Box<agents::CloudEvent>),
     Backend(Side, Value),
     BackendClosed(Side),
     FacadeConnected(Side, mpsc::Sender<Value>),
@@ -439,6 +440,7 @@ struct Facade {
 }
 
 pub struct Router {
+    cloud: Option<cloud::History>,
     owner_pid: u32,
     native_attachment_reads: bool,
     client: mpsc::Sender<Value>,
@@ -972,6 +974,9 @@ where
     router.remote_control = remote_control;
     router.rc_rpc_tx = rc_rpc_tx;
     router.is_remote_client = is_remote_client;
+    if external_calls.is_none() {
+        router.cloud = cloud::History::configured(is_remote_client);
+    }
     router.serves_external = external_calls.is_some();
     if let Some(shared) = shared_remote_projects {
         router.remote_projects.set_shared(shared);
@@ -986,6 +991,13 @@ where
         if let Some(host) = &external_calls {
             router.agents.registry.events = Some(host.events.clone());
         }
+        router.agents.sync_registry_into_shared();
+    } else if router.cloud.as_ref().is_some_and(|c| c.config.delegation)
+        && let Some(mut path) = cloud::config_path()
+    {
+        path.as_mut_os_string().push(".sessions");
+        crate::native_profile::private_directory(&path)?;
+        router.agents.registry = crate::delegation::Registry::open(path.join("agents"))?;
         router.agents.sync_registry_into_shared();
     }
     router.sync_shared_agents();
@@ -1019,6 +1031,7 @@ where
                     router.send_client(notification);
                 }
             }
+            Input::CloudAgent(event) => router.cloud_agent_event(*event),
             Input::Client(message) => router.client_message(message),
             Input::Backend(side, message) => router.backend_message(side, message),
             Input::ClientClosed | Input::BackendClosed(Side::Codex) => break,
@@ -1044,11 +1057,15 @@ where
     let shutdown = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     while router.agents.has_shutdown_work() && tokio::time::Instant::now() < shutdown {
         match tokio::time::timeout_at(shutdown, receiver.recv()).await {
+            Ok(Some(Input::CloudAgent(event))) => router.cloud_agent_event(*event),
             Ok(Some(Input::Backend(side, message))) => router.backend_message(side, message),
             Ok(Some(Input::BackendClosed(side))) => router.agent_backend_failed(side),
             _ => break,
         }
     }
+    // A cloud mutation can outlive the window. Drain its receipt and persist
+    // the binding before dropping the reservation. Never resubmit on loss.
+    router.drain_cloud_submissions(&mut receiver).await;
     // Closing Codex's stdin lets it finish its own shutdown.
     drop(router);
     if let Some(child) = &mut child {
@@ -1421,6 +1438,7 @@ impl Router {
         acp: Vec<HostedAcp>,
     ) -> Self {
         Self {
+            cloud: None,
             owner_pid: std::process::id(),
             native_attachment_reads: false,
             client,
@@ -2106,6 +2124,19 @@ impl Router {
             }
             return;
         };
+        if cloud::is_cloud(&message["params"]) {
+            self.sync_shared_agents();
+            if let Some(cloud) = &mut self.cloud {
+                let agent = message["params"]["threadId"]
+                    .as_str()
+                    .and_then(|id| self.agents.registry.agents.get(id))
+                    .and_then(|agent| cloud.delegated(agent));
+                cloud.request(self.client.clone(), message, agent);
+            } else {
+                self.send_client(error(id, "Cloud history is disabled for this connection"));
+            }
+            return;
+        }
         if self.is_ios_remote_client()
             && message["params"]["threadId"].is_null()
             && matches!(

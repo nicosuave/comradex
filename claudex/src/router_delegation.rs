@@ -1,5 +1,7 @@
 //! Router-owned control plane for both native agent adapters.
 use super::*;
+#[path = "cloud_agent.rs"]
+mod hosted;
 use crate::{
     agent_log::{self, AgentLog},
     delegation::{self, Agent, Bridge, Harness, McpCall, ParentWake, Registry, SpawnOptions},
@@ -10,6 +12,7 @@ use crate::{
     },
     worktree::{AbandonedWorktreeGuard, WorktreeRecord},
 };
+pub(super) use hosted::CloudEvent;
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use tokio::time::Instant;
 
@@ -190,6 +193,7 @@ pub(super) enum Step {
 struct ListedAgent {
     status: String,
     turn: Option<String>,
+    observation_error: Option<String>,
     requests: HashSet<String>,
 }
 
@@ -197,6 +201,12 @@ struct ListedAgent {
 pub(super) struct State {
     // One snapshot per active Desktop caller, discarded at turn end.
     listed: HashMap<String, HashMap<String, ListedAgent>>,
+    cloud_tasks: HashMap<String, AbortOnDropHandle<()>>,
+    cloud_pages: hosted::Pages,
+    next_cloud_recovery: Option<Instant>,
+    // Move cancelled calls here after answering them. Their admission guards
+    // must survive until the provider replies, even during shutdown.
+    cloud_submissions: HashMap<String, Option<Call>>,
     pub registry: Registry,
     pub mailbox: WakeMailbox,
     pub shared: SharedOrchestration,
@@ -380,6 +390,9 @@ impl Router {
     }
 
     fn recorded_agent_side(&self, agent: &Agent) -> Option<Side> {
+        if agent.cloud.is_some() {
+            return None;
+        }
         match agent.harness {
             Harness::Acp => agent.thread["modelProvider"]
                 .as_str()
@@ -939,6 +952,9 @@ impl Router {
     fn agent_state(&self, agent: &Agent) -> Value {
         let pending = self.agents.mailbox.pending_requests_for(&agent.id);
         let mut state = agent.state_with_pending(&pending);
+        if agent.cloud.is_some() && !agent.queued.is_empty() {
+            state["queued_remaining"] = json!(agent.queued.len());
+        }
         if agent.running()
             && let Some(activity) = self.agents.logs.get(&agent.id).and_then(AgentLog::activity)
         {
@@ -969,6 +985,11 @@ impl Router {
     }
 
     fn finish_agent_call(&mut self, id: &str, result: Result<Value, String>) {
+        let submitting = self.agents.cloud_submissions.contains_key(id);
+        if submitting && self.agents.stopping {
+            // Closing Desktop leaves hosted work running for the next connection.
+            return;
+        }
         // Removing `Call` automatically drops its `CallPhase` RAII guards
         // (`IdempotencyGuard`, uncommitted `LaunchGuard`, uncommitted
         // `AbandonedWorktreeGuard`, `InFlightStartGuard`), guaranteeing
@@ -1033,7 +1054,16 @@ impl Router {
                     }
                 }
             }
-            self.agent_reply(call.reply, result.clone());
+            let reply = if submitting {
+                let reply = call.reply.clone();
+                self.agents
+                    .cloud_submissions
+                    .insert(id.to_owned(), Some(call));
+                reply
+            } else {
+                call.reply
+            };
+            self.agent_reply(reply, result.clone());
             if let Some(key) = idem_key
                 && let Some(waiters) = self.agents.idempotent_waiters.remove(&key)
             {
@@ -1334,6 +1364,10 @@ impl Router {
                     ListedAgent {
                         status: agent.status.clone(),
                         turn: agent.turn_id.clone(),
+                        observation_error: agent
+                            .cloud
+                            .as_ref()
+                            .and_then(|run| run.observation_error.clone()),
                         requests,
                     },
                 )
@@ -1399,7 +1433,7 @@ impl Router {
                 && arguments["agent_id"]
                     .as_str()
                     .and_then(|id| self.agents.registry.target(&parent, id).ok())
-                    .is_some_and(Agent::running);
+                    .is_some_and(|agent| agent.running() && !hosted::observation_lost(agent));
             if waiting || (name == "list_agents" && self.repeated_agent_list(&parent)) {
                 self.agent_reply(reply, Err("Do not poll running agents. End your turn when only waiting remains. Your children keep working and wake you on completion or a request for input. Collect reports with list_agents after notification.".into()));
                 return;
@@ -1552,7 +1586,15 @@ impl Router {
                 }
                 // Cross-connection atomic reservation guarded by RAII drop.
                 match self.agents.shared.reserve_idempotency(&parent, key, &id) {
-                    Ok(guard) => idem_guard = Some(guard),
+                    Ok(guard) => {
+                        if let Err(error) =
+                            self.agents.registry.check_cloud_reservation(&parent, key)
+                        {
+                            self.finish_agent_call(&id, Err(error.to_string()));
+                            return;
+                        }
+                        idem_guard = Some(guard);
+                    }
                     Err(IdempotencyConflict::Accepted(agent_id)) => {
                         if let Some(existing) = self.agents.registry.reload_agent(&agent_id) {
                             let mut state = self.agent_state(&existing);
@@ -1603,6 +1645,14 @@ impl Router {
             }
             let harness: Harness =
                 serde_json::from_value(arguments["harness"].clone()).expect("validated harness");
+            if arguments["execution"] == "cloud" {
+                if self.cloud_target(harness).is_err() {
+                    self.finish_agent_call(&id, Err("Cloud delegation is disabled or the selected provider has no configured target".into()));
+                    return;
+                }
+                self.reserve_spawn(id, harness);
+                return;
+            }
             let Some(target) = self.harness_side(harness, arguments["model"].as_str().unwrap())
             else {
                 self.finish_agent_call(
@@ -1654,9 +1704,35 @@ impl Router {
             if !agent.running() {
                 self.report_delivered(&parent, &agent.id, agent.turn_id.as_deref());
                 self.finish_agent_call(&id, Ok(self.agent_state(&agent)));
-            } else if timeout == 0 {
+            } else if timeout == 0 || hosted::observation_lost(&agent) {
                 self.finish_agent_call(&id, Ok(self.agent_state(&agent)));
             }
+            return;
+        }
+        if arguments["drain_queue"] == true && (agent.cloud.is_none() || agent.running()) {
+            self.finish_agent_call(&id, Err("drain_queue requires an idle cloud agent".into()));
+            return;
+        }
+        if agent.cloud.is_some() && name == "send_message" && !agent.running() {
+            if let Err(e) = self.access_cloud_agent(&id, &agent) {
+                self.finish_agent_call(&id, Err(e.to_string()));
+                return;
+            }
+            if let Err(error) =
+                hosted::check_queue(&agent.queued, arguments["message"].as_str().unwrap())
+            {
+                self.finish_agent_call(&id, Err(error.to_string()));
+                return;
+            }
+            if self.agents.shared.launch_pending(&agent.id) {
+                self.finish_agent_call(
+                    &id,
+                    Err("Cloud follow-up in progress. Steer after it starts".into()),
+                );
+                return;
+            }
+        } else if agent.cloud.is_some() {
+            self.cloud_control(id, agent);
             return;
         }
         if name == "read_agent" {
@@ -1695,16 +1771,19 @@ impl Router {
             return;
         }
         if name == "send_message" && !agent.running() {
-            let entry = self.agents.registry.agents.get_mut(&agent.id).unwrap();
-            entry
+            let mut updated = agent.clone();
+            updated
                 .queued
                 .push(arguments["message"].as_str().unwrap().to_owned());
-            let updated = entry.clone();
             let result = self
                 .agents
                 .registry
                 .save(&updated)
                 .map(|_| {
+                    self.agents
+                        .registry
+                        .agents
+                        .insert(agent.id.clone(), updated.clone());
                     self.publish_agent_update(updated, false);
                     json!({"agent_id":agent.id,"queued":true})
                 })
@@ -1762,6 +1841,53 @@ impl Router {
                 return;
             }
             self.resume_child_for_followup(id, agent.id, agent_side);
+        }
+    }
+
+    fn reserve_spawn(&mut self, call: String, harness: Harness) {
+        let pending = &self.agents.pending[&call];
+        let parent = pending.parent.clone();
+        let source = pending.side;
+        let root = self.agents.registry.root(&parent).to_owned();
+        let pool = self.current_pool_pressure();
+        match self.agents.shared.try_reserve_launch(
+            LaunchRequest {
+                connection_id: self.agents.connection_id,
+                reservation_id: &call,
+                root: &root,
+                harness: harness.into(),
+                max_tree: delegation::MAX_RUNNING,
+            },
+            &pool,
+            std::time::Instant::now(),
+        ) {
+            Ok(guard) => {
+                if let Some(pending) = self.agents.pending.get_mut(&call)
+                    && let CallPhase::Spawn(spawn_phase) = &mut pending.phase
+                {
+                    spawn_phase.launch_guard = Some(guard);
+                }
+            }
+            Err(reason) => {
+                self.finish_agent_call(&call, Err(reason));
+                return;
+            }
+        }
+        let step = Step::Snapshot {
+            call: call.clone(),
+            harness,
+        };
+        if let Some(snapshot) = self.caller_snapshot(&call).cloned() {
+            self.agent_continue(source, step, Ok(snapshot));
+        } else if source != Side::Codex {
+            self.agent_request(
+                source,
+                "thread/resume",
+                json!({"threadId":parent,"excludeTurns":true}),
+                step,
+            );
+        } else {
+            self.finish_agent_call(&call,Err("The native server has not confirmed the parent's current permissions; refresh its settings between turns before delegating".into()));
         }
     }
 
@@ -1931,49 +2057,7 @@ impl Router {
                             );
                             return;
                         }
-                        let parent = pending.parent.clone();
-                        let source = pending.side;
-                        let root = self.agents.registry.root(&parent).to_owned();
-                        let pool = self.current_pool_pressure();
-                        match self.agents.shared.try_reserve_launch(
-                            LaunchRequest {
-                                connection_id: self.agents.connection_id,
-                                reservation_id: &call,
-                                root: &root,
-                                harness: harness.into(),
-                                max_tree: delegation::MAX_RUNNING,
-                            },
-                            &pool,
-                            std::time::Instant::now(),
-                        ) {
-                            Ok(guard) => {
-                                if let Some(pending) = self.agents.pending.get_mut(&call)
-                                    && let CallPhase::Spawn(spawn_phase) = &mut pending.phase
-                                {
-                                    spawn_phase.launch_guard = Some(guard);
-                                }
-                            }
-                            Err(reason) => {
-                                self.finish_agent_call(&call, Err(reason));
-                                return;
-                            }
-                        }
-                        let step = Step::Snapshot {
-                            call: call.clone(),
-                            harness,
-                        };
-                        if let Some(snapshot) = self.caller_snapshot(&call).cloned() {
-                            self.agent_continue(source, step, Ok(snapshot));
-                        } else if source != Side::Codex {
-                            self.agent_request(
-                                source,
-                                "thread/resume",
-                                json!({"threadId":parent,"excludeTurns":true}),
-                                step,
-                            );
-                        } else {
-                            self.finish_agent_call(&call,Err("The native server has not confirmed the parent's current permissions; refresh its settings between turns before delegating".into()));
-                        }
+                        self.reserve_spawn(call, harness);
                     }
                     // Existing desktop chats retain the two-harness tool schema.
                     // Prefer a genuine Codex catalog match before consulting ACP.
@@ -2285,7 +2369,11 @@ impl Router {
                             agent.queued.drain(..pending.queued_count);
                         }
                         if let Some(agent) = self.agents.registry.agents.get(&child).cloned() {
-                            let _ = self.agents.registry.save(&agent);
+                            if agent.cloud.is_some() && initial_spawn {
+                                self.persist_cloud_spawn(&agent);
+                            } else if let Err(error) = self.agents.registry.save(&agent) {
+                                note!("Cannot persist delegation state: {error:#}");
+                            }
                             self.publish_agent_update(agent, true);
                         }
                     }
@@ -2701,6 +2789,7 @@ impl Router {
             }
         };
         let agent = Agent {
+            cloud: None,
             id: String::new(),
             parent: pending.parent.clone(),
             root: self.agents.registry.root(&pending.parent).to_owned(),
@@ -2737,6 +2826,10 @@ impl Router {
             unsent: pending.arguments["message"].as_str().map(str::to_owned),
             access: pending.snapshot.clone(),
         };
+        if pending.arguments["execution"] == "cloud" {
+            self.launch_cloud(call, agent, spawn.snapshot);
+            return;
+        }
         let mut message = json!({"method":"thread/start","params":params});
         let scope = match self.prepare_agent_tools(spawn.target, &mut message) {
             Ok(scope) => scope,
@@ -2877,6 +2970,11 @@ impl Router {
                 "available": available,
                 "supported_sandboxes": sandboxes,
                 "supported_approval_policies": approvals,
+                "cloud_target": match pacing_harness {
+                    PacingHarness::Codex => self.cloud_target(Harness::Codex).ok().map(|(_,_,target)|target),
+                    PacingHarness::Claude => self.cloud_target(Harness::Claude).ok().map(|(_,_,target)|target),
+                    _ => None,
+                },
                 "supports_worktree": true,
                 "supports_notify_parent": true,
                 "pacing": pacing,
@@ -3002,9 +3100,18 @@ impl Router {
         {
             self.agents.logs.remove(&idle);
         }
-        self.agents
-            .logs
-            .insert(child.to_owned(), AgentLog::watched());
+        let log = if self
+            .agents
+            .registry
+            .agents
+            .get(child)
+            .is_some_and(|a| a.cloud.is_some())
+        {
+            AgentLog::activity_only()
+        } else {
+            AgentLog::watched()
+        };
+        self.agents.logs.insert(child.to_owned(), log);
     }
 
     fn mark_agent(&mut self, id: &str, status: &str, report: Option<String>) {
@@ -3035,6 +3142,7 @@ impl Router {
             snapshot.parent_wake == ParentWake::Pending,
         );
         if !snapshot.running() {
+            self.agents.cloud_tasks.remove(id);
             self.agents.shared.release_launch(&snapshot.id);
             self.agents.in_flight_followups.remove(&snapshot.id);
             // Clear pending requests BEFORE constructing terminal waiter states
@@ -3223,7 +3331,7 @@ impl Router {
                     });
                 if !set_aside
                     && self.agents.owned.contains(thread)
-                    && let Some(agent) = self.agents.registry.agents.get(thread)
+                    && let Some(agent) = self.agents.registry.agents.get_mut(thread)
                 {
                     let agent_turn_matches = match (agent.turn_id.as_deref(), turn_id) {
                         (Some(current), Some(completed_id)) => current == completed_id,
@@ -3235,19 +3343,21 @@ impl Router {
                             Some("interrupted") => "interrupted",
                             _ => "errored",
                         };
-                        let text: Vec<&str> = p["turn"]["items"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter(|item| item["type"] == "agentMessage")
-                            .filter_map(|item| item["text"].as_str())
-                            .collect();
                         let report = if status == "errored" {
                             p["turn"]["error"]["message"].as_str().map(str::to_owned)
-                        } else if status == "interrupted" && cut_off {
-                            Some(stopped_report(&text.join("\n\n")))
                         } else {
-                            Some(text.join("\n\n"))
+                            let text = if let Some(run) = &mut agent.cloud {
+                                let (text, metadata) = cloud_report(&p["turn"], agent.harness);
+                                run.report_metadata = metadata;
+                                text
+                            } else {
+                                turn_report(&p["turn"])
+                            };
+                            Some(if status == "interrupted" && cut_off {
+                                stopped_report(&text)
+                            } else {
+                                text
+                            })
                         };
                         self.mark_agent(thread, status, report);
                     }
@@ -4009,13 +4119,10 @@ impl Router {
             if self.agents.shared.is_rejected_agent_thread(id) {
                 return false;
             }
-            include_children
-                || self
-                    .agents
-                    .registry
-                    .agents
-                    .get(id)
-                    .is_none_or(Agent::is_external)
+            // Insert hosted children only through their registered parent below.
+            self.agents.registry.agents.get(id).is_none_or(|agent| {
+                agent.is_external() || (include_children && agent.cloud.is_none())
+            })
         });
         if !include_children {
             return;
@@ -4051,12 +4158,9 @@ impl Router {
                     .is_some_and(|p| p.contains_key("projectId"))
                     && params["projectId"].is_null()
                     && !agent.thread["projectId"].is_null()
-                || params["cwd"]
-                    .as_str()
-                    .is_some_and(|cwd| agent.thread["cwd"] != cwd)
-                || params["cwd"]
-                    .as_array()
-                    .is_some_and(|roots| !roots.contains(&agent.thread["cwd"]))
+                || (agent.cloud.is_some()
+                    && (params["currentAccountOnly"] == true
+                        || (parent.is_none() && ancestor.is_none())))
                 || params["modelProviders"]
                     .as_array()
                     .is_some_and(|providers| {
@@ -4082,8 +4186,37 @@ impl Router {
             }) {
                 continue;
             }
-            let mut thread = agent.thread.clone();
-            agent.decorate(&mut thread);
+            let display = if agent.cloud.is_some() && self.is_ios_remote_client() {
+                self.remote_projects.parent_display_cwd(
+                    &agent.parent,
+                    &agent.thread["cwd"],
+                    &params["cwd"],
+                )
+            } else {
+                None
+            };
+            let cwd = display.as_ref().unwrap_or(&agent.thread["cwd"]);
+            if params["cwd"].as_str().is_some_and(|dir| cwd != dir)
+                || params["cwd"]
+                    .as_array()
+                    .is_some_and(|roots| !roots.contains(cwd))
+            {
+                continue;
+            }
+            let mut thread = if agent.cloud.is_some() {
+                let Some(entry) = self.cloud.as_ref().and_then(|cloud| cloud.delegated(agent))
+                else {
+                    continue;
+                };
+                entry.row
+            } else {
+                let mut thread = agent.thread.clone();
+                agent.decorate(&mut thread);
+                thread
+            };
+            if let Some(display) = display {
+                thread["cwd"] = display;
+            }
             thread["turns"] = json!([]);
             data.push(thread);
         }
@@ -4106,6 +4239,10 @@ impl Router {
             return;
         };
         if !agent.running() {
+            return;
+        }
+        if agent.cloud.is_some() {
+            self.cloud_interrupt(&agent, None);
             return;
         }
         if agent.stopped_at.is_some() {
@@ -4279,6 +4416,27 @@ impl Router {
         if !self.agents.opened_parents.is_empty() || self.agents.mailbox.has_wakes() {
             self.sync_shared_agents();
         }
+        if self.agents.recovered
+            && !self.agents.stopping
+            && self.cloud.as_ref().is_some_and(|c| c.config.delegation)
+            && self.agents.next_cloud_recovery.is_none_or(|due| now >= due)
+        {
+            self.agents.next_cloud_recovery = Some(now + Duration::from_secs(5));
+            self.sync_shared_agents();
+            let candidates: Vec<_> = self
+                .agents
+                .registry
+                .agents
+                .values()
+                .filter(|a| {
+                    a.cloud.is_some() && a.running() && !self.agents.cloud_tasks.contains_key(&a.id)
+                })
+                .cloned()
+                .collect();
+            for agent in candidates {
+                self.recover_cloud_agent(&agent, false);
+            }
+        }
         // Do not spend the bounded retries while the facade is disconnected.
         let facades = &self.facades;
         let threads = &self.threads;
@@ -4421,6 +4579,11 @@ impl Router {
             .collect();
         for id in running {
             let agent = self.agents.registry.agents[&id].clone();
+            if agent.cloud.is_some() {
+                self.agents.cloud_tasks.remove(&id);
+                self.agents.shared.release_launch(&id);
+                continue;
+            }
             if !self.keeps_work(&agent) {
                 self.agents.shutting_down.insert(id.clone());
                 if agent.status != "interrupting" {
@@ -4651,6 +4814,10 @@ impl Router {
         self.agents.recovered = true;
         let agents: Vec<Agent> = self.agents.registry.agents.values().cloned().collect();
         for agent in agents {
+            if agent.cloud.is_some() {
+                self.recover_cloud_agent(&agent, true);
+                continue;
+            }
             // One router at a time serves outside sessions, so nothing else can
             // be running their agents.
             let abandoned = agent.abandoned() || (self.keeps_work(&agent) && agent.running());
@@ -4794,6 +4961,43 @@ pub(super) fn paginate_listing(params: &Value, result: &mut Value) -> Result<()>
     };
     result["nextCursor"] = json!(next);
     Ok(())
+}
+
+fn cloud_report(turn: &Value, harness: Harness) -> (String, Vec<Value>) {
+    let messages = turn["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item["type"] == "agentMessage"
+                && item["text"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty())
+        });
+    // Older Codex history helpers supplied no phase. Only fall back to
+    // unphased messages, never to explicit commentary or partial answers.
+    let phase = messages
+        .clone()
+        .any(|item| item["phase"] == "final_answer")
+        .then_some("final_answer");
+    let mut texts = Vec::new();
+    let mut metadata = Vec::new();
+    for item in messages {
+        if harness == Harness::Codex && item["phase"].as_str() != phase {
+            continue;
+        }
+        texts.push(item["text"].as_str().unwrap());
+        let mut fields = json!({});
+        agent_log::add_metadata(&mut fields, turn["id"].as_str().unwrap_or(""), item);
+        metadata.push(fields);
+    }
+    if texts.is_empty() && turn["status"] == "completed" {
+        return (
+            "Cloud task completed without a final response in its history.".into(),
+            metadata,
+        );
+    }
+    (texts.join("\n\n"), metadata)
 }
 
 fn turn_report(turn: &Value) -> String {
@@ -5240,6 +5444,7 @@ mod tests {
         let foreign = uuid::Uuid::new_v4().to_string();
         for id in [&owned, &foreign] {
             let agent = Agent {
+                cloud: None,
                 id: id.clone(),
                 parent: "parent".into(),
                 root: "parent".into(),
@@ -5760,6 +5965,7 @@ mod tests {
 
         // Peer publishes the agent and finishes its start guard.
         let peer_agent = Agent {
+            cloud: None,
             id: child_id.into(),
             parent: "parent-ios".into(),
             root: "parent-ios".into(),
@@ -6051,6 +6257,7 @@ mod tests {
 
         let child_id = "child-owned-1";
         let agent = Agent {
+            cloud: None,
             id: child_id.into(),
             parent: "parent-shared".into(),
             root: "parent-shared".into(),
@@ -6175,6 +6382,7 @@ mod tests {
         let mut child_thread = full_access_snapshot(child_id, "/tmp")["thread"].clone();
         child_thread["modelProvider"] = json!("agy");
         let acp_agent = Agent {
+            cloud: None,
             id: child_id.into(),
             parent: "parent-1".into(),
             root: "parent-1".into(),
@@ -6383,6 +6591,7 @@ mod tests {
 
         let child_id = "child-enrich-1";
         let agent = Agent {
+            cloud: None,
             id: child_id.into(),
             parent: "parent-1".into(),
             root: "parent-1".into(),

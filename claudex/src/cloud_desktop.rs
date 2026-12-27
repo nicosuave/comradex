@@ -166,6 +166,10 @@ impl Aliases {
         row["id"] = json!(id);
         row["sessionId"] = json!(id);
         row["name"] = json!(format!("[{} cloud] {native}", provider.key()));
-        Some(Entry { native, row })
+        Some(Entry {
+            native,
+            row,
+            principal: None,
+        })
     }
 }
