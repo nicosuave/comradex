@@ -113,6 +113,7 @@ pub(super) struct Config {
     pub(super) repo: Option<String>,
     pub(super) environment: Option<String>,
     pub(super) claude_repo: Option<PathBuf>,
+    claude_auto_import: Option<bool>,
     #[serde(skip)]
     aliases: desktop::Aliases,
     // Only persistent connections cache history. Pin those connections to
@@ -169,6 +170,13 @@ impl Config {
             self.codex_principal().await?,
         )
         .await
+    }
+
+    pub(super) fn auto_import(&self) -> bool {
+        self.claude_auto_import.unwrap_or(true)
+            && self.claude.is_none()
+            && self.claude_cli.is_some()
+            && self.claude_repo.is_some()
     }
 
     pub(super) fn reader(&self, provider: Provider) -> Option<Reader<'_>> {
@@ -230,6 +238,10 @@ impl Config {
                 "Expected an absolute Claude repository directory"
             );
         }
+        ensure!(
+            cfg.claude_auto_import != Some(true) || cfg.auto_import(),
+            "claude_auto_import requires claude_cli and claude_repo without an external reader"
+        );
         cfg.aliases = desktop::Aliases::open(path)?;
         Ok(cfg)
     }

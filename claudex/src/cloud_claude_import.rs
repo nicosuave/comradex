@@ -1,6 +1,8 @@
 //! Restore original reply text from a local Claude Code teleport. The live
 //! account must first authorize the cloud read. The log controls ordering,
 //! identity and completion. Never publish local follow-ups or attachments.
+#[path = "cloud_teleport.rs"]
+mod teleport;
 use super::*;
 use std::{
     fs,
@@ -11,6 +13,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct Imports {
     manual: Transcript,
+    automatic: Transcript,
 }
 
 #[derive(Default)]

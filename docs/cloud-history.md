@@ -2,7 +2,7 @@
 
 On macOS and Linux, `comradex cloud` starts hosted coding sessions, sends
 follow-ups and reads conversations as JSON. Comradex reads prompts from stdin.
-Claude Code uses a private terminal for launch. No
+Claude Code uses a private terminal for launch and full transcript imports. No
 command falls back to a local agent.
 
 ## Launch a session
@@ -193,6 +193,30 @@ are eligible. Local continuations stay private. Without a match, the live log
 remains available. A recognized omission carries `truncated: true` and
 `omittedChars` in the message. Paging cannot recover text missing at the source.
 
+### Automatic import of shortened Claude replies
+
+With `claude_cli` and a trusted `claude_repo`, automatic import is on by
+default. Set `claude_auto_import = false` to disable it. An explicit external
+reader overrides the native reader. Without a configured repository,
+Comradex can still read the condensed log.
+
+When a completed turn contains a shortened reply, Comradex first
+looks for a matching native transcript. On a miss it runs
+`claude --safe-mode --teleport <session-id>` in an empty directory with
+isolated Git metadata. The configured repository supplies its GitHub origin.
+Git transports are disabled during import. No worktree is added, no source
+files are checked out and the active branch stays unchanged.
+
+Once Claude shows an empty editor, Comradex sends the local `/export`
+command to persist the transcript without a model turn. It removes the
+temporary Git metadata and plain-text export. Later reads reuse Claude's
+structured local history, which preserves the original formatting. Claude
+retains that transcript locally. A private lock file in the Git common
+directory records a digest for five minutes after a failed attempt so
+repeated reads can use the available log without relaunching the terminal.
+A new shortened reply can trigger a new attempt immediately. Ambiguous or
+reordered matches stay condensed.
+
 The interactive prompt and transcript format can change across CLI versions.
 If a trust or sign-in prompt appears, the session belongs to another
 repository, or the matching text is unavailable, check for `truncated` before
@@ -229,6 +253,7 @@ codex = "/Users/me/.local/bin/comradex-cloud-history"
 codex_cli = "/opt/homebrew/bin/codex"
 claude_cli = "/Users/me/.local/bin/claude"
 claude_repo = "/Users/me/Code/comradex" # trusted checkout for native imports
+# claude_auto_import = false # disable automatic recovery of shortened replies
 
 ```
 

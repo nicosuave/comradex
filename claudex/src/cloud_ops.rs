@@ -497,6 +497,17 @@ async fn stream(
                     if let Some(run) = &mut run {
                         run.retain(&mut next);
                     }
+                    if cfg.auto_import() {
+                        for turn in &mut next {
+                            if !terminal(turn)
+                                && let Some(items) = turn["items"].as_array_mut()
+                            {
+                                items.retain(|item| {
+                                    item["type"] != "agentMessage" || item["truncated"] != true
+                                });
+                            }
+                        }
+                    }
                     idle = idle_polls(
                         idle,
                         matches!(reader, Reader::Claude(..)),

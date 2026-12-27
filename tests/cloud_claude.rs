@@ -348,3 +348,170 @@ fn cloud_claude_default_reader_rejects_wrong_session_or_incomplete_pages() {
         assert!(!String::from_utf8_lossy(&out.stderr).contains("private"));
     }
 }
+
+#[test]
+fn cloud_claude_auto_import_defaults_to_no_checkout_and_reuses_the_transcript() {
+    use serde_json::{Value, json};
+    let dir = fixture();
+    let root = dir.path();
+    let repo = root.join("repo");
+    fs::write(repo.join("tracked.txt"), "must remain in the parent").unwrap();
+    git(&repo, &["add", "tracked.txt"]);
+    git(&repo, &["commit", "-m", "tracked file"]);
+    let config = root.join("config.toml");
+    let settings = format!(
+        "cwd={root:?}\nclaude_cli={:?}\nclaude_repo={repo:?}\n",
+        root.join("claude")
+    );
+    fs::write(&config, format!("{settings}claude_auto_import=false\n")).unwrap();
+    let full = "a".repeat(2000) + "\ncomplete";
+    let short = "a".repeat(2000) + "… [+9 chars]";
+    let base =
+        format!("[2026-12-26T21:45:37Z] user: review\n[2026-12-26T21:45:38Z] assistant: {short}");
+    let local = "22222222-2222-4222-8222-222222222222";
+    let records = [
+        json!({"sessionId":local,"type":"derived-from","sessions":[{"type":"claude_code_session","via":"teleport"}]}),
+        json!({"sessionId":local,"type":"attachment","remoteSourced":true,"attachment":{"type":"remote_session_change","url":"https://claude.ai/code/session_created"}}),
+        json!({"sessionId":local,"type":"assistant","remoteSourced":true,"message":{"role":"assistant","content":[{"type":"text","text":full}]}}),
+    ];
+    let script = format!(
+        r#"if [ "$1" = --safe-mode ]; then
+    [ "$*" = "--safe-mode --teleport session_created" ]
+    [ -t 0 ] && [ -t 1 ]
+    [ -z "${{ANTHROPIC_API_KEY-}}${{COMRADEX_CLAUDE_ROUTINE_TOKEN-}}" ]
+    [ -z "$(ls -A)" ]
+    [ "$(git remote get-url origin)" = git@github.com:org/repo.git ]
+    [ "$(git rev-parse --show-toplevel)" = "$(pwd -P)" ]
+    [ "$(git rev-parse --absolute-git-dir)" = "$(cd ../metadata && pwd -P)" ]
+    [ -z "$(git status --porcelain)" ]
+    [ -z "$(git for-each-ref)" ]
+    [ ! -e "$GIT_DIR/objects/info/alternates" ]
+    if git rev-parse --verify HEAD 2>/dev/null; then exit 11; fi
+    if git fetch '{root}/repo' HEAD 2>/dev/null; then exit 12; fi
+    [ ! -e "$GIT_DIR/index" ]
+    pwd -P >> '{root}/imports'
+    printf '❯ Yes, that was a prior message\r\n'
+    sleep 0.4
+    printf 'Teleporting session_created\r\n────────\r\033[1B❯ \r\033[1B────────\033[?25h'
+    IFS= read -r input
+    [ "$input" = "/export ../reply.txt" ]
+    project=$(pwd -P | LC_ALL=C sed 's/[^a-zA-Z0-9]/-/g')
+    mkdir -p "$CLAUDE_CONFIG_DIR/projects/$project"
+    history="$CLAUDE_CONFIG_DIR/projects/$project/{local}.jsonl"
+    printf '%s\n' '{header}' '{attachment}' > "$history"
+    echo wrapped > ../reply.txt
+    # A nonempty export does not guarantee a flushed native history.
+    sleep 1
+    printf '%s\n' '{assistant}' >> "$history"
+    # The CLI can keep repainting its footer after writing the export.
+    # A reader waiting for a quiet terminal here misses the file.
+    for tick in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        printf .
+        sleep 0.1
+    done
+    exit
+fi
+"#,
+        root = root.display(),
+        header = records[0],
+        attachment = records[1],
+        assistant = records[2]
+    );
+    let read = |summary: &str, count| {
+        let out = mcp_with_terminal(
+            root,
+            &[read_response(2, "session_created", summary, count, None)],
+            &script,
+        );
+        assert!(out.status.success(), "{out:?}");
+        let history = serde_json::from_slice::<Value>(&out.stdout).unwrap();
+        let turn = history["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|turn| turn["items"][0]["content"][0]["text"] == "review")
+            .unwrap();
+        turn["items"][1].clone()
+    };
+    assert_eq!(read(&base, 2)["truncated"], true);
+    assert!(!root.join("imports").exists());
+    let done = base + "\n[2026-12-26T21:45:40Z] result: success is_error=false turns=1 duration=2s";
+    assert_eq!(read(&done, 3)["truncated"], true);
+    assert!(!root.join("imports").exists());
+    fs::write(&config, settings).unwrap();
+    let stale = repo.join(".git/comradex-teleport-74583a4cf273c11bd859b83e");
+    fs::create_dir(&stale).unwrap();
+    fs::write(stale.join("unexpected"), "untouched").unwrap();
+    let queued = format!(
+        "[2026-12-26T21:45:30Z] user: first\n[2026-12-26T21:45:31Z] result: error_during_execution is_error=true — Failed\n{done}\n[2026-12-26T21:45:41Z] user: more"
+    );
+    let failed = format!(
+        "{queued}\n[2026-12-26T21:45:42Z] result: error_during_execution is_error=true — Failed"
+    );
+    for (log, count) in [(&queued, 6), (&failed, 7), (&done, 3)] {
+        let item = read(log, count);
+        assert_eq!(item["source"], "claudeImport");
+        assert!(item.get("formatting").is_none());
+        assert_eq!(item["text"], full);
+    }
+    assert_eq!(
+        fs::read_to_string(stale.join("unexpected")).unwrap(),
+        "untouched"
+    );
+    let calls = fs::read_to_string(root.join("imports")).unwrap();
+    assert_eq!(calls.lines().count(), 1);
+    assert!(!Path::new(calls.trim()).parent().unwrap().exists());
+    git(&repo, &["symbolic-ref", "HEAD"]);
+}
+
+#[test]
+fn cloud_claude_auto_import_backs_off_across_readers_until_another_shortened_reply() {
+    let dir = fixture();
+    let root = dir.path();
+    let settings = format!(
+        "cwd={root:?}\nclaude_cli={:?}\nclaude_repo={:?}\n",
+        root.join("claude"),
+        root.join("repo")
+    );
+    fs::write(root.join("config.toml"), settings).unwrap();
+    let terminal = format!(
+        r#"if [ "$1" = --safe-mode ]; then
+    echo attempt >> '{}/imports'
+    exit 1
+fi
+"#,
+        root.display()
+    );
+    let short = "a".repeat(2000) + "… [+9 chars]";
+    let first = format!(
+        "[2026-12-26T21:45:37Z] user: review\n[2026-12-26T21:45:38Z] assistant: {short}\n[2026-12-26T21:45:40Z] result: success is_error=false turns=1"
+    );
+    let later = format!(
+        "{first}\n[2026-12-26T21:45:41Z] user: more\n[2026-12-26T21:45:42Z] assistant: ok\n[2026-12-26T21:45:43Z] result: success is_error=false turns=1"
+    );
+    let another = format!(
+        "{later}\n[2026-12-26T21:45:44Z] user: more\n[2026-12-26T21:45:45Z] assistant: {short}\n[2026-12-26T21:45:46Z] result: success is_error=false turns=1"
+    );
+    for (log, count, expected) in [
+        (&first, 3, 1),
+        (&first, 3, 1),
+        (&later, 6, 1),
+        (&another, 9, 2),
+    ] {
+        let output = mcp_with_terminal(
+            root,
+            &[read_response(2, "session_created", log, count, None)],
+            &terminal,
+        );
+        assert!(output.status.success(), "{output:?}");
+        let history: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(history["turns"][0]["items"][1]["truncated"], true);
+        assert_eq!(
+            fs::read_to_string(root.join("imports"))
+                .unwrap()
+                .lines()
+                .count(),
+            expected
+        );
+    }
+}

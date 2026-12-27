@@ -80,6 +80,19 @@ pub(in super::super) async fn origin(repo: &Path) -> Result<String> {
     Ok(url)
 }
 
+pub(in super::super) async fn common_dir(repo: &Path) -> Result<std::path::PathBuf> {
+    let path = git(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await?;
+    ensure!(
+        Path::new(&path).is_absolute(),
+        "Missing Git common directory"
+    );
+    Ok(std::fs::canonicalize(path)?)
+}
+
 async fn pushed_branch(repo: &Path) -> Result<(String, String)> {
     ensure!(
         Path::new(&git(repo, &["rev-parse", "--show-toplevel"]).await?) == repo,
