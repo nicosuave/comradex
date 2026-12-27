@@ -42,6 +42,11 @@ agy plugin install plugins/antigravity
 To change access or approvals, add `--max-sandbox` or `--approvals` to `args` in
 the plugin's `mcp_config.json`.
 
+To connect Antigravity to a remote Comradex MCP server instead of the local
+service, install `plugins/antigravity-remote` and set `COMRADEX_MCP_URL` to its
+endpoint (such as `https://agents.example.com/mcp`) on the plugin page before
+enabling it.
+
 ## Use
 
 Ask for the agent you want:
@@ -148,7 +153,8 @@ website = "/Users/me/Code/website"
    [below](#share-a-host).
 3. In Claude, add a custom connector with the URL
    `https://agents.example.com/mcp` and no client ID. In ChatGPT, add a custom
-   MCP server with the same URL and OAuth authentication.
+   MCP server with the same URL and OAuth authentication. In Antigravity,
+   install `plugins/antigravity-remote` and set `COMRADEX_MCP_URL` to that URL.
 4. The connector opens an approval page. Enter the owner key.
    Approve only a connection you just started.
 

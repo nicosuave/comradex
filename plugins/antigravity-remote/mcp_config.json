@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "comradex-remote": {
+      "url": "${COMRADEX_MCP_URL}",
+      "variables": [
+        {
+          "name": "COMRADEX_MCP_URL",
+          "title": "Comradex MCP URL",
+          "description": "Full Streamable HTTP endpoint URL for your remote Comradex MCP server, such as https://agents.example.com/mcp"
+        }
+      ]
+    }
+  }
+}
