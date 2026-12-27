@@ -243,5 +243,5 @@ Apps that support the CLIProxyAPI usage endpoint can also
 | [Codex transports](docs/transports.md) | WebSocket modes, Desktop backend compatibility, and Live Voice |
 | [Usage and reset credits](docs/usage.md) | Status, manual and automatic reset credits, using a credit balance, and the usage endpoint |
 | [Codex Desktop routing](claudex/README.md) | Model picker, local and remote agents, and migration |
-| [Cloud sessions](docs/cloud-history.md) | Run Codex and Claude sessions in the cloud from the CLI |
+| [Cloud sessions](docs/cloud-history.md) | Run Codex and Claude sessions in the cloud from the CLI or Desktop |
 | [Build verification and releases](docs/releasing.md) | Docker verification, macOS signing, and Homebrew publishing |

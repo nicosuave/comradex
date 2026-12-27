@@ -193,7 +193,6 @@ pub(in super::super) async fn observe_run(
     }
 }
 
-#[cfg(test)]
 pub(in super::super) async fn observe(
     cfg: &Config,
     provider: Provider,
