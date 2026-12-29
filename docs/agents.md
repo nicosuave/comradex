@@ -133,7 +133,8 @@ website = "/Users/me/Code/website"
 `projects` names the folders that agents may be started in. `max_sandbox` and
 `approvals` work as in the plugin and default to the values above.
 
-A remote agent working on a Git repository gets its own detached worktree.
+When a chat uses remote MCP to start an agent in a Git repository, Comradex
+creates a detached worktree for that agent on your computer.
 For a project containing several checkouts, pass the checkout name as
 `repository` to `spawn_agent`. For example, if `code` points to a directory
 containing `website/.git`, select project `code` and repository `website`.

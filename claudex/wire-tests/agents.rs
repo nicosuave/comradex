@@ -2,6 +2,7 @@
 //! and the stdio command that Claude Code and Antigravity launch.
 use super::*;
 
+const EVENTS: &str = "io.modelcontextprotocol/events";
 const TASKS: &str = "io.modelcontextprotocol/tasks";
 
 struct Daemon {
@@ -690,12 +691,11 @@ async fn a_message_that_crosses_with_the_result_starts_no_second_task() {
 
 #[tokio::test]
 async fn mcp_events_resume_at_the_last_delivered_completion() {
-    const EVENTS: &str = "io.modelcontextprotocol/events";
     const SUBSCRIPTION: &str = "io.modelcontextprotocol/subscriptionId";
     let mut daemon = Daemon::start().await;
-    // A task and a subscription can use separate stdio connections to one session.
-    let mut worker = daemon.session("session-a", "cli", &[]);
-    let mut listener = daemon.session("session-a", "cli", &[]);
+    // A local session keeps stdio events even when its name resembles a project ID.
+    let mut worker = daemon.session("remote-project", "cli", &[]);
+    let mut listener = daemon.session("remote-project", "cli", &[]);
     listener.meta["io.modelcontextprotocol/clientCapabilities"]["extensions"] = json!({EVENTS:{}});
     let found = listener.request("server/discover", json!({})).await;
     let extensions = &found["result"]["capabilities"]["extensions"];
@@ -704,14 +704,6 @@ async fn mcp_events_resume_at_the_last_delivered_completion() {
     let event = &catalog["result"]["events"][0];
     assert_eq!(event["name"], "agent.finished");
     assert_eq!(event["delivery"], json!(["push", "poll"]));
-    // A network project cannot opt in to stdio notifications.
-    let mut remote = daemon.session("remote-project", "cli", &[]);
-    let discovery = remote.request("server/discover", json!({})).await;
-    assert!(discovery["result"]["capabilities"]["extensions"][EVENTS].is_null());
-    assert_eq!(
-        remote.request("events/list", json!({})).await["error"]["code"],
-        -32601
-    );
     let invalid = listener
         .request(
             "events/stream",
@@ -1566,7 +1558,15 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
     cloud.meta["antigravity.google/conversation_id"] = json!("same-chat-across-projects");
 
     let found = cloud.request("server/discover", json!({})).await;
-    assert!(found["result"]["capabilities"]["extensions"][TASKS].is_object());
+    let extensions = &found["result"]["capabilities"]["extensions"];
+    assert!(extensions[TASKS].is_object());
+    assert!(extensions[EVENTS].is_null());
+    let events = cloud.post("events/list", json!({})).await;
+    assert_eq!(events.status(), 404);
+    assert_eq!(
+        events.json::<Value>().await.unwrap()["error"]["code"],
+        -32601
+    );
     let listed = cloud.request("tools/list", json!({})).await;
     let tools = listed["result"]["tools"].as_array().unwrap();
     assert!(!tools.iter().any(|tool| tool["name"] == "wait_agent"));

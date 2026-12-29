@@ -405,7 +405,7 @@ fn prepare_remote_spawn(snapshot: &mut Value, args: &mut Value) -> Result<()> {
         }
     };
     if !args.is_object() || args.get("isolation").is_some_and(|mode| mode != "worktree") {
-        bail!("Remote code tasks require worktree isolation");
+        bail!("Git repositories require worktree isolation when accessed through remote MCP");
     }
     args["isolation"] = json!("worktree");
     snapshot["remoteRoot"] = json!(project);
