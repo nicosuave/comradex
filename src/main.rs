@@ -783,6 +783,7 @@ async fn agents_mcp(
     // Elsewhere it cancels the task, so those questions are declined instead.
     let can_ask = present("CLAUDE_CODE_ENTRYPOINT").is_none_or(|entrypoint| entrypoint == "cli");
     let hello = agent_host::Hello {
+        remote: false,
         cwd: present("CLAUDE_PROJECT_DIR")
             .map_or_else(std::env::current_dir, |path| Ok(path.into()))?,
         session: present("CLAUDE_CODE_SESSION_ID"),

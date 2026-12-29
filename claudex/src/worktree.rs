@@ -2,7 +2,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     time::Duration,
 };
 
@@ -20,16 +20,46 @@ pub enum RemoteLayout {
     Plain,
 }
 
-pub fn remote_layout(root: &Path) -> RemoteLayout {
-    if root.join(".git").exists() {
-        return RemoteLayout::Repository;
+pub fn remote_layout(root: &Path) -> Result<RemoteLayout> {
+    let root = root.canonicalize()?;
+    for dir in root.ancestors() {
+        if dir.join(".git").try_exists()? {
+            return Ok(RemoteLayout::Repository);
+        }
     }
-    if fs::read_dir(root).is_ok_and(|mut entries| {
-        entries.any(|entry| entry.is_ok_and(|e| e.path().join(".git").exists()))
-    }) {
-        return RemoteLayout::Collection;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() && entry.path().join(".git").try_exists()? {
+            return Ok(RemoteLayout::Collection);
+        }
     }
-    RemoteLayout::Plain
+    Ok(RemoteLayout::Plain)
+}
+
+/// Refuse non-directories, broken links and paths that resolve to a volume's
+/// filesystem root, including before the configured directory has been created.
+pub fn validate_worktree_root(root: &Path) -> Result<()> {
+    if !root.is_absolute()
+        || root
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        bail!("expected an absolute directory without parent components");
+    }
+    for ancestor in root.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+            Ok(_) => {
+                let resolved = ancestor.canonicalize()?;
+                if !resolved.is_dir() || (ancestor == root && resolved.parent().is_none()) {
+                    bail!("expected a directory below the filesystem root");
+                }
+                return Ok(());
+            }
+        }
+    }
+    bail!("no existing parent directory")
 }
 
 /// Only accept a directly contained primary checkout.
@@ -78,6 +108,40 @@ impl WorktreeRecord {
         }
     }
 
+    /// Check both sides of Git's linked-checkout registration. A directory
+    /// or a .git file by itself can belong to a replacement checkout.
+    pub fn verify(&self) -> Result<()> {
+        let marker = self.path.join(".git");
+        let read = |path: &Path| -> Result<String> {
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.is_file() || meta.len() > 8192 {
+                bail!("Invalid worktree metadata");
+            }
+            Ok(fs::read_to_string(path)?
+                .trim_end_matches(['\r', '\n'])
+                .to_owned())
+        };
+        let pointer = read(&marker)?;
+        let git = self
+            .path
+            .join(
+                pointer
+                    .strip_prefix("gitdir: ")
+                    .context("Missing linked worktree")?,
+            )
+            .canonicalize()?;
+        if self.path.canonicalize()? != self.path
+            || !self.cwd().starts_with(&self.path)
+            || self.cwd().canonicalize()? != self.cwd()
+            || git.parent() != Some(self.git_common_dir.join("worktrees").as_path())
+            || git.join(read(&git.join("commondir"))?).canonicalize()? != self.git_common_dir
+            || git.join(read(&git.join("gitdir"))?).canonicalize()? != marker
+        {
+            bail!("Worktree registration changed");
+        }
+        Ok(())
+    }
+
     fn git_anchor(&self) -> &Path {
         if !self.git_common_dir.as_os_str().is_empty() && self.git_common_dir.exists() {
             &self.git_common_dir
@@ -90,13 +154,20 @@ impl WorktreeRecord {
 /// Resolve the git top-level repository root, stable common git dir, and HEAD
 /// commit for `cwd`.
 pub fn inspect_repo(cwd: &Path) -> Result<(PathBuf, PathBuf, String)> {
+    let (root, common) = repo_paths(cwd)?;
+    Ok((
+        root,
+        common,
+        git_stdout(cwd, &["rev-parse", "HEAD"])?.trim().to_owned(),
+    ))
+}
+
+fn repo_paths(cwd: &Path) -> Result<(PathBuf, PathBuf)> {
     let cwd = fs::canonicalize(cwd).with_context(|| format!("Resolve {}", cwd.display()))?;
     let root = git_stdout(&cwd, &["rev-parse", "--show-toplevel"])
         .context("Worktree isolation requires the parent cwd to be inside a git repository")?;
     let common = git_stdout(&cwd, &["rev-parse", "--git-common-dir"])
         .context("Resolve git common directory")?;
-    let head = git_stdout(&cwd, &["rev-parse", "HEAD"])
-        .context("Worktree isolation requires at least one commit (valid HEAD)")?;
     let root = fs::canonicalize(root.trim())
         .with_context(|| format!("Resolve repository root {}", root.trim()))?;
     let common_raw = PathBuf::from(common.trim());
@@ -107,7 +178,7 @@ pub fn inspect_repo(cwd: &Path) -> Result<(PathBuf, PathBuf, String)> {
     };
     let git_common_dir = fs::canonicalize(&common_abs)
         .with_context(|| format!("Resolve git common directory {}", common_abs.display()))?;
-    Ok((root, git_common_dir, head.trim().to_owned()))
+    Ok((root, git_common_dir))
 }
 
 fn absolutize_base_dir(base_dir: &Path) -> Result<PathBuf> {
@@ -118,6 +189,7 @@ fn absolutize_base_dir(base_dir: &Path) -> Result<PathBuf> {
             .context("Resolve current working directory for worktree base")?
             .join(base_dir)
     };
+    validate_worktree_root(&abs)?;
     // A configured root may already exist. Only set permissions on creation.
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -127,150 +199,220 @@ fn absolutize_base_dir(base_dir: &Path) -> Result<PathBuf> {
         builder.mode(0o700);
     }
     builder.create(&abs)?;
-    fs::canonicalize(&abs).with_context(|| format!("Resolve worktree base {}", abs.display()))
+    let resolved = fs::canonicalize(&abs)
+        .with_context(|| format!("Resolve worktree base {}", abs.display()))?;
+    validate_worktree_root(&resolved)?;
+    Ok(resolved)
 }
 
 /// Create a detached git worktree under `base_dir` at the parent repository's
 /// HEAD, preserving the parent's repository-relative subdirectory.
 pub fn create_worktree(parent_cwd: &Path, base_dir: &Path, slug: &str) -> Result<WorktreeRecord> {
-    create_checkout(parent_cwd, base_dir, slug, None)
+    Checkout::prepare(parent_cwd, None)?.create(base_dir, slug, None)
 }
 
-fn create_checkout(
-    parent_cwd: &Path,
-    base_dir: &Path,
-    slug: &str,
-    remote: Option<&Path>,
-) -> Result<WorktreeRecord> {
-    let canonical_parent = fs::canonicalize(parent_cwd)
-        .with_context(|| format!("Resolve parent cwd {}", parent_cwd.display()))?;
-    let (repo_root, git_common_dir, mut head_commit) = inspect_repo(&canonical_parent)?;
-    if let Some(project) = remote {
-        if repo_root != parent_cwd {
-            bail!("Remote repository is not the selected checkout");
-        }
-        if project != repo_root {
+struct Checkout {
+    repo_root: PathBuf,
+    git_common_dir: PathBuf,
+    relative: PathBuf,
+    fetch: bool,
+}
+
+impl Checkout {
+    fn prepare(parent: &Path, project: Option<&Path>) -> Result<Self> {
+        let parent = parent.canonicalize()?;
+        let (repo_root, git_common_dir) = repo_paths(&parent)?;
+        if let Some(project) = project
+            && project != parent
+        {
             let name = repo_root
                 .file_name()
                 .and_then(|n| n.to_str())
                 .context("Invalid repository")?;
-            if collection_repo(project, name)? != repo_root
+            if parent != repo_root
+                || collection_repo(project, name)? != repo_root
                 || git_common_dir != repo_root.join(".git")
             {
                 bail!("Selected repository does not belong to the project");
             }
         }
-        // Fetch the default branch without changing the primary checkout,
-        // its index or FETCH_HEAD. Local-only repositories use their HEAD.
-        if git_stdout(&repo_root, &["remote"])?
-            .lines()
-            .any(|s| s == "origin")
-        {
-            git_stdout(
-                &repo_root,
-                &[
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    "--no-recurse-submodules",
-                    "--no-write-fetch-head",
-                    "--no-auto-maintenance",
-                    "origin",
-                    "+HEAD:refs/comradex/trunk",
-                ],
-            )?;
-            head_commit = git_stdout(
-                &repo_root,
-                &["rev-parse", "--verify", "refs/comradex/trunk^{commit}"],
-            )?
-            .trim()
-            .to_owned();
-        }
+        let relative = parent.strip_prefix(&repo_root)?.to_owned();
+        let fetch = project.is_some()
+            && git_stdout(&repo_root, &["remote"])?
+                .lines()
+                .any(|s| s == "origin");
+        Ok(Self {
+            repo_root,
+            git_common_dir,
+            relative,
+            fetch,
+        })
     }
-    let relative_subdir = canonical_parent
-        .strip_prefix(&repo_root)
-        .unwrap_or_else(|_| Path::new(""))
-        .to_path_buf();
-    let abs_base = absolutize_base_dir(base_dir)?;
 
-    let safe_slug: String = slug
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
-        .take(32)
-        .collect();
-    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..12];
-    let dir_name = if safe_slug.is_empty() {
-        format!("wt-{suffix}")
-    } else {
-        format!("{safe_slug}-{suffix}")
-    };
-    let target = abs_base.join(dir_name);
-    let output = Command::new("git")
-        .arg("--git-dir")
-        .arg(&git_common_dir)
-        .args(["worktree", "add", "--detach"])
-        .arg(&target)
-        .arg(&head_commit)
-        .output()
-        .context("Run git worktree add")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("git worktree add failed: {}", stderr.trim());
-    }
-    let path = fs::canonicalize(&target)
-        .with_context(|| format!("Resolve created worktree {}", target.display()))?;
-    let effective_cwd = if relative_subdir.as_os_str().is_empty() {
-        path.clone()
-    } else {
-        let sub = path.join(&relative_subdir);
-        if !sub.is_dir() {
-            let record = WorktreeRecord {
-                path: path.clone(),
-                effective_cwd: path.clone(),
-                git_common_dir: git_common_dir.clone(),
-                repo_root: repo_root.clone(),
-                head_commit: head_commit.clone(),
-            };
-            let _ = force_remove_abandoned_worktree(&record);
-            bail!(
-                "Parent subdirectory '{}' does not exist at HEAD ({})",
-                relative_subdir.display(),
-                &head_commit[..head_commit.len().min(12)]
-            );
+    fn create(
+        self,
+        base_dir: &Path,
+        slug: &str,
+        fetched: Option<FetchedHead>,
+    ) -> Result<WorktreeRecord> {
+        let Self {
+            repo_root,
+            git_common_dir,
+            relative,
+            ..
+        } = self;
+        let revision = fetched
+            .as_ref()
+            .map_or("HEAD", |head| head.reference.as_str());
+        let head_commit = git_stdout(
+            &repo_root,
+            &["rev-parse", "--verify", &format!("{revision}^{{commit}}")],
+        )?
+        .trim()
+        .to_owned();
+        let abs_base = absolutize_base_dir(base_dir)?;
+        let safe_slug: String = slug
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+            .take(32)
+            .collect();
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..12];
+        let dir_name = if safe_slug.is_empty() {
+            format!("wt-{suffix}")
+        } else {
+            format!("{safe_slug}-{suffix}")
+        };
+        let target = abs_base.join(dir_name);
+        // Reserve a fresh name so a failed add can never clean up someone else's directory.
+        fs::create_dir(&target)?;
+        let mut record = WorktreeRecord {
+            path: target,
+            effective_cwd: PathBuf::new(),
+            git_common_dir,
+            repo_root,
+            head_commit,
+        };
+        let added = git_for_anchor(&record)
+            .args(["worktree", "add", "--detach"])
+            .arg(&record.path)
+            .arg(&record.head_commit)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let checked = (|| -> Result<PathBuf> {
+            if !added.context("Run git worktree add")?.success() {
+                bail!("git worktree add failed");
+            }
+            record.verify()?;
+            let sub = record.path.join(relative);
+            if !sub.is_dir() || sub.canonicalize()? != sub {
+                bail!("Parent subdirectory is unavailable at the selected revision");
+            }
+            Ok(sub)
+        })();
+        match checked {
+            Ok(cwd) => {
+                record.effective_cwd = cwd;
+                Ok(record)
+            }
+            Err(error) => {
+                // A post-checkout hook may fail after Git has registered the tree.
+                if record.verify().is_ok() {
+                    force_remove_abandoned_worktree(&record)?;
+                } else {
+                    let _ = fs::remove_dir(&record.path);
+                }
+                Err(error)
+            }
         }
-        fs::canonicalize(&sub)
-            .with_context(|| format!("Resolve worktree subdirectory {}", sub.display()))?
-    };
-    Ok(WorktreeRecord {
-        path,
-        effective_cwd,
-        git_common_dir,
-        repo_root,
-        head_commit,
-    })
+    }
 }
 
-/// Async wrapper executing `create_worktree` off the router event loop with a
-/// bounded timeout.
+/// Pin the fetched commit until Git has registered this particular checkout.
+/// Concurrent tasks never update or resolve a shared ref or FETCH_HEAD.
+struct FetchedHead {
+    repo: PathBuf,
+    reference: String,
+}
+
+impl Drop for FetchedHead {
+    fn drop(&mut self) {
+        let _ = git_stdout(&self.repo, &["update-ref", "-d", &self.reference]);
+    }
+}
+
+async fn fetch_head(repo: &Path, deadline: Duration) -> Result<FetchedHead> {
+    let head = FetchedHead {
+        repo: repo.to_owned(),
+        reference: format!("refs/comradex/tasks/{}", uuid::Uuid::new_v4().simple()),
+    };
+    let mut cmd = tokio::process::Command::from(git_command());
+    let mut child = cmd
+        .current_dir(repo)
+        .args([
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--no-auto-maintenance",
+            "--refmap=",
+            "origin",
+            &format!("HEAD:{}", head.reference),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .context("Start git fetch")?;
+    let group = crate::backend::ProcessGroupGuard {
+        id: child.id().context("Missing git fetch process")?,
+        alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    };
+    let status = match tokio::time::timeout(deadline, child.wait()).await {
+        Ok(status) => status?,
+        Err(_) => {
+            drop(group);
+            let _ = child.wait().await;
+            bail!("Timed out fetching the default branch from origin");
+        }
+    };
+    group
+        .alive
+        .store(false, std::sync::atomic::Ordering::Release);
+    if !status.success() {
+        bail!("Could not fetch the default branch from origin");
+    }
+    Ok(head)
+}
+
+/// Keep the guard in the event queue until the router accepts ownership.
 pub async fn create_worktree_async(
     parent_cwd: PathBuf,
     base_dir: PathBuf,
     slug: String,
     remote: Option<PathBuf>,
-) -> Result<WorktreeRecord> {
-    // A timed-out blocking task can still finish. Keep ownership of its
-    // unstarted checkout until the caller has accepted the result.
-    let mut guard = tokio::time::timeout(
+) -> Result<AbandonedWorktreeGuard> {
+    let checkout =
+        tokio::task::spawn_blocking(move || Checkout::prepare(&parent_cwd, remote.as_deref()))
+            .await??;
+    let fetched = if checkout.fetch {
+        Some(fetch_head(&checkout.repo_root, GIT_OP_TIMEOUT).await?)
+    } else {
+        None
+    };
+    tokio::time::timeout(
         GIT_OP_TIMEOUT,
         tokio::task::spawn_blocking(move || {
-            create_checkout(&parent_cwd, &base_dir, &slug, remote.as_deref())
+            checkout
+                .create(&base_dir, &slug, fetched)
                 .map(AbandonedWorktreeGuard::new)
         }),
     )
     .await
     .context("Timed out creating isolated git worktree")?
-    .context("Worktree creation task failed")??;
-    Ok(guard.record.take().expect("new worktree guard"))
+    .context("Worktree creation task failed")?
 }
 
 /// Check whether `record` has no uncommitted/untracked files AND its HEAD has
@@ -393,8 +535,20 @@ pub async fn force_remove_abandoned_worktree_async(record: WorktreeRecord) -> Re
     .context("Abandoned worktree cleanup task failed")?
 }
 
-fn git_for_anchor(record: &WorktreeRecord) -> Command {
+fn git_command() -> Command {
     let mut command = Command::new("git");
+    command
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
+    command
+}
+
+fn git_for_anchor(record: &WorktreeRecord) -> Command {
+    let mut command = git_command();
     let anchor = record.git_anchor();
     if anchor == record.git_common_dir && !anchor.as_os_str().is_empty() {
         command.arg("--git-dir").arg(anchor);
@@ -412,15 +566,14 @@ fn git_worktree_prune(record: &WorktreeRecord) -> Result<()> {
 }
 
 fn git_stdout(cwd: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+    let output = git_command()
         .arg("-C")
         .arg(cwd)
         .args(args)
         .output()
         .with_context(|| format!("Run git {}", args.join(" ")))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("git {} failed: {}", args.join(" "), stderr.trim());
+        bail!("git {} failed", args[0]);
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -543,6 +696,178 @@ mod tests {
             assert_eq!(record.path, committed_path);
         }
         assert!(committed_path.exists());
+    }
+
+    #[test]
+    fn layout_and_root_checks_do_not_treat_errors_as_plain_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = root.join("file");
+        fs::write(&file, "file").unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink("/", &alias).unwrap();
+        for invalid in [file.clone(), alias, root.join(".."), file.join("nested")] {
+            assert!(validate_worktree_root(&invalid).is_err());
+            assert!(absolutize_base_dir(&invalid).is_err());
+        }
+        assert!(remote_layout(&file).is_err());
+        let missing = root.join("fresh/trees");
+        assert!(remote_layout(&missing).is_err());
+        validate_worktree_root(&missing).unwrap();
+        assert!(!missing.exists());
+        assert!(absolutize_base_dir(&missing).unwrap().is_dir());
+    }
+
+    #[test]
+    fn verifies_checkout_identity_and_cleans_failed_hooks() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("trees");
+        let repo = temp.path().join("repo");
+        let other = temp.path().join("other");
+        for dir in [&repo, &other] {
+            fs::create_dir(dir).unwrap();
+            init_repo(dir);
+        }
+        let hook = repo.join(".git/hooks/post-checkout");
+        fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(create_worktree(&repo, &base, "failed").is_err());
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+        assert_eq!(
+            git_stdout(&repo, &["worktree", "list"])
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        fs::remove_file(hook).unwrap();
+        let saved = create_worktree(&repo, &base, "task").unwrap();
+        saved.verify().unwrap();
+        remove_worktree_if_clean(&saved).unwrap();
+        git_stdout(
+            &other,
+            &["worktree", "add", "--detach", saved.path.to_str().unwrap()],
+        )
+        .unwrap();
+        assert!(saved.verify().is_err());
+    }
+
+    #[tokio::test]
+    async fn remote_default_branch_is_pinned_per_launch_without_a_local_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let origin = temp.path().join("origin");
+        let base = temp.path().join("trees");
+        fs::create_dir(&repo).unwrap();
+        fs::create_dir(&origin).unwrap();
+        init_repo(&origin);
+        git_stdout(&repo, &["init"]).unwrap();
+        git_stdout(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        )
+        .unwrap();
+        let repo = repo.canonicalize().unwrap();
+        let launch = || Checkout::prepare(&repo, Some(&repo)).unwrap();
+        let older = fetch_head(&repo, GIT_OP_TIMEOUT).await.unwrap();
+        fs::write(origin.join("README.md"), "updated").unwrap();
+        git_stdout(&origin, &["commit", "-am", "advance"]).unwrap();
+        let (a, b) = tokio::join!(
+            fetch_head(&repo, GIT_OP_TIMEOUT),
+            fetch_head(&repo, GIT_OP_TIMEOUT)
+        );
+        let newer = a.unwrap();
+        let another = b.unwrap();
+        assert_ne!(newer.reference, another.reference);
+        drop(another);
+        let current = launch().create(&base, "new", Some(newer)).unwrap();
+        let original = launch().create(&base, "old", Some(older)).unwrap();
+        assert_eq!(
+            fs::read_to_string(current.path.join("README.md")).unwrap(),
+            "updated"
+        );
+        assert_eq!(
+            fs::read_to_string(original.path.join("README.md")).unwrap(),
+            "hello\n"
+        );
+        assert!(
+            git_stdout(&repo, &["for-each-ref", "refs/comradex/tasks"])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!repo.join(".git/FETCH_HEAD").exists());
+        assert!(git_stdout(&repo, &["rev-parse", "--verify", "HEAD"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_fetch_is_private_and_a_stalled_transport_is_stopped() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_repo(repo);
+        let helper = repo.join("upload");
+        let install = |body: &str| {
+            fs::write(&helper, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        git_stdout(repo, &["remote", "add", "origin", repo.to_str().unwrap()]).unwrap();
+        git_stdout(
+            repo,
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                helper.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        install("echo private-origin-detail >&2; exit 1");
+        let error = fetch_head(repo, GIT_OP_TIMEOUT).await.err().unwrap();
+        assert!(!format!("{error:#}").contains("private-origin-detail"));
+        install("echo $$ > transport-pid; exec sleep 30");
+        let error = fetch_head(repo, Duration::from_secs(1))
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("Timed out"), "{error}");
+        let pid = fs::read_to_string(repo.join("transport-pid"))
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            // Signal zero checks whether the helper is still present.
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_subdirectory_preserves_the_assigned_relative_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        init_repo(&repo);
+        let project = repo.join("packages/api").canonicalize().unwrap();
+        assert_eq!(remote_layout(&project).unwrap(), RemoteLayout::Repository);
+        let guard = create_worktree_async(
+            project.clone(),
+            temp.path().join("trees"),
+            "child".into(),
+            Some(project.clone()),
+        )
+        .await
+        .unwrap();
+        let record = guard.commit().unwrap();
+        assert_eq!(record.cwd(), record.path.join("packages/api"));
+        fs::write(record.cwd().join("mod.rs"), "changed").unwrap();
+        assert_ne!(
+            fs::read_to_string(project.join("mod.rs")).unwrap(),
+            "changed"
+        );
     }
 
     #[test]

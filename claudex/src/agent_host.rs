@@ -112,6 +112,9 @@ pub enum Approvals {
 /// configuration; the model cannot change them.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hello {
+    /// Set by the HTTP bridge, never by a client conversation identifier.
+    #[serde(default)]
+    pub remote: bool,
     pub cwd: PathBuf,
     pub session: Option<String>,
     pub sandbox: Sandbox,
@@ -374,14 +377,40 @@ fn snapshot(hello: &Hello, folders: &[PathBuf]) -> Value {
         Approvals::Auto => ("on-request", "auto_review"),
         Approvals::Never => ("never", "user"),
     };
-    let remote = hello
-        .session
-        .as_deref()
-        .is_some_and(|id| id.starts_with(REMOTE_SESSION));
     json!({"cwd":folders[0],"approvalPolicy":policy,"approvalsReviewer":reviewer,
-        "remoteProject":remote,
+        "remoteProject":hello.remote,
         "sandbox":sandbox,delegation::ACP_FULL_ACCESS:hello.acp_full_access,"disabledPluginIds":[],
         "thread":{"ephemeral":false,"projectId":null,"historyMode":null}})
+}
+
+/// Inspect the project before dispatch so directory walks never stall the
+/// shared router. A remote chat selects a checkout by name, never by path.
+fn prepare_remote_spawn(snapshot: &mut Value, args: &mut Value) -> Result<()> {
+    use crate::worktree::{RemoteLayout, collection_repo, remote_layout};
+    let project =
+        Path::new(snapshot["cwd"].as_str().context("Missing remote project")?).canonicalize()?;
+    let repo = match remote_layout(&project)? {
+        RemoteLayout::Plain => return Ok(()),
+        RemoteLayout::Repository => project.clone(),
+        RemoteLayout::Collection => {
+            let name = args
+                .as_object_mut()
+                .and_then(|a| a.remove("repository"))
+                .context("Specify repository for this project")?;
+            collection_repo(
+                &project,
+                name.as_str()
+                    .context("repository must be a checkout name")?,
+            )?
+        }
+    };
+    if !args.is_object() || args.get("isolation").is_some_and(|mode| mode != "worktree") {
+        bail!("Remote code tasks require worktree isolation");
+    }
+    args["isolation"] = json!("worktree");
+    snapshot["remoteRoot"] = json!(project);
+    snapshot["cwd"] = json!(repo);
+    Ok(())
 }
 
 /// The shared tools, described for a session outside Codex Desktop.
@@ -1053,7 +1082,7 @@ impl Host {
         }
         let session = agent.root.clone();
         let name = session.trim_start_matches(delegation::EXTERNAL_PREFIX);
-        let snapshot = if name.starts_with(REMOTE_SESSION) {
+        let snapshot = if is_remote_agent(registry, agent) {
             // Restarting is how a change to what these may do takes effect.
             let hello = self
                 .config
@@ -1254,13 +1283,23 @@ impl Host {
         self: &Arc<Self>,
         caller: &Caller,
         name: &str,
-        arguments: Value,
+        mut arguments: Value,
     ) -> Result<Value, String> {
+        let mut snapshot = caller.snapshot.clone();
+        if name == "spawn_agent" && snapshot["remoteProject"] == true {
+            (snapshot, arguments) = tokio::task::spawn_blocking(move || {
+                prepare_remote_spawn(&mut snapshot, &mut arguments)?;
+                Ok::<_, anyhow::Error>((snapshot, arguments))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        }
         let link = self.link().await.map_err(|error| format!("{error:#}"))?;
         let (reply, mut replies) = mpsc::channel(1);
         let call = ExternalCall {
             parent: caller.session.clone(),
-            snapshot: caller.snapshot.clone(),
+            snapshot,
             name: name.into(),
             arguments,
             reply,
@@ -1699,7 +1738,11 @@ impl Hosts {
             elicits: AtomicBool::new(false),
             has_roots: AtomicBool::new(false),
         });
-        let session = format!("{}{}", delegation::EXTERNAL_PREFIX, client.session);
+        let session = format!(
+            "{}{}",
+            delegation::EXTERNAL_PREFIX,
+            session_key(&client.session, client.hello.remote)
+        );
         for host in client.hosts.all() {
             host.state()
                 .sessions
@@ -1894,12 +1937,18 @@ impl Client {
     }
 
     async fn caller(&self, params: &Value, modern: bool) -> Result<Caller, String> {
-        // One Antigravity server process serves several conversations.
-        let session = params["_meta"]["antigravity.google/conversation_id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .unwrap_or(&self.session);
+        // Conversation IDs distinguish local clients only. Remote callers
+        // belong to the configured project, including after a restart.
+        let session = if self.hello.remote {
+            self.session.as_str()
+        } else {
+            params["_meta"]["antigravity.google/conversation_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .unwrap_or(&self.session)
+        };
         let folders = self.workspace(session, modern).await?;
+        let session = session_key(session, self.hello.remote);
         Ok(Caller {
             session: format!("{}{session}", delegation::EXTERNAL_PREFIX),
             snapshot: snapshot(&self.hello, &folders),
@@ -2290,6 +2339,27 @@ pub(crate) async fn serve(
     .await;
 }
 
+fn session_key(session: &str, remote: bool) -> std::borrow::Cow<'_, str> {
+    if !remote && (session.starts_with(REMOTE_SESSION) || session.starts_with("local:")) {
+        format!("local:{session}").into()
+    } else {
+        session.into()
+    }
+}
+
+fn is_remote_agent(registry: &delegation::Registry, agent: &delegation::Agent) -> bool {
+    registry
+        .access(agent)
+        .and_then(|s| s["remoteProject"].as_bool())
+        .unwrap_or_else(|| {
+            // Records saved before the origin marker only had a session name.
+            agent
+                .root
+                .strip_prefix(delegation::EXTERNAL_PREFIX)
+                .is_some_and(|name| name.starts_with(REMOTE_SESSION))
+        })
+}
+
 /// Leave the work that agents of chats over the network have not finished, for
 /// when no daemon runs that could be asked. `facades` are the sockets beside
 /// which agents are recorded. Returns how many there were.
@@ -2301,9 +2371,8 @@ pub fn abandon_remote(facades: &[PathBuf]) -> Result<usize> {
             continue;
         }
         let registry = delegation::Registry::open(directory)?;
-        let remote = format!("{}{REMOTE_SESSION}", delegation::EXTERNAL_PREFIX);
         for agent in registry.agents.values() {
-            if agent.running() && agent.root.starts_with(&remote) {
+            if agent.running() && is_remote_agent(&registry, agent) {
                 let mut agent = agent.clone();
                 agent.status = "interrupted".into();
                 agent.note_finished();
@@ -2453,6 +2522,7 @@ mod tests {
 
     fn hello(sandbox: Sandbox, approvals: Approvals) -> Hello {
         Hello {
+            remote: false,
             cwd: "/w".into(),
             session: None,
             sandbox,

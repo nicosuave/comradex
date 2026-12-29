@@ -49,11 +49,11 @@ fn acp_command(executable: &Path, cwd: &Path, settings: &Value) -> Result<Comman
         return Ok(Command::new(executable));
     };
     let checkout: RemoteCheckout = serde_json::from_value(value.clone())?;
-    if cwd != checkout.path
-        || cwd.canonicalize()? != checkout.path
+    if !cwd.starts_with(&checkout.path)
+        || cwd.canonicalize()? != cwd
         || checkout.root.canonicalize()? != checkout.root
         || checkout.git.canonicalize()? != checkout.git
-        || !cwd.join(".git").is_file()
+        || !checkout.path.join(".git").is_file()
     {
         bail!("The assigned remote checkout is unavailable");
     }
@@ -71,7 +71,7 @@ fn acp_command(executable: &Path, cwd: &Path, settings: &Value) -> Result<Comman
                     .parent()
                     .context("Missing worktree directory")?,
             ),
-            ("TASK", checkout.path.as_path()),
+            ("TASK", cwd),
             ("GIT", checkout.git.as_path()),
         ] {
             command.arg("-D").arg(format!("{key}={}", path.display()));

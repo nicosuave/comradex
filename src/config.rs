@@ -402,10 +402,10 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if let Some(root) = &self.proxy.worktree_root
-            && (!root.is_absolute() || root.parent().is_none())
-        {
-            bail!("proxy.worktree_root must be an absolute directory below the filesystem root");
+        #[cfg(unix)]
+        if let Some(root) = &self.proxy.worktree_root {
+            claude_codex_server::worktree::validate_worktree_root(root)
+                .context("Invalid proxy.worktree_root")?;
         }
         #[cfg(unix)]
         if let Some(remote) = &self.proxy.remote_agents {

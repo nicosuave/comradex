@@ -517,9 +517,9 @@ impl Server {
             let mut only_code = true;
             for (name, folder) in &self.config.projects {
                 match remote_layout(folder) {
-                    RemoteLayout::Collection => collections.push(name.as_str()),
-                    RemoteLayout::Plain => only_code = false,
-                    RemoteLayout::Repository => {}
+                    Ok(RemoteLayout::Collection) => collections.push(name.as_str()),
+                    Ok(RemoteLayout::Plain) | Err(_) => only_code = false,
+                    Ok(RemoteLayout::Repository) => {}
                 }
             }
             if only_code {
@@ -551,6 +551,7 @@ impl Server {
 /// that they share the agents and keep them after signing in again.
 fn hello(config: &RemoteAgentsConfig, project: &str, folder: &Path) -> Hello {
     Hello {
+        remote: true,
         cwd: folder.to_owned(),
         session: Some(format!("{REMOTE_SESSION}{project}")),
         sandbox: config.max_sandbox,

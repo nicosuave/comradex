@@ -1,7 +1,7 @@
 //! MCP Events for the local stdio relay. Subscriptions belong to the client.
 //! A cursor identifies a position in the recorded completions of its session,
 //! never a session to open. Agent reports remain behind the usual tools.
-use super::{Answer, Client, INVALID_PARAMS, REMOTE_SESSION, UNAVAILABLE, now_rfc3339};
+use super::{Answer, Client, INVALID_PARAMS, UNAVAILABLE, now_rfc3339};
 use crate::{delegation, install};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -201,7 +201,7 @@ struct Request {
 
 impl Client {
     pub(super) fn offers_events(&self) -> bool {
-        !self.hello.blocking && self.hello.can_ask && !self.session.starts_with(REMOTE_SESSION)
+        !self.hello.blocking && self.hello.can_ask && !self.hello.remote
     }
 
     pub(super) async fn event_request(
@@ -229,7 +229,11 @@ impl Client {
             return Err((INVALID_PARAMS, "agent.finished takes no arguments".into()));
         }
         // The stdio relay, not a request parameter, selects the Claude session.
-        let session = format!("{}{}", delegation::EXTERNAL_PREFIX, self.session);
+        let session = format!(
+            "{}{}",
+            delegation::EXTERNAL_PREFIX,
+            super::session_key(&self.session, self.hello.remote)
+        );
         let feed = self
             .hosts
             .agents
