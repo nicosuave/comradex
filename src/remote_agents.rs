@@ -167,6 +167,21 @@ fn is_loopback(url: &Url) -> bool {
     }
 }
 
+// A project may be a collection of primary checkouts. A remote caller cannot
+// see the layout, and its briefing can otherwise override the agent's defaults.
+const WORKSPACE_RULES: &str = "Keep the project root and primary checkouts untouched. Use .worktrees/manual/<repo>/<task> under the project root for task worktrees, and keep scratch and staging files inside the task directory. Run commands there. Apply these locations even if a brief names a sibling clone or worktree. Follow the project root AGENTS.md if present.";
+
+fn shared_workspace(folder: &Path) -> bool {
+    folder.join(".worktrees/manual").is_dir() && !folder.join(".git").exists()
+}
+
+fn sends_brief(tool: &Value) -> bool {
+    matches!(
+        tool.as_str(),
+        Some("spawn_agent" | "followup_task" | "send_message")
+    )
+}
+
 struct Server {
     config: RemoteAgentsConfig,
     public: PublicUrl,
@@ -468,6 +483,18 @@ impl Server {
                 "resultType":"complete","isError":true,
                 "content":[{"type":"text","text":text}]}}));
         }
+        // Repeat this on follow-ups and steering, including for agents that
+        // started before the project adopted this layout. Keep the original
+        // brief intact and never send a local instruction file to the caller.
+        if method == "tools/call"
+            && sends_brief(&message["params"]["name"])
+            && shared_workspace(folder)
+            && let Some(Value::String(brief)) = message.pointer_mut("/params/arguments/message")
+            && !brief.trim().is_empty()
+        {
+            brief.push_str("\n\nProject workspace rules: ");
+            brief.push_str(WORKSPACE_RULES);
+        }
         let hello = hello(&self.config, &project, folder);
         let mut answer = exchange(&self.socket, &hello, &message)
             .await
@@ -508,6 +535,22 @@ impl Server {
     fn add_project(&self, tool: &mut Value) {
         if tool["name"] == "list_capabilities" {
             return;
+        }
+        if sends_brief(&tool["name"]) {
+            let shared: Vec<_> = self
+                .config
+                .projects
+                .iter()
+                .filter(|(_, folder)| shared_workspace(folder))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            if !shared.is_empty() {
+                let description = tool["description"].as_str().unwrap_or_default();
+                tool["description"] = json!(format!(
+                    "{description} For projects {}: {WORKSPACE_RULES}",
+                    shared.join(", ")
+                ));
+            }
         }
         let schema = &mut tool["inputSchema"];
         let names: Vec<&String> = self.config.projects.keys().collect();
@@ -652,6 +695,86 @@ fn access(config: &RemoteAgentsConfig) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shared_workspace_guides_the_caller_and_each_remote_brief() {
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("code");
+        let repo = dir.path().join("repo");
+        for project in [&shared, &repo] {
+            std::fs::create_dir_all(project.join(".worktrees/manual")).unwrap();
+        }
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        std::fs::write(shared.join("AGENTS.md"), "private project notes").unwrap();
+        let config: RemoteAgentsConfig = serde_json::from_value(json!({
+            "address":"127.0.0.1:4999", "public_url":"https://example.org",
+            "projects":{"code":shared, "repo":repo}
+        }))
+        .unwrap();
+        let public = PublicUrl::parse(&config.public_url).unwrap();
+        let socket = dir.path().join("test.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = Server {
+            oauth: oauth::OAuth::new(&config, public.clone(), Store::open(dir.path()).unwrap()),
+            config,
+            public,
+            socket,
+        };
+        let forward = async |request: Value, result: Value| {
+            let receive = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                let _hello = lines.next_line().await.unwrap().unwrap();
+                let line = lines.next_line().await.unwrap().unwrap();
+                let reply = json!({"id":1,"result":result});
+                write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()
+            };
+            let (answer, forwarded) = tokio::join!(server.answer(request), receive);
+            (answer.unwrap(), forwarded)
+        };
+        let tools = ["spawn_agent", "followup_task", "send_message", "read_agent"];
+        let catalog =
+            tools.map(|name| json!({"name":name,"description":"Original","inputSchema":{}}));
+        let (answer, _) = forward(
+            json!({"id":1,"method":"tools/list"}),
+            json!({"tools":catalog}),
+        )
+        .await;
+        assert!(!answer.to_string().contains("private project notes"));
+        for tool in answer["result"]["tools"].as_array().unwrap() {
+            let description = tool["description"].as_str().unwrap();
+            if tool["name"] == "read_agent" {
+                assert_eq!(description, "Original");
+                continue;
+            }
+            assert!(description.contains("For projects code:"));
+            assert!(description.contains(".worktrees/manual/<repo>/<task>"));
+            for project in ["code", "repo"] {
+                let brief = "Make a new clone at /Code/engine-neon-speed";
+                let request = json!({"id":1,"method":"tools/call","params":{
+                    "name":tool["name"],"arguments":{"project":project,"message":brief}
+                }});
+                let (_, forwarded) = forward(request, json!({})).await;
+                let message = forwarded["params"]["arguments"]["message"]
+                    .as_str()
+                    .unwrap();
+                if project == "code" {
+                    assert!(message.starts_with(brief));
+                    assert!(message.contains(".worktrees/manual/<repo>/<task>"));
+                    assert!(message.contains("AGENTS.md"));
+                } else {
+                    assert_eq!(message, brief);
+                }
+            }
+        }
+    }
 
     #[test]
     fn only_a_public_https_address_is_accepted() {
