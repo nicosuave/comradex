@@ -116,7 +116,7 @@ notification to collect the reports.
   (bypassing queued turns and global catalog blocks), stops running descendants,
   and drops queued wakes for that parent.
 
-Comradex allows up to 10 starting or running agents per task tree and per
+Comradex allows up to 25 starting or running agents per task tree and per
 harness across the service by default. Set `max_running_agents` under `[proxy]`
 to change both limits. New tasks and follow-ups use the same slots.
 `list_capabilities` reports how many launches fit within both limits.

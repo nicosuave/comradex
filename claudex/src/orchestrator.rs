@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 
 use crate::delegation::{Agent, ParentWake};
 
-pub const MAX_RUNNING_DEFAULT: usize = 10;
+pub const MAX_RUNNING_DEFAULT: usize = 25;
 const WAKE_RETRY_DELAY: Duration = Duration::from_secs(2);
 const WAKE_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_WAKE_ATTEMPTS: u8 = 3;

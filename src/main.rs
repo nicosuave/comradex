@@ -2628,8 +2628,8 @@ mod tests {
         let default_config = fs::read_to_string(&path).unwrap();
         let shared = SharedOrchestration::new();
         for (setting, active, limit) in [
-            ("", 0, 10),
-            ("", 6, 10),
+            ("", 0, 25),
+            ("", 6, 25),
             ("max_running_agents = 24", 30, 24),
             ("max_running_agents = 2", 6, 2),
         ] {
@@ -2650,10 +2650,16 @@ mod tests {
             )]);
             let pressure = build_pool_pressure(&config, &states);
             assert_eq!(pressure.codex.inflight_requests, active);
-            let (available, status) = shared.pacing_status(PacingHarness::Codex, "root", &pressure);
-            assert!(available);
-            assert_eq!(status["remaining"], limit);
-            assert_eq!(status["effective_limit"], limit);
+            for harness in [
+                PacingHarness::Codex,
+                PacingHarness::Claude,
+                PacingHarness::Acp,
+            ] {
+                let (available, status) = shared.pacing_status(harness, "root", &pressure);
+                assert!(available);
+                assert_eq!(status["remaining"], limit);
+                assert_eq!(status["effective_limit"], limit);
+            }
         }
         fs::write(
             &path,
