@@ -783,6 +783,7 @@ async fn agents_mcp(
     // Elsewhere it cancels the task, so those questions are declined instead.
     let can_ask = present("CLAUDE_CODE_ENTRYPOINT").is_none_or(|entrypoint| entrypoint == "cli");
     let hello = agent_host::Hello {
+        remote: false,
         cwd: present("CLAUDE_PROJECT_DIR")
             .map_or_else(std::env::current_dir, |path| Ok(path.into()))?,
         session: present("CLAUDE_CODE_SESSION_ID"),
@@ -963,6 +964,7 @@ async fn serve(path: &Path) -> Result<()> {
     if let Some(desktop) = desktop_config.clone() {
         desktop_tasks.spawn(desktop_service::serve(
             desktop,
+            proxy.worktree_root,
             Some(pool_pressure_rx),
             remote_sessions,
             shutdown.child_token(),

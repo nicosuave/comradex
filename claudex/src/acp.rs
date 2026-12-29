@@ -35,6 +35,64 @@ use crate::backend::{
     SessionOptions, kill_group,
 };
 
+/// Persist the assigned paths across ACP resumes. Full-access ACP providers
+/// otherwise run absolute paths from a remote brief even outside their cwd.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteCheckout {
+    pub root: PathBuf,
+    pub path: PathBuf,
+    pub git: PathBuf,
+}
+
+fn acp_command(executable: &Path, cwd: &Path, settings: &Value) -> Result<Command> {
+    let Some(value) = settings.get("remoteCheckout") else {
+        return Ok(Command::new(executable));
+    };
+    let checkout: RemoteCheckout = serde_json::from_value(value.clone())?;
+    if !cwd.starts_with(&checkout.path)
+        || cwd.canonicalize()? != cwd
+        || checkout.root.canonicalize()? != checkout.root
+        || checkout.git.canonicalize()? != checkout.git
+        || !checkout.path.join(".git").is_file()
+    {
+        bail!("The assigned remote checkout is unavailable");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Constrain this provider process and its local subprocesses only.
+        // Git needs its common directory for the linked index and objects.
+        let mut command = Command::new("/usr/bin/sandbox-exec");
+        for (key, path) in [
+            ("ROOT", checkout.root.as_path()),
+            (
+                "WORKTREES",
+                checkout
+                    .path
+                    .parent()
+                    .context("Missing worktree directory")?,
+            ),
+            ("TASK", cwd),
+            ("GIT", checkout.git.as_path()),
+        ] {
+            command.arg("-D").arg(format!("{key}={}", path.display()));
+        }
+        command
+            .arg("-p")
+            .arg(
+                r#"(version 1)
+            (allow default)
+            (deny file-write* (subpath (param "ROOT")) (subpath (param "WORKTREES")))
+            (allow file-write* (subpath (param "TASK")) (subpath (param "GIT")))"#,
+            )
+            .arg(executable);
+        Ok(command)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(Command::new(executable))
+    }
+}
+
 /// An ACP agent this process (or an installation) serves instead of Claude.
 #[derive(Clone, Debug)]
 pub struct AcpAgent {
@@ -306,7 +364,7 @@ impl AcpBackend {
         if options.resume_at.is_some() && options.fork_from.is_none() {
             bail!("ACP agents cannot rewind a session to an earlier message");
         }
-        let mut command = Command::new(&config.executable);
+        let mut command = acp_command(&config.executable, &options.cwd, &options.native_settings)?;
         for key in FACADE_ENVIRONMENT {
             command.env_remove(key);
         }

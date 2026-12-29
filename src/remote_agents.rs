@@ -509,7 +509,34 @@ impl Server {
         if tool["name"] == "list_capabilities" {
             return;
         }
+        let spawn = tool["name"] == "spawn_agent";
         let schema = &mut tool["inputSchema"];
+        if spawn {
+            use claude_codex_server::worktree::{RemoteLayout, remote_layout};
+            let mut collections = Vec::new();
+            let mut only_code = true;
+            for (name, folder) in &self.config.projects {
+                match remote_layout(folder) {
+                    Ok(RemoteLayout::Collection) => collections.push(name.as_str()),
+                    Ok(RemoteLayout::Plain) | Err(_) => only_code = false,
+                    Ok(RemoteLayout::Repository) => {}
+                }
+            }
+            if only_code {
+                schema["properties"]["isolation"] = json!({"type":"string","enum":["worktree"],
+                    "description":"Each agent runs in a separate Git worktree."});
+            }
+            if !collections.is_empty() {
+                schema["properties"]["repository"] = json!({"type":"string","minLength":1,
+                    "description":format!("Required for {}. Name one repository directly under the project. The server creates a separate worktree for this agent.", collections.join(", "))});
+                if collections.len() == self.config.projects.len() {
+                    schema["required"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!("repository"));
+                }
+            }
+        }
         let names: Vec<&String> = self.config.projects.keys().collect();
         schema["properties"]["project"] = json!({"type":"string","enum":names,
             "description":"The project folder the agent works in. Each project has its own agents."});
@@ -524,6 +551,7 @@ impl Server {
 /// that they share the agents and keep them after signing in again.
 fn hello(config: &RemoteAgentsConfig, project: &str, folder: &Path) -> Hello {
     Hello {
+        remote: true,
         cwd: folder.to_owned(),
         session: Some(format!("{REMOTE_SESSION}{project}")),
         sandbox: config.max_sandbox,

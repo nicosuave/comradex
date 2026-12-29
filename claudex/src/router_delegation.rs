@@ -533,7 +533,7 @@ impl Router {
 
     /// An outside session has no native turn, so it counts as always active and
     /// is never woken here. Its host collects results through the same calls.
-    pub(super) fn external_agent_call(&mut self, call: ExternalCall) {
+    pub(super) fn external_agent_call(&mut self, mut call: ExternalCall) {
         self.refresh_local_provider_routing();
         self.sync_shared_agents();
         let mut arguments = call.arguments;
@@ -554,6 +554,18 @@ impl Router {
                 .ok()
                 .and_then(|_| registry.turn_state(id, mark));
             self.agent_reply(reply, Ok(json!(state)));
+            return;
+        }
+        if call.snapshot["remoteProject"] == true
+            && matches!(
+                call.name.as_str(),
+                "send_message" | "followup_task" | delegation::CARRY_ON
+            )
+            && !(call.name == delegation::CARRY_ON && arguments.get("give_up").is_some())
+            && let Err(error) =
+                self.prepare_remote_resume(&call.parent, &arguments, &mut call.snapshot)
+        {
+            self.agent_reply(reply, Err(error.to_string()));
             return;
         }
         if call.name == delegation::CARRY_ON {
@@ -604,6 +616,68 @@ impl Router {
             reply,
             Some(call.snapshot),
         );
+    }
+
+    /// A nested agent can share its parent's checkout without owning the
+    /// right to remove it. Follow native as well as delegated parent links.
+    fn assigned_worktree(&self, thread: &str) -> Option<&WorktreeRecord> {
+        let mut current = thread;
+        for _ in 0..=2 * delegation::MAX_DEPTH {
+            if let Some(agent) = self.agents.registry.agents.get(current) {
+                if let Some(wt) = &agent.worktree {
+                    return Some(wt);
+                }
+                current = &agent.parent;
+            } else {
+                current = self.agents.native_parents.get(current)?;
+            }
+        }
+        None
+    }
+
+    fn prepare_remote_resume(
+        &self,
+        parent: &str,
+        args: &Value,
+        snapshot: &mut Value,
+    ) -> anyhow::Result<()> {
+        let project = Path::new(snapshot["cwd"].as_str().context("Missing remote project")?)
+            .canonicalize()?;
+        let target = args["agent_id"].as_str().context("Missing agent ID")?;
+        let registry = &self.agents.registry;
+        let agent = registry
+            .target(parent, target)
+            .ok()
+            .or_else(|| registry.named(parent, target))
+            .context("Unknown agent in this project")?;
+        let access = registry
+            .access(agent)
+            .context("Missing original project settings")?;
+        if access["remoteRoot"].is_null() {
+            if access["cwd"] == json!(project)
+                && crate::worktree::remote_layout(&project)? == crate::worktree::RemoteLayout::Plain
+            {
+                return Ok(());
+            }
+            anyhow::bail!(
+                "This agent predates isolation or its project changed. Start a new agent"
+            );
+        }
+        if access["remoteRoot"] != json!(project) {
+            anyhow::bail!("This agent belongs to a different project directory");
+        }
+        let saved = self
+            .assigned_worktree(&agent.id)
+            .context("Missing assigned worktree")?;
+        saved
+            .verify()
+            .context("The assigned worktree is no longer available")?;
+        snapshot["remoteRoot"] = json!(project);
+        snapshot["cwd"] = json!(saved.cwd());
+        if snapshot["sandbox"]["type"] == "workspaceWrite" {
+            snapshot["sandbox"]["writableRoots"] = json!([saved.cwd()]);
+        }
+        Ok(())
     }
 
     /// Whether this router serves the agent to an outside session, and so keeps
@@ -782,10 +856,14 @@ impl Router {
     /// The limit on what `thread` may give the agents it starts. `thread` may
     /// also be a harness's own subagent.
     fn agent_limit(&self, thread: &str) -> Option<&Value> {
+        self.delegated_parent(thread)?.limit.as_ref()
+    }
+
+    fn delegated_parent(&self, thread: &str) -> Option<&Agent> {
         let mut current = thread;
         for _ in 0..=2 * delegation::MAX_DEPTH {
             if let Some(agent) = self.agents.registry.agents.get(current) {
-                return agent.limit.as_ref();
+                return Some(agent);
             }
             current = self.agents.native_parents.get(current)?;
         }
@@ -2149,7 +2227,13 @@ impl Router {
                         );
                         return;
                     };
-                    let base_dir = self.agents.registry.worktrees_dir();
+                    let remote = spawn.snapshot["remoteRoot"].as_str().map(PathBuf::from);
+                    let base_dir = self
+                        .agents
+                        .shared
+                        .worktree_root
+                        .clone()
+                        .unwrap_or_else(|| self.agents.registry.worktrees_dir());
                     let slug = spawn.agent_name.clone();
                     let call_id = call.clone();
                     if let Some(pending) = self.agents.pending.get_mut(&call)
@@ -2158,22 +2242,17 @@ impl Router {
                         spawn_phase.pending_worktree = Some(spawn);
                     }
                     tokio::spawn(async move {
-                        let result =
-                            crate::worktree::create_worktree_async(parent_cwd, base_dir, slug)
-                                .await
-                                .map_err(|e| format!("{e:#}"));
-                        if events
+                        let result = crate::worktree::create_worktree_async(
+                            parent_cwd, base_dir, slug, remote,
+                        )
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                        let _ = events
                             .send(Input::WorktreeCreated {
                                 call: call_id,
-                                result: result.clone(),
+                                result,
                             })
-                            .await
-                            .is_err()
-                            && let Ok(record) = result
-                        {
-                            let _ = crate::worktree::force_remove_abandoned_worktree_async(record)
-                                .await;
-                        }
+                            .await;
                     });
                 } else {
                     self.launch_child_thread(call, spawn);
@@ -2476,11 +2555,15 @@ impl Router {
                     self.finish_agent_call(&call, settled);
                     return;
                 }
+                let mut refreshed_limit = None;
                 let parent_snapshot = self.caller_snapshot(&call).map(|snapshot| {
                     let agents = &self.agents;
                     let harness = agents.registry.agents.get(&child).map(|a| a.harness);
                     let limit = self.agent_limit(&agents.pending[&call].parent);
-                    delegation::access_for(snapshot, limit, harness.unwrap_or(Harness::Codex)).0
+                    let (parent, ceiling) =
+                        delegation::access_for(snapshot, limit, harness.unwrap_or(Harness::Codex));
+                    refreshed_limit = ceiling;
+                    parent
                 });
                 let worktree_cwd = self
                     .agents
@@ -2538,6 +2621,7 @@ impl Router {
                 }
                 agent.unsent = Some(message);
                 if pending.snapshot.is_some() {
+                    agent.limit = refreshed_limit;
                     agent.access.clone_from(&pending.snapshot);
                 }
                 agent.owner_pid = self.owner_pid;
@@ -2717,36 +2801,27 @@ impl Router {
     pub(super) fn agent_worktree_created(
         &mut self,
         call: String,
-        result: Result<WorktreeRecord, String>,
+        result: Result<AbandonedWorktreeGuard, String>,
     ) {
-        let guard = result
-            .as_ref()
-            .ok()
-            .cloned()
-            .map(AbandonedWorktreeGuard::new);
         let Some(pending) = self.agents.pending.get_mut(&call) else {
-            // `guard` drops here and automatically removes the orphaned worktree.
-            drop(guard);
             return;
         };
         let CallPhase::Spawn(spawn_phase) = &mut pending.phase else {
-            drop(guard);
             return;
         };
         let Some(spawn) = spawn_phase.pending_worktree.take() else {
-            drop(guard);
             return;
         };
         match result {
-            Ok(_) => {
-                spawn_phase.worktree_guard = guard;
+            Ok(guard) => {
+                spawn_phase.worktree_guard = Some(guard);
                 self.launch_child_thread(call, spawn);
             }
             Err(error) => self.finish_agent_call(&call, Err(error)),
         }
     }
 
-    fn launch_child_thread(&mut self, call: String, spawn: PendingWorktreeSpawn) {
+    fn launch_child_thread(&mut self, call: String, mut spawn: PendingWorktreeSpawn) {
         let Some(pending) = self.agents.pending.get(&call) else {
             return;
         };
@@ -2782,6 +2857,34 @@ impl Router {
         }
         if let Some(acp) = self.acp_backend(spawn.target) {
             params["modelProvider"] = json!(acp.agent.provider_id);
+            let inherited = self
+                .delegated_parent(&pending.parent)
+                .and_then(|parent| self.agents.registry.access(parent));
+            let root = spawn.snapshot["remoteRoot"]
+                .as_str()
+                .or_else(|| inherited.and_then(|access| access["remoteRoot"].as_str()));
+            if let Some(root) = root {
+                let Some(wt) = worktree
+                    .as_ref()
+                    .or_else(|| self.assigned_worktree(&pending.parent))
+                else {
+                    self.finish_agent_call(&call, Err("Missing inherited remote worktree".into()));
+                    return;
+                };
+                let project = Path::new(root);
+                let boundary = if project.starts_with(&wt.repo_root) {
+                    &wt.repo_root
+                } else {
+                    project
+                };
+                params["remoteCheckout"] =
+                    json!({"root":boundary,"path":wt.path,"git":wt.git_common_dir});
+                if let Some(limit) = &mut spawn.limit
+                    && limit["type"] == "workspaceWrite"
+                {
+                    limit["writableRoots"] = json!([wt.cwd()]);
+                }
+            }
         }
         let expected = match delegation::expected_child_permissions(&spawn.snapshot, &spawn_options)
         {

@@ -2,6 +2,7 @@
 //! and the stdio command that Claude Code and Antigravity launch.
 use super::*;
 
+const EVENTS: &str = "io.modelcontextprotocol/events";
 const TASKS: &str = "io.modelcontextprotocol/tasks";
 
 struct Daemon {
@@ -690,12 +691,11 @@ async fn a_message_that_crosses_with_the_result_starts_no_second_task() {
 
 #[tokio::test]
 async fn mcp_events_resume_at_the_last_delivered_completion() {
-    const EVENTS: &str = "io.modelcontextprotocol/events";
     const SUBSCRIPTION: &str = "io.modelcontextprotocol/subscriptionId";
     let mut daemon = Daemon::start().await;
-    // A task and a subscription can use separate stdio connections to one session.
-    let mut worker = daemon.session("session-a", "cli", &[]);
-    let mut listener = daemon.session("session-a", "cli", &[]);
+    // A local session keeps stdio events even when its name resembles a project ID.
+    let mut worker = daemon.session("remote-project", "cli", &[]);
+    let mut listener = daemon.session("remote-project", "cli", &[]);
     listener.meta["io.modelcontextprotocol/clientCapabilities"]["extensions"] = json!({EVENTS:{}});
     let found = listener.request("server/discover", json!({})).await;
     let extensions = &found["result"]["capabilities"]["extensions"];
@@ -704,14 +704,6 @@ async fn mcp_events_resume_at_the_last_delivered_completion() {
     let event = &catalog["result"]["events"][0];
     assert_eq!(event["name"], "agent.finished");
     assert_eq!(event["delivery"], json!(["push", "poll"]));
-    // A network project cannot opt in to stdio notifications.
-    let mut remote = daemon.session("remote-project", "cli", &[]);
-    let discovery = remote.request("server/discover", json!({})).await;
-    assert!(discovery["result"]["capabilities"]["extensions"][EVENTS].is_null());
-    assert_eq!(
-        remote.request("events/list", json!({})).await["error"]["code"],
-        -32601
-    );
     let invalid = listener
         .request(
             "events/stream",
@@ -1456,6 +1448,34 @@ impl Remote {
         self.request("tools/call", params).await
     }
 
+    async fn finish_delegation(&self, start: &Value) -> Value {
+        let id = start["result"]["taskId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{start}"));
+        let end = tokio::time::Instant::now() + DEADLINE;
+        loop {
+            let view = &self.request("tasks/get", json!({"taskId":id})).await["result"];
+            if view["status"] == "completed" {
+                return view.clone();
+            }
+            assert!(
+                tokio::time::Instant::now() < end && view["status"] != "failed",
+                "{view}"
+            );
+            if let Some(requests) = view["inputRequests"].as_object() {
+                for question in requests.keys() {
+                    self.request(
+                        "tasks/update",
+                        json!({"taskId":id,"inputResponses":{question:{
+                        "action":"accept","content":{"decision":"Allow once"}}}}),
+                    )
+                    .await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     async fn until(&self, task: &str, status: &str) -> Value {
         let deadline = tokio::time::Instant::now() + DEADLINE;
         loop {
@@ -1481,12 +1501,25 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
     let mut daemon = Daemon::start_with(|path| {
         let other = path.join("other");
         std::fs::create_dir(&other).unwrap();
+        let pkg = path.join("standalone");
+        std::fs::create_dir(&pkg).unwrap();
+        init_git_repo(&pkg);
+        std::fs::create_dir(path.join("empty")).unwrap();
+        let mut acp = Facade::fake_acp(path, "agy");
+        acp.model = "fake-a".into();
+        acp.include_models.clear();
+        std::fs::write(
+            claude_codex_server::local_acp::LocalAcp::config_path(path),
+            serde_json::to_vec(&acp).unwrap(),
+        )
+        .unwrap();
         format!(
             "[proxy.remote_agents]\naddress = \"{address}\"\npublic_url = \"{url}\"\n\
              acp_full_access = true\n\
-             [proxy.remote_agents.projects]\nmain = {}\nother = {}\n",
+             [proxy.remote_agents.projects]\nmain = {}\nother = {}\npkg = {}\n",
             json!(path.join("project")),
-            json!(other)
+            json!(other),
+            json!(pkg)
         )
     })
     .await;
@@ -1522,9 +1555,18 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
     };
     let key = new_key(&command("--new-key").await);
     let mut cloud = Remote::connect(&url, &key).await;
+    cloud.meta["antigravity.google/conversation_id"] = json!("same-chat-across-projects");
 
     let found = cloud.request("server/discover", json!({})).await;
-    assert!(found["result"]["capabilities"]["extensions"][TASKS].is_object());
+    let extensions = &found["result"]["capabilities"]["extensions"];
+    assert!(extensions[TASKS].is_object());
+    assert!(extensions[EVENTS].is_null());
+    let events = cloud.post("events/list", json!({})).await;
+    assert_eq!(events.status(), 404);
+    assert_eq!(
+        events.json::<Value>().await.unwrap()["error"]["code"],
+        -32601
+    );
     let listed = cloud.request("tools/list", json!({})).await;
     let tools = listed["result"]["tools"].as_array().unwrap();
     assert!(!tools.iter().any(|tool| tool["name"] == "wait_agent"));
@@ -1532,7 +1574,7 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
     let schema = &spawn_tool.unwrap()["inputSchema"];
     assert_eq!(
         schema["properties"]["project"]["enum"],
-        json!(["main", "other"])
+        json!(["main", "other", "pkg"])
     );
     let found = cloud.call("list_capabilities", json!({})).await;
     let ceiling = &result(&found["result"])["caller_ceiling"];
@@ -1599,7 +1641,7 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
         .await;
     assert_eq!(foreign["error"]["code"], -32602, "{foreign}");
     assert!(foreign.get("result").is_none(), "{foreign}");
-    let mut local = daemon.session("session-a", "cli", &[]);
+    let mut local = daemon.session("remote-main", "cli", &[]);
     let listed = result(&local.call("list_agents", json!({})).await);
     assert_eq!(listed["agents"], json!([]));
     let mut wide = within(spawn("wide", "hello"), "main");
@@ -1641,6 +1683,130 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
     cloud.until(&hanging, "cancelled").await;
     std::fs::rename(&moved, &folder).unwrap();
 
+    // A directory containing checkouts must never be an agent's cwd, even
+    // for a caller with an old tool list or a pre-isolation agent.
+    let collection = daemon.root.path().join("other").canonicalize().unwrap();
+    let engine = collection.join("engine");
+    std::fs::create_dir(&engine).unwrap();
+    init_git_repo(&engine);
+    let upstream = daemon.root.path().join("upstream");
+    std::fs::create_dir(&upstream).unwrap();
+    init_git_repo(&upstream);
+    std::fs::write(upstream.join("trunk-only"), "new").unwrap();
+    for (dir, args) in [
+        (&upstream, vec!["add", "trunk-only"]),
+        (&upstream, vec!["commit", "-m", "advance trunk"]),
+        (
+            &engine,
+            vec!["remote", "add", "origin", upstream.to_str().unwrap()],
+        ),
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::os::unix::fs::symlink(&engine, collection.join("alias")).unwrap();
+    let listed = cloud.request("tools/list", json!({})).await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let schema = &tools.iter().find(|t| t["name"] == "spawn_agent").unwrap()["inputSchema"];
+    assert_eq!(schema["properties"]["repository"]["type"], "string");
+    let first = within(spawn("isolated", "hello"), "other");
+    for bad in [
+        json!({}),
+        json!({"repository":"../engine"}),
+        json!({"repository":"alias"}),
+        json!({"repository":"engine","isolation":"inherit"}),
+    ] {
+        let mut args = first.clone();
+        args.as_object_mut()
+            .unwrap()
+            .extend(bad.as_object().unwrap().clone());
+        let denied = cloud.call("spawn_agent", args).await;
+        assert_eq!(denied["result"]["isError"], true, "{denied}");
+    }
+    let old = cloud
+        .call(
+            "followup_task",
+            json!({"project":"other","agent_id":"late","message":"hello"}),
+        )
+        .await;
+    assert_eq!(old["result"]["isError"], true, "{old}");
+    let mut args = first;
+    args["repository"] = json!("engine");
+    let start = cloud.call("spawn_agent", args).await;
+    let id = start["result"]["taskId"].as_str().expect("isolated task");
+    cloud.until(id, "completed").await;
+    let record = daemon.record(id);
+    let checkout = Path::new(record["worktree"]["path"].as_str().unwrap());
+    let registry = daemon
+        .record_path(id)
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let managed = registry.join("worktrees");
+    assert_eq!(checkout.parent(), Some(managed.as_path()));
+    assert!(!checkout.starts_with(&collection));
+    assert_eq!(record["sandbox"]["writableRoots"], json!([checkout]));
+    assert!(checkout.join("trunk-only").is_file());
+    assert!(!engine.join("trunk-only").exists());
+    let start = cloud
+        .call(
+            "spawn_agent",
+            json!({"name":"neon","project":"other","repository":"engine",
+        "harness":"acp","model":"fake-a","message":"check-remote-checkout"}),
+        )
+        .await;
+    let id = start["result"]["taskId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{start}"));
+    let done = cloud.until(id, "completed").await;
+    let agents = result(&cloud.call("list_agents", json!({"project":"other"})).await["result"]);
+    let record = agents["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "neon")
+        .unwrap();
+    let neon = Path::new(
+        record["worktree_path"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{record}")),
+    );
+    assert_ne!(checkout, neon);
+    assert_eq!(neon.parent(), Some(managed.as_path()));
+    assert_eq!(std::fs::read_dir(&collection).unwrap().count(), 2);
+    assert!(
+        text(&done["result"]).contains(neon.to_str().unwrap()),
+        "{done}"
+    );
+    assert!(neon.join("agent-output").is_file());
+    let again = json!({"project":"other","agent_id":"neon","message":"check-remote-checkout"});
+    let next = cloud.call("followup_task", again.clone()).await;
+    let done = cloud
+        .until(
+            next["result"]["taskId"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{next}")),
+            "completed",
+        )
+        .await;
+    assert!(
+        text(&done["result"]).contains(neon.to_str().unwrap()),
+        "{done}"
+    );
+    assert!(!collection.join("stray").exists());
+    assert!(!collection.join("engine-neon").exists());
+    assert_eq!(
+        std::fs::read_to_string(engine.join("README.md")).unwrap(),
+        "repo\n"
+    );
+
     // What the protocol and a browser may not do.
     let declared = cloud.meta.clone();
     cloud.meta["io.modelcontextprotocol/clientCapabilities"] = json!({});
@@ -1662,6 +1828,111 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
     let rebound = rebound.header("Host", "evil.example").send().await;
     assert_eq!(rebound.unwrap().status(), 400);
 
+    let standalone = cloud
+        .call("spawn_agent", within(spawn("standalone", "hello"), "pkg"))
+        .await;
+    cloud.finish_delegation(&standalone).await;
+    // An ACP lead passes the same checkout to both types of child.
+    let children = |name: &str| {
+        format!(
+            "delegate:{}",
+            json!([
+                {"tool":"spawn_agent","arguments":{"name":name,"harness":"codex","model":"gpt-fake","message":"hello"}},
+                {"tool":"wait_agent","arguments":{"agent_id":"$agent"}},
+                {"tool":"spawn_agent","arguments":{"name":format!("{name}-acp"),"harness":"acp","model":"fake-a","message":"check-remote-checkout"}},
+                {"tool":"wait_agent","arguments":{"agent_id":"$agent"}}
+            ])
+        )
+    };
+    let delegate =
+        |name: &str| json!({"project":"other","agent_id":"neon","message":children(name)});
+    let delegated = cloud.call("followup_task", delegate("before")).await;
+    let details = cloud.finish_delegation(&delegated).await;
+    assert!(
+        text(&details["result"]).contains(neon.to_str().unwrap()),
+        "{details}"
+    );
+    let nested_record = async |name: &str| {
+        let list = result(&cloud.call("list_agents", json!({"project":"other"})).await["result"]);
+        let child = list["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap_or_else(|| panic!("{list}"));
+        format!("nested.{}.", child["agent_id"].as_str().unwrap())
+    };
+    let nested = nested_record("before").await;
+    assert_eq!(
+        daemon.record(&nested)["sandbox"]["writableRoots"],
+        json!([neon])
+    );
+
+    // Restart while a child shares its parent's checkout.
+    let script = json!([{"tool":"spawn_agent","arguments":{
+        "name":"carry-child","harness":"codex","sandbox":"read-only","model":"gpt-fake","message":"hang"}},
+        {"tool":"wait_agent","arguments":{"agent_id":"$agent"}}]);
+    let mut lead = within(
+        spawn("carry-lead", &format!("delegate-script:{script}")),
+        "other",
+    );
+    lead["repository"] = json!("engine");
+    lead["sandbox"] = json!("read-only");
+    let carry = cloud.call("spawn_agent", lead).await;
+    let lead_task = carry["result"]["taskId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{carry}"));
+    let carrying = tokio::time::timeout(DEADLINE, async {
+        loop {
+            let list =
+                result(&cloud.call("list_agents", json!({"project":"other"})).await["result"]);
+            if let Some(agent) = list["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["name"] == "carry-child" && a["status"] == "running")
+            {
+                break format!("nested.{}.", agent["agent_id"].as_str().unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Change the worktree root, remap one project, and narrow the ceiling.
+    let custom = collection.join("separate checkouts");
+    let original = std::fs::read_to_string(&config).unwrap();
+    let with_root = |root: &Path| {
+        original.replacen(
+            "[proxy]",
+            &format!("[proxy]\nworktree_root = {}", json!(root)),
+            1,
+        )
+    };
+    let invalid = daemon.root.path().join("relative.toml");
+    std::fs::write(&invalid, with_root(Path::new("relative"))).unwrap();
+    let checked = Command::new(env!("CARGO_BIN_EXE_comradex"))
+        .arg("--config")
+        .arg(&invalid)
+        .arg("check")
+        .output()
+        .await
+        .unwrap();
+    assert!(!checked.status.success());
+    assert!(String::from_utf8_lossy(&checked.stderr).contains("worktree_root"));
+    let updated = with_root(&custom)
+        .replace(
+            "[proxy.remote_agents]",
+            "[proxy.remote_agents]\nmax_sandbox = \"read-only\"",
+        )
+        .replace(
+            &json!(daemon.root.path().join("standalone")).to_string(),
+            &json!(daemon.root.path().join("empty")).to_string(),
+        );
+    std::fs::write(&config, updated).unwrap();
+    assert!(!custom.exists());
+
     // The login and the tasks outlive a restart of the service.
     daemon.restart().await;
     ready().await;
@@ -1674,6 +1945,84 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
     cloud.keep(&tokens);
     let kept = cloud.until(&hanging, "cancelled").await;
     assert_eq!(kept["taskId"], hanging);
+    cloud.until(lead_task, "completed").await;
+    let recovered = daemon.recorded(&carrying, "completed").await;
+    assert!(
+        recovered["report"]
+            .as_str()
+            .unwrap()
+            .starts_with(CARRIED_ON),
+        "{recovered}"
+    );
+    let stale = cloud
+        .call(
+            "followup_task",
+            json!({"project":"pkg","agent_id":"standalone","message":"again"}),
+        )
+        .await;
+    assert_eq!(stale["result"]["isError"], true, "{stale}");
+    let resumed = cloud.call("followup_task", again).await;
+    let done = cloud
+        .until(resumed["result"]["taskId"].as_str().unwrap(), "completed")
+        .await;
+    assert!(
+        text(&done["result"]).contains(neon.to_str().unwrap()),
+        "{done}"
+    );
+
+    assert!(
+        !custom.exists(),
+        "resuming an existing checkout must not relocate it"
+    );
+    let delegated = cloud.call("followup_task", delegate("after")).await;
+    let details = cloud.finish_delegation(&delegated).await;
+    assert!(
+        text(&details["result"]).contains(neon.to_str().unwrap()),
+        "{details}"
+    );
+    let list = result(&cloud.call("list_agents", json!({"project":"other"})).await["result"]);
+    let after = list["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "after")
+        .unwrap();
+    assert_eq!(
+        daemon.record(&format!("nested.{}.", after["agent_id"].as_str().unwrap()))["sandbox"]["type"],
+        "readOnly"
+    );
+    let spawn_custom = |name: &str| {
+        json!({"name":name,"project":"other","repository":"engine",
+        "harness":"acp","model":"fake-a","message":"check-remote-checkout"})
+    };
+    for name in ["first-custom", "second-custom"] {
+        let started = cloud.call("spawn_agent", spawn_custom(name)).await;
+        let task = started["result"]["taskId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{started}"));
+        let done = cloud.until(task, "completed").await;
+        assert_eq!(done["result"]["isError"], false, "{done}");
+        let agents = result(&cloud.call("list_agents", json!({"project":"other"})).await["result"]);
+        let agent = agents["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap();
+        let path = Path::new(agent["worktree_path"].as_str().unwrap());
+        assert_eq!(path.parent(), Some(custom.as_path()));
+        assert!(path.join("agent-output").is_file());
+        assert!(text(&done["result"]).contains(path.to_str().unwrap()));
+        if name == "first-custom" {
+            std::fs::set_permissions(&custom, std::fs::Permissions::from_mode(0o750)).unwrap();
+        }
+    }
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&custom).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+    assert_eq!(std::fs::read_dir(&custom).unwrap().count(), 2);
 
     // Revoking stops what the chats left running, but not a local session's agent.
     let started = cloud

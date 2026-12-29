@@ -102,6 +102,14 @@ use a chat at a time, so open it after the agent finishes.
 
 Agents started before this version keep their chats where they are.
 
+### Where isolated worktrees go
+
+Set `worktree_root` under `[proxy]` in `comradex.toml` to an absolute directory
+for new isolated worktrees. Restart the service to apply the change.
+Comradex creates the directory if needed. If you omit this setting, each agent
+registry uses its own `worktrees` directory. Existing worktrees, conversations
+and other agent state stay where they are.
+
 ## Use from cloud chats
 
 Comradex can also serve agents to chats that do not run on this computer, such
@@ -125,6 +133,16 @@ website = "/Users/me/Code/website"
 `projects` names the folders that agents may be started in. `max_sandbox` and
 `approvals` work as in the plugin and default to the values above.
 
+When a chat uses remote MCP to start an agent in a Git repository, Comradex
+creates a detached worktree for that agent on your computer.
+For a project containing several checkouts, pass the checkout name as
+`repository` to `spawn_agent`. For example, if `code` points to a directory
+containing `website/.git`, select project `code` and repository `website`.
+Comradex uses the same managed worktree directory as other isolated agents.
+The worktree starts at the current default branch from `origin`, or local HEAD when there
+is no origin. `list_agents` shows the path. Follow-ups reuse it, including
+after a restart. Start a new agent for work previously done in a shared root.
+
 - `workspace-write` limits what agents change, not what they read. A connected
   chat can have an agent read any file that you can.
 - With `approvals = "ask"`, the chat answers when an agent needs to go beyond its
@@ -137,7 +155,10 @@ website = "/Users/me/Code/website"
   other agents keep to `max_sandbox`, add `acp_full_access = true`. It needs
   `approvals` to be `ask` or `auto`, which then decide what the ACP agent may run.
   What it asks about is up to the provider's own permission settings. Agents that
-  it starts keep to `max_sandbox`.
+  it starts keep to `max_sandbox`. On macOS, Comradex limits the remote ACP
+  process and its local subprocesses to writes in their own worktree and the
+  repository's shared Git metadata within the project. This restriction does
+  not cover external services or paths outside the project.
 - `approvals = "auto"` with `max_sandbox = "workspace-write"` gives Codex agents
   Codex's auto-review: they work freely in the project, and Codex's own reviewer
   decides on network access and anything else beyond it. You are asked only about

@@ -621,6 +621,33 @@ fn run_prompt(
         return ("end_turn", reply, usage);
     }
     let reply = match command.as_str() {
+        "check-remote-checkout" => {
+            let cwd = std::env::current_dir().unwrap();
+            std::fs::write("agent-output", "ok").unwrap();
+            #[cfg(target_os = "macos")]
+            {
+                let project = agent
+                    .flags
+                    .store
+                    .parent()
+                    .unwrap()
+                    .join("other")
+                    .canonicalize()
+                    .unwrap();
+                assert!(project.join("engine").is_dir());
+                assert!(std::fs::create_dir(cwd.parent().unwrap().join("unassigned")).is_err());
+                assert!(std::fs::create_dir(project.join("engine-neon")).is_err());
+                assert!(std::fs::write(project.join("engine/README.md"), "changed").is_err());
+                let status = std::process::Command::new("/bin/sh")
+                    .args(["-c", "echo bad > \"$1/stray\""])
+                    .arg("sh")
+                    .arg(&project)
+                    .status()
+                    .unwrap();
+                assert!(!status.success());
+            }
+            cwd.display().to_string()
+        }
         "history" => {
             let full = session
                 .prompts

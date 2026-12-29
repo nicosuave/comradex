@@ -334,6 +334,7 @@ pub struct HostConfig<'a> {
         Option<tokio::sync::watch::Receiver<crate::orchestrator::PoolPressureSnapshot>>,
     pub remote_control: Option<RemoteControlSeed>,
     pub agent_home: crate::agent_home::AgentHome,
+    pub worktree_root: Option<PathBuf>,
     /// The sessions of chats over the network, as configured now.
     pub remote_sessions: Arc<[crate::agent_host::Hello]>,
 }
@@ -378,6 +379,7 @@ pub async fn serve(config: HostConfig<'_>, shutdown: CancellationToken) -> Resul
         pool_pressure,
         remote_control,
         agent_home,
+        worktree_root,
         remote_sessions,
     } = config;
     let (remote, _remote_guard) = bind_private_socket(&remote_socket(root)).await?;
@@ -391,7 +393,8 @@ pub async fn serve(config: HostConfig<'_>, shutdown: CancellationToken) -> Resul
         Ok(None) => {}
         Err(error) => eprintln!("Could not update the Desktop launcher: {error:#}"),
     }
-    let shared_orchestration = crate::orchestrator::SharedOrchestration::new();
+    let shared_orchestration =
+        crate::orchestrator::SharedOrchestration::with_worktree_root(worktree_root);
     let (agent_sessions, _agents_guard) =
         bind_private_socket(&crate::agent_host::socket(root)).await?;
     let agent_host = tokio::spawn(crate::agent_host::serve(
@@ -820,6 +823,7 @@ mod tests {
                         pool_pressure: None,
                         remote_control: None,
                         agent_home: crate::agent_home::AgentHome::fixture(&root),
+                        worktree_root: None,
                         remote_sessions: Arc::default(),
                     },
                     shutdown,

@@ -317,6 +317,7 @@ impl Drop for InFlightStartGuard {
 /// deletion races.
 #[derive(Clone, Debug, Default)]
 pub struct SharedOrchestration {
+    pub(crate) worktree_root: Option<PathBuf>,
     inner: Arc<Mutex<SharedState>>,
     agents_version: Arc<AtomicU64>,
     start_completed: Arc<Notify>,
@@ -406,6 +407,13 @@ pub struct LaunchRequest<'a> {
 }
 
 impl SharedOrchestration {
+    pub(crate) fn with_worktree_root(worktree_root: Option<PathBuf>) -> Self {
+        Self {
+            worktree_root,
+            ..Self::default()
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

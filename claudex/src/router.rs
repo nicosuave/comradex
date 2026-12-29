@@ -263,6 +263,50 @@ impl Side {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn discarded_worktree_event_releases_its_unstarted_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "start",
+        ],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let record =
+        crate::worktree::create_worktree(&repo, &temp.path().join("trees"), "task").unwrap();
+    let path = record.path.clone();
+    let (tx, rx) = mpsc::channel(1);
+    assert!(
+        tx.try_send(Input::WorktreeCreated {
+            call: "test".into(),
+            result: Ok(crate::worktree::AbandonedWorktreeGuard::new(record))
+        })
+        .is_ok()
+    );
+    assert!(path.is_dir());
+    drop(rx);
+    assert!(!path.exists());
+}
+
 enum Input {
     Client(Value),
     ClientClosed,
@@ -273,7 +317,7 @@ enum Input {
     LocalProviderModels(Result<crate::local_provider::Config, String>),
     WorktreeCreated {
         call: String,
-        result: Result<crate::worktree::WorktreeRecord, String>,
+        result: Result<crate::worktree::AbandonedWorktreeGuard, String>,
     },
     RemoteControlResponse(Value),
     RemoteControlStatus(Value),
