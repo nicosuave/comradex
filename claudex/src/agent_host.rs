@@ -374,7 +374,12 @@ fn snapshot(hello: &Hello, folders: &[PathBuf]) -> Value {
         Approvals::Auto => ("on-request", "auto_review"),
         Approvals::Never => ("never", "user"),
     };
+    let remote = hello
+        .session
+        .as_deref()
+        .is_some_and(|id| id.starts_with(REMOTE_SESSION));
     json!({"cwd":folders[0],"approvalPolicy":policy,"approvalsReviewer":reviewer,
+        "remoteProject":remote,
         "sandbox":sandbox,delegation::ACP_FULL_ACCESS:hello.acp_full_access,"disabledPluginIds":[],
         "thread":{"ephemeral":false,"projectId":null,"historyMode":null}})
 }

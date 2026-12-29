@@ -11,6 +11,67 @@ use serde::{Deserialize, Serialize};
 
 const GIT_OP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Remote projects can point to a single checkout, a directory of checkouts,
+/// or a plain workspace. Only the last can run directly in the configured folder.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RemoteLayout {
+    Repository,
+    Collection,
+    Plain,
+}
+
+pub fn remote_layout(root: &Path) -> RemoteLayout {
+    if root.join(".git").exists() {
+        return RemoteLayout::Repository;
+    }
+    if root.join(".worktrees").exists()
+        || fs::read_dir(root).is_ok_and(|mut entries| {
+            entries.any(|entry| entry.is_ok_and(|e| e.path().join(".git").exists()))
+        })
+    {
+        return RemoteLayout::Collection;
+    }
+    RemoteLayout::Plain
+}
+
+/// Only accept a directly contained primary checkout. Validate the destination
+/// one component at a time before git creates anything in it.
+pub fn collection_repo(root: &Path, name: &str) -> Result<PathBuf> {
+    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) || name.contains('\0')
+    {
+        bail!("Specify repository as a single checkout name under the project");
+    }
+    let repo = root.join(name);
+    if !repo.join(".git").is_dir()
+        || repo.canonicalize()? != repo
+        || repo.join(".git").canonicalize()? != repo.join(".git")
+    {
+        bail!("The selected repository must be a primary Git checkout inside the project");
+    }
+    Ok(repo)
+}
+
+fn collection_base(root: &Path, repo: &Path) -> Result<PathBuf> {
+    let name = repo.file_name().context("Missing repository name")?;
+    let mut base = root.to_owned();
+    for part in [
+        std::ffi::OsStr::new(".worktrees"),
+        std::ffi::OsStr::new("manual"),
+        name,
+    ] {
+        base.push(part);
+        match fs::create_dir(&base) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+        if !base.is_dir() || base.canonicalize()? != base {
+            bail!("The project's worktree directory must not be redirected");
+        }
+    }
+    Ok(base)
+}
+
 /// Persisted metadata for an isolated git worktree owned by a delegated child.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeRecord {
@@ -93,14 +154,70 @@ fn absolutize_base_dir(base_dir: &Path) -> Result<PathBuf> {
 /// Create a detached git worktree under `base_dir` at the parent repository's
 /// HEAD, preserving the parent's repository-relative subdirectory.
 pub fn create_worktree(parent_cwd: &Path, base_dir: &Path, slug: &str) -> Result<WorktreeRecord> {
+    create_checkout(parent_cwd, base_dir, slug, None)
+}
+
+fn create_checkout(
+    parent_cwd: &Path,
+    base_dir: &Path,
+    slug: &str,
+    remote: Option<&Path>,
+) -> Result<WorktreeRecord> {
     let canonical_parent = fs::canonicalize(parent_cwd)
         .with_context(|| format!("Resolve parent cwd {}", parent_cwd.display()))?;
-    let (repo_root, git_common_dir, head_commit) = inspect_repo(&canonical_parent)?;
+    let (repo_root, git_common_dir, mut head_commit) = inspect_repo(&canonical_parent)?;
+    let mut abs_base = None;
+    if let Some(project) = remote {
+        if repo_root != parent_cwd {
+            bail!("Remote repository is not the selected checkout");
+        }
+        if project != repo_root {
+            let name = repo_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("Invalid repository")?;
+            if collection_repo(project, name)? != repo_root
+                || git_common_dir != repo_root.join(".git")
+            {
+                bail!("Selected repository does not belong to the project");
+            }
+            abs_base = Some(collection_base(project, &repo_root)?);
+        }
+        // Fetch the default branch without changing the primary checkout,
+        // its index or FETCH_HEAD. Local-only repositories use their HEAD.
+        if git_stdout(&repo_root, &["remote"])?
+            .lines()
+            .any(|s| s == "origin")
+        {
+            git_stdout(
+                &repo_root,
+                &[
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    "--no-write-fetch-head",
+                    "--no-auto-maintenance",
+                    "origin",
+                    "+HEAD:refs/comradex/trunk",
+                ],
+            )?;
+            head_commit = git_stdout(
+                &repo_root,
+                &["rev-parse", "--verify", "refs/comradex/trunk^{commit}"],
+            )?
+            .trim()
+            .to_owned();
+        }
+    }
     let relative_subdir = canonical_parent
         .strip_prefix(&repo_root)
         .unwrap_or_else(|_| Path::new(""))
         .to_path_buf();
-    let abs_base = absolutize_base_dir(base_dir)?;
+    let abs_base = match abs_base {
+        Some(base) => base,
+        None => absolutize_base_dir(base_dir)?,
+    };
 
     let safe_slug: String = slug
         .chars()
@@ -165,14 +282,21 @@ pub async fn create_worktree_async(
     parent_cwd: PathBuf,
     base_dir: PathBuf,
     slug: String,
+    remote: Option<PathBuf>,
 ) -> Result<WorktreeRecord> {
-    tokio::time::timeout(
+    // A timed-out blocking task can still finish. Keep ownership of its
+    // unstarted checkout until the caller has accepted the result.
+    let mut guard = tokio::time::timeout(
         GIT_OP_TIMEOUT,
-        tokio::task::spawn_blocking(move || create_worktree(&parent_cwd, &base_dir, &slug)),
+        tokio::task::spawn_blocking(move || {
+            create_checkout(&parent_cwd, &base_dir, &slug, remote.as_deref())
+                .map(AbandonedWorktreeGuard::new)
+        }),
     )
     .await
     .context("Timed out creating isolated git worktree")?
-    .context("Worktree creation task failed")?
+    .context("Worktree creation task failed")??;
+    Ok(guard.record.take().expect("new worktree guard"))
 }
 
 /// Check whether `record` has no uncommitted/untracked files AND its HEAD has

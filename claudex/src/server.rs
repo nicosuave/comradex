@@ -1202,6 +1202,11 @@ impl Server {
                         .or_insert_with(|| path.clone());
                 }
                 settings["env"] = json!(environment);
+                if self.acp()
+                    && let Some(checkout) = &record.settings.remote_checkout
+                {
+                    settings["remoteCheckout"] = json!(checkout);
+                }
                 // Claude honors fast mode from SDK clients only as a flag setting.
                 if fast_mode {
                     settings["fastMode"] = json!(true);
@@ -2078,6 +2083,7 @@ impl Server {
                         "sandbox",
                         "sandboxPolicy",
                         "baseInstructions",
+                        "remoteCheckout",
                         "environmentOverrides",
                         "disabledPluginIds",
                         "dynamicTools",
@@ -2099,6 +2105,12 @@ impl Server {
                     self.workspace_defaults.policy()
                 };
                 settings.apply(p)?;
+                if self.acp()
+                    && let Some(checkout) = p.get("remoteCheckout")
+                {
+                    settings.remote_checkout =
+                        Some(serde_json::from_value(checkout.clone()).map_err(RpcError::internal)?);
+                }
                 self.check_backend_settings(&settings)?;
                 let originator = &self.connections[&client].originator;
                 let mut record = match adopted_id {

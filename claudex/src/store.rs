@@ -17,6 +17,8 @@ use crate::protocol::{self, RpcError, RpcResult, now, now_ms};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     pub cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_checkout: Option<crate::acp::RemoteCheckout>,
     pub model: String,
     pub approval_policy: String,
     #[serde(default = "default_approvals_reviewer")]
@@ -43,6 +45,7 @@ impl Settings {
     pub fn new(cwd: PathBuf, model: String) -> Self {
         Self {
             cwd,
+            remote_checkout: None,
             model,
             approval_policy: "on-request".into(),
             approvals_reviewer: default_approvals_reviewer(),

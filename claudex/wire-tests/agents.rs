@@ -1481,6 +1481,14 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
     let mut daemon = Daemon::start_with(|path| {
         let other = path.join("other");
         std::fs::create_dir(&other).unwrap();
+        let mut acp = Facade::fake_acp(path, "agy");
+        acp.model = "fake-a".into();
+        acp.include_models.clear();
+        std::fs::write(
+            claude_codex_server::local_acp::LocalAcp::config_path(path),
+            serde_json::to_vec(&acp).unwrap(),
+        )
+        .unwrap();
         format!(
             "[proxy.remote_agents]\naddress = \"{address}\"\npublic_url = \"{url}\"\n\
              acp_full_access = true\n\
@@ -1641,6 +1649,120 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
     cloud.until(&hanging, "cancelled").await;
     std::fs::rename(&moved, &folder).unwrap();
 
+    // A directory containing checkouts must never be an agent's cwd, even
+    // for a caller with an old tool list or a pre-isolation agent.
+    let collection = daemon.root.path().join("other").canonicalize().unwrap();
+    let engine = collection.join("engine");
+    std::fs::create_dir(&engine).unwrap();
+    init_git_repo(&engine);
+    let upstream = daemon.root.path().join("upstream");
+    std::fs::create_dir(&upstream).unwrap();
+    init_git_repo(&upstream);
+    std::fs::write(upstream.join("trunk-only"), "new").unwrap();
+    for (dir, args) in [
+        (&upstream, vec!["add", "trunk-only"]),
+        (&upstream, vec!["commit", "-m", "advance trunk"]),
+        (
+            &engine,
+            vec!["remote", "add", "origin", upstream.to_str().unwrap()],
+        ),
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::os::unix::fs::symlink(&engine, collection.join("alias")).unwrap();
+    let listed = cloud.request("tools/list", json!({})).await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let schema = &tools.iter().find(|t| t["name"] == "spawn_agent").unwrap()["inputSchema"];
+    assert_eq!(schema["properties"]["repository"]["type"], "string");
+    let first = within(spawn("isolated", "hello"), "other");
+    for bad in [
+        json!({}),
+        json!({"repository":"../engine"}),
+        json!({"repository":"alias"}),
+        json!({"repository":"engine","isolation":"inherit"}),
+    ] {
+        let mut args = first.clone();
+        args.as_object_mut()
+            .unwrap()
+            .extend(bad.as_object().unwrap().clone());
+        let denied = cloud.call("spawn_agent", args).await;
+        assert_eq!(denied["result"]["isError"], true, "{denied}");
+    }
+    let old = cloud
+        .call(
+            "followup_task",
+            json!({"project":"other","agent_id":"late","message":"hello"}),
+        )
+        .await;
+    assert_eq!(old["result"]["isError"], true, "{old}");
+    let mut args = first;
+    args["repository"] = json!("engine");
+    let start = cloud.call("spawn_agent", args).await;
+    let id = start["result"]["taskId"].as_str().expect("isolated task");
+    cloud.until(id, "completed").await;
+    let record = daemon.record(id);
+    let checkout = Path::new(record["worktree"]["path"].as_str().unwrap());
+    assert!(checkout.starts_with(collection.join(".worktrees/manual/engine")));
+    assert_eq!(record["sandbox"]["writableRoots"], json!([checkout]));
+    assert!(checkout.join("trunk-only").is_file());
+    assert!(!engine.join("trunk-only").exists());
+    let start = cloud
+        .call(
+            "spawn_agent",
+            json!({"name":"neon","project":"other","repository":"engine",
+        "harness":"acp","model":"fake-a","message":"check-remote-checkout"}),
+        )
+        .await;
+    let id = start["result"]["taskId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{start}"));
+    let done = cloud.until(id, "completed").await;
+    let agents = result(&cloud.call("list_agents", json!({"project":"other"})).await["result"]);
+    let record = agents["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "neon")
+        .unwrap();
+    let neon = Path::new(
+        record["worktree_path"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{record}")),
+    );
+    assert_ne!(checkout, neon);
+    assert!(
+        text(&done["result"]).contains(neon.to_str().unwrap()),
+        "{done}"
+    );
+    assert!(neon.join("agent-output").is_file());
+    let again = json!({"project":"other","agent_id":"neon","message":"check-remote-checkout"});
+    let next = cloud.call("followup_task", again.clone()).await;
+    let done = cloud
+        .until(
+            next["result"]["taskId"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{next}")),
+            "completed",
+        )
+        .await;
+    assert!(
+        text(&done["result"]).contains(neon.to_str().unwrap()),
+        "{done}"
+    );
+    assert!(!collection.join("stray").exists());
+    assert!(!collection.join("engine-neon").exists());
+    assert_eq!(
+        std::fs::read_to_string(engine.join("README.md")).unwrap(),
+        "repo\n"
+    );
+
     // What the protocol and a browser may not do.
     let declared = cloud.meta.clone();
     cloud.meta["io.modelcontextprotocol/clientCapabilities"] = json!({});
@@ -1674,6 +1796,14 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
     cloud.keep(&tokens);
     let kept = cloud.until(&hanging, "cancelled").await;
     assert_eq!(kept["taskId"], hanging);
+    let resumed = cloud.call("followup_task", again).await;
+    let done = cloud
+        .until(resumed["result"]["taskId"].as_str().unwrap(), "completed")
+        .await;
+    assert!(
+        text(&done["result"]).contains(neon.to_str().unwrap()),
+        "{done}"
+    );
 
     // Revoking stops what the chats left running, but not a local session's agent.
     let started = cloud

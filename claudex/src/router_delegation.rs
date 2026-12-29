@@ -533,7 +533,7 @@ impl Router {
 
     /// An outside session has no native turn, so it counts as always active and
     /// is never woken here. Its host collects results through the same calls.
-    pub(super) fn external_agent_call(&mut self, call: ExternalCall) {
+    pub(super) fn external_agent_call(&mut self, mut call: ExternalCall) {
         self.refresh_local_provider_routing();
         self.sync_shared_agents();
         let mut arguments = call.arguments;
@@ -554,6 +554,22 @@ impl Router {
                 .ok()
                 .and_then(|_| registry.turn_state(id, mark));
             self.agent_reply(reply, Ok(json!(state)));
+            return;
+        }
+        if call.snapshot["remoteProject"] == true
+            && matches!(
+                call.name.as_str(),
+                "spawn_agent" | "send_message" | "followup_task" | delegation::CARRY_ON
+            )
+            && !(call.name == delegation::CARRY_ON && arguments.get("give_up").is_some())
+            && let Err(error) = self.prepare_remote_work(
+                &call.parent,
+                &call.name,
+                &mut arguments,
+                &mut call.snapshot,
+            )
+        {
+            self.agent_reply(reply, Err(error.to_string()));
             return;
         }
         if call.name == delegation::CARRY_ON {
@@ -604,6 +620,77 @@ impl Router {
             reply,
             Some(call.snapshot),
         );
+    }
+
+    /// Resolve the selected checkout from the host's project, never from a path
+    /// in the prompt. Do this before reserving a slot or starting a harness.
+    fn prepare_remote_work(
+        &self,
+        parent: &str,
+        tool: &str,
+        args: &mut Value,
+        snapshot: &mut Value,
+    ) -> anyhow::Result<()> {
+        use crate::worktree::{RemoteLayout, collection_repo, remote_layout};
+        let project = PathBuf::from(snapshot["cwd"].as_str().context("Missing remote project")?)
+            .canonicalize()?;
+        let layout = remote_layout(&project);
+        if layout == RemoteLayout::Plain {
+            return Ok(());
+        }
+        if tool != "spawn_agent" {
+            let target = args["agent_id"].as_str().context("Missing agent ID")?;
+            let registry = &self.agents.registry;
+            let agent = registry
+                .target(parent, target)
+                .ok()
+                .or_else(|| registry.named(parent, target))
+                .context("Unknown agent in this project")?;
+            let saved = agent.worktree.as_ref().context(
+                "This agent predates isolated worktrees. Start a new agent with a repository",
+            )?;
+            if agent
+                .access
+                .as_ref()
+                .is_none_or(|access| access["remoteRoot"] != json!(project))
+                || !saved.path.join(".git").is_file()
+                || saved.path.canonicalize()? != saved.path
+                || saved.git_common_dir.canonicalize()? != saved.git_common_dir
+            {
+                anyhow::bail!(
+                    "The agent's assigned worktree is no longer available in this project"
+                );
+            }
+            // Follow-up snapshots replace the persisted access record.
+            snapshot["remoteRoot"] = json!(project);
+            snapshot["cwd"] = json!(saved.repo_root);
+            return Ok(());
+        }
+        if args.get("isolation").is_some_and(|mode| mode != "worktree") {
+            anyhow::bail!("Remote code tasks require worktree isolation");
+        }
+        if !args.is_object() {
+            anyhow::bail!("Expected remote spawn arguments");
+        }
+        let repo = match layout {
+            RemoteLayout::Collection => {
+                let name = args
+                    .as_object_mut()
+                    .and_then(|a| a.remove("repository"))
+                    .context("Specify repository for this project")?;
+                collection_repo(
+                    &project,
+                    name.as_str()
+                        .context("repository must be a checkout name")?,
+                )?
+            }
+            RemoteLayout::Repository => project.clone(),
+            RemoteLayout::Plain => unreachable!(),
+        };
+        args["isolation"] = json!("worktree");
+        snapshot["remoteRoot"] = json!(project);
+        snapshot["cwd"] = json!(repo);
+        Ok(())
     }
 
     /// Whether this router serves the agent to an outside session, and so keeps
@@ -2151,6 +2238,7 @@ impl Router {
                         );
                         return;
                     };
+                    let remote = spawn.snapshot["remoteRoot"].as_str().map(PathBuf::from);
                     let base_dir = self.agents.registry.worktrees_dir();
                     let slug = spawn.agent_name.clone();
                     let call_id = call.clone();
@@ -2160,10 +2248,11 @@ impl Router {
                         spawn_phase.pending_worktree = Some(spawn);
                     }
                     tokio::spawn(async move {
-                        let result =
-                            crate::worktree::create_worktree_async(parent_cwd, base_dir, slug)
-                                .await
-                                .map_err(|e| format!("{e:#}"));
+                        let result = crate::worktree::create_worktree_async(
+                            parent_cwd, base_dir, slug, remote,
+                        )
+                        .await
+                        .map_err(|e| format!("{e:#}"));
                         if events
                             .send(Input::WorktreeCreated {
                                 call: call_id,
@@ -2772,6 +2861,12 @@ impl Router {
         }
         if let Some(acp) = self.acp_backend(spawn.target) {
             params["modelProvider"] = json!(acp.agent.provider_id);
+            if let Some(root) = spawn.snapshot["remoteRoot"].as_str()
+                && let Some(wt) = &worktree
+            {
+                params["remoteCheckout"] =
+                    json!({"root":root,"path":wt.path,"git":wt.git_common_dir});
+            }
         }
         let expected = match delegation::expected_child_permissions(&spawn.snapshot, &spawn_options)
         {
