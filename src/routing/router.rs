@@ -105,6 +105,9 @@ pub struct AccountRoutingStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_updated_at_unix: Option<i64>,
     pub inflight: u64,
+    /// Dispatched inference turns, independent of open transport leases.
+    #[serde(default)]
+    pub active_inference_turns: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub quota_windows: BTreeMap<String, QuotaWindowStatus>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -150,6 +153,7 @@ struct AccountRuntime {
     /// Named in `proxy.use_credits`: reported credits keep it in service past 100%.
     use_credits: bool,
     inflight: u64,
+    active_inference_turns: Arc<AtomicU64>,
     last_assigned: u64,
     needs_login: bool,
     needs_login_retry_at: Option<Instant>,
@@ -165,6 +169,16 @@ struct AccountRuntime {
     claude_quota_at: Option<i64>,
     avoid_until: Option<Instant>,
     capacity: CapacityBackoff,
+}
+
+/// Owned by one direct turn or streaming HTTP body. Dropping a cancelled
+/// request must release pressure even if the relay task cannot run async cleanup.
+pub(crate) struct InferenceTurn(Arc<AtomicU64>);
+
+impl Drop for InferenceTurn {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// How long after refusing an account the provider is asked again. Paying an invoice restores
@@ -1236,6 +1250,13 @@ impl Router {
                 .is_some_and(|runtime| !runtime.auth_unavailable() && !runtime.login_in_progress)
     }
 
+    pub(crate) async fn start_inference(&self, account: &str) -> Option<InferenceTurn> {
+        let accounts = self.accounts.lock().await;
+        let counter = &accounts.get(account)?.active_inference_turns;
+        counter.fetch_add(1, Ordering::Relaxed);
+        Some(InferenceTurn(counter.clone()))
+    }
+
     pub async fn begin(&self, account: &str) {
         if let Some(a) = self.accounts.lock().await.get_mut(account) {
             a.inflight += 1;
@@ -1832,6 +1853,7 @@ fn account_routing_status(
             .max(),
         usage_updated_at_unix: runtime.usage_updated_at_unix,
         inflight: runtime.inflight,
+        active_inference_turns: runtime.active_inference_turns.load(Ordering::Relaxed),
         quota_windows,
         usage_windows: runtime.usage_windows.clone(),
         reset_credits: runtime.reset_credits.clone(),

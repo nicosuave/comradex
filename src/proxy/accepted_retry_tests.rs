@@ -1000,6 +1000,106 @@ async fn accepted_capacity_retry_direct_precreated_failover_consumes_allowance()
 }
 
 #[tokio::test]
+async fn inference_pacing_tracks_replayed_turns_until_completion_on_an_open_socket() {
+    for mode in [
+        ResponsesWebsocketMode::Direct,
+        ResponsesWebsocketMode::HttpBridge,
+    ] {
+        let resume = Arc::new(Notify::new());
+        let mut replacement = success("resp_b");
+        replacement.resume_after_created = Some(resume.clone());
+        let fixture = Fixture::start(mode, vec![capacity("resp_a"), replacement]).await;
+        let mut ws = fixture.connect().await;
+        let states = fixture.router.lightweight_account_states().await;
+        assert!(
+            states
+                .values()
+                .all(|state| state.active_inference_turns == 0)
+        );
+        send_create(&mut ws, None).await;
+        let first = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(first.to_text().unwrap()).unwrap(),
+            created("resp_b")
+        );
+        let states = fixture.router.lightweight_account_states().await;
+        assert_eq!(states["a"].active_inference_turns, 0);
+        assert_eq!(states["b"].active_inference_turns, 1);
+        resume.notify_one();
+        assert_eq!(collect_turn(&mut ws).await, success("resp_b").events[1..]);
+        let states = fixture.router.lightweight_account_states().await;
+        assert!(
+            states
+                .values()
+                .all(|state| state.active_inference_turns == 0)
+        );
+        if mode == ResponsesWebsocketMode::Direct {
+            assert_eq!(states["b"].inflight, 1, "socket must still be leased");
+        }
+    }
+}
+
+#[tokio::test]
+async fn inference_pacing_excludes_direct_warmups() {
+    let resume = Arc::new(Notify::new());
+    let mut script = success("resp_a");
+    script.resume_after_created = Some(resume.clone());
+    let fixture = Fixture::start(ResponsesWebsocketMode::Direct, vec![script]).await;
+    let mut ws = fixture.connect().await;
+    let warmup = json!({"type":"response.create","model":"gpt-5","generate":false,"input":[]});
+    ws.send(Message::Text(warmup.to_string().into()))
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(first.to_text().unwrap()).unwrap(),
+        created("resp_a")
+    );
+    assert_eq!(
+        fixture.router.lightweight_account_states().await["a"].active_inference_turns,
+        0
+    );
+    resume.notify_one();
+    assert_eq!(collect_turn(&mut ws).await, success("resp_a").events[1..]);
+}
+
+#[tokio::test]
+async fn inference_pacing_releases_unfinished_direct_turn_on_disconnect() {
+    let resume = Arc::new(Notify::new());
+    let mut script = success("resp_a");
+    script.resume_after_created = Some(resume.clone());
+    let fixture = Fixture::start(ResponsesWebsocketMode::Direct, vec![script]).await;
+    let mut ws = fixture.connect().await;
+    send_create(&mut ws, None).await;
+    tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fixture.router.lightweight_account_states().await["a"].active_inference_turns,
+        1
+    );
+    ws.close(None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.router.lightweight_account_states().await["a"].active_inference_turns != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    resume.notify_one();
+}
+
+#[tokio::test]
 async fn accepted_capacity_retry_flushes_lifecycle_before_waiting_indefinitely() {
     for mode in [
         ResponsesWebsocketMode::Direct,
@@ -1030,6 +1130,10 @@ async fn accepted_capacity_retry_flushes_lifecycle_before_waiting_indefinitely()
             collect_turn(&mut ws).await,
             capacity("resp_a").events[1..],
             "{mode:?}"
+        );
+        assert_eq!(
+            fixture.router.lightweight_account_states().await["a"].active_inference_turns,
+            0
         );
         let seen = fixture.seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "{mode:?}: {seen:?}");
