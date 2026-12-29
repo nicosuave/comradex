@@ -1794,6 +1794,30 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
     let rebound = rebound.header("Host", "evil.example").send().await;
     assert_eq!(rebound.unwrap().status(), 400);
 
+    // Change only the worktree root. Existing agents keep their paths.
+    let custom = collection.join("separate checkouts");
+    let original = std::fs::read_to_string(&config).unwrap();
+    let with_root = |root: &Path| {
+        original.replacen(
+            "[proxy]",
+            &format!("[proxy]\nworktree_root = {}", json!(root)),
+            1,
+        )
+    };
+    let invalid = daemon.root.path().join("relative.toml");
+    std::fs::write(&invalid, with_root(Path::new("relative"))).unwrap();
+    let checked = Command::new(env!("CARGO_BIN_EXE_comradex"))
+        .arg("--config")
+        .arg(&invalid)
+        .arg("check")
+        .output()
+        .await
+        .unwrap();
+    assert!(!checked.status.success());
+    assert!(String::from_utf8_lossy(&checked.stderr).contains("worktree_root"));
+    std::fs::write(&config, with_root(&custom)).unwrap();
+    assert!(!custom.exists());
+
     // The login and the tasks outlive a restart of the service.
     daemon.restart().await;
     ready().await;
@@ -1814,6 +1838,43 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
         text(&done["result"]).contains(neon.to_str().unwrap()),
         "{done}"
     );
+
+    assert!(
+        !custom.exists(),
+        "resuming an existing checkout must not relocate it"
+    );
+    let spawn_custom = |name: &str| {
+        json!({"name":name,"project":"other","repository":"engine",
+        "harness":"acp","model":"fake-a","message":"check-remote-checkout"})
+    };
+    for name in ["first-custom", "second-custom"] {
+        let started = cloud.call("spawn_agent", spawn_custom(name)).await;
+        let task = started["result"]["taskId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{started}"));
+        let done = cloud.until(task, "completed").await;
+        assert_eq!(done["result"]["isError"], false, "{done}");
+        let agents = result(&cloud.call("list_agents", json!({"project":"other"})).await["result"]);
+        let agent = agents["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap();
+        let path = Path::new(agent["worktree_path"].as_str().unwrap());
+        assert_eq!(path.parent(), Some(custom.as_path()));
+        assert!(path.join("agent-output").is_file());
+        assert!(text(&done["result"]).contains(path.to_str().unwrap()));
+        if name == "first-custom" {
+            std::fs::set_permissions(&custom, std::fs::Permissions::from_mode(0o750)).unwrap();
+        }
+    }
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&custom).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+    assert_eq!(std::fs::read_dir(&custom).unwrap().count(), 2);
 
     // Revoking stops what the chats left running, but not a local session's agent.
     let started = cloud

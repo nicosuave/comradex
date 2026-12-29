@@ -961,6 +961,7 @@ async fn serve(path: &Path) -> Result<()> {
     if let Some(desktop) = desktop_config.clone() {
         desktop_tasks.spawn(desktop_service::serve(
             desktop,
+            proxy.worktree_root,
             Some(pool_pressure_rx),
             remote_sessions,
             shutdown.child_token(),

@@ -127,6 +127,9 @@ pub struct ProxyConfig {
     /// report a credit balance. Every other account stops at 100%.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub use_credits: Vec<String>,
+    /// Optional parent directory for new isolated agent worktrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_root: Option<PathBuf>,
     #[serde(default)]
     pub state_dir: Option<PathBuf>,
     #[serde(default)]
@@ -161,6 +164,7 @@ impl Default for ProxyConfig {
             auto_redeem_resets: false,
             auto_redeem_reset_buffer_hours: default_auto_redeem_reset_buffer_hours(),
             use_credits: Vec::new(),
+            worktree_root: None,
             state_dir: None,
             installation_secret: String::new(),
             affinity_key: String::new(),
@@ -398,6 +402,11 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(root) = &self.proxy.worktree_root
+            && (!root.is_absolute() || root.parent().is_none())
+        {
+            bail!("proxy.worktree_root must be an absolute directory below the filesystem root");
+        }
         #[cfg(unix)]
         if let Some(remote) = &self.proxy.remote_agents {
             remote.validate()?;

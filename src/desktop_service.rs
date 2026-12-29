@@ -512,6 +512,7 @@ pub fn agent_facades(config: &CodexAppServerConfig) -> [PathBuf; 2] {
 
 pub async fn serve(
     config: CodexAppServerConfig,
+    worktree_root: Option<PathBuf>,
     pool_pressure: Option<
         tokio::sync::watch::Receiver<claude_codex_server::orchestrator::PoolPressureSnapshot>,
     >,
@@ -616,6 +617,7 @@ pub async fn serve(
                 pool_pressure,
                 remote_control: Some(remote_control_seed),
                 agent_home,
+                worktree_root,
                 remote_sessions,
             },
             stop,

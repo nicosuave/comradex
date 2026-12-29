@@ -118,12 +118,15 @@ fn absolutize_base_dir(base_dir: &Path) -> Result<PathBuf> {
             .context("Resolve current working directory for worktree base")?
             .join(base_dir)
     };
-    fs::create_dir_all(&abs)?;
+    // A configured root may already exist. Only set permissions on creation.
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&abs, fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
+    builder.create(&abs)?;
     fs::canonicalize(&abs).with_context(|| format!("Resolve worktree base {}", abs.display()))
 }
 

@@ -102,6 +102,14 @@ use a chat at a time, so open it after the agent finishes.
 
 Agents started before this version keep their chats where they are.
 
+### Where isolated worktrees go
+
+Set `worktree_root` under `[proxy]` in `comradex.toml` to an absolute directory
+for new isolated worktrees. Restart the service to apply the change.
+Comradex creates the directory if needed. If you omit this setting, each agent
+registry uses its own `worktrees` directory. Existing worktrees, conversations
+and other agent state stay where they are.
+
 ## Use from cloud chats
 
 Comradex can also serve agents to chats that do not run on this computer, such

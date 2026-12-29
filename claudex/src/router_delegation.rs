@@ -2239,7 +2239,12 @@ impl Router {
                         return;
                     };
                     let remote = spawn.snapshot["remoteRoot"].as_str().map(PathBuf::from);
-                    let base_dir = self.agents.registry.worktrees_dir();
+                    let base_dir = self
+                        .agents
+                        .shared
+                        .worktree_root
+                        .clone()
+                        .unwrap_or_else(|| self.agents.registry.worktrees_dir());
                     let slug = spawn.agent_name.clone();
                     let call_id = call.clone();
                     if let Some(pending) = self.agents.pending.get_mut(&call)

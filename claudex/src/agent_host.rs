@@ -2217,8 +2217,10 @@ pub(crate) async fn serve(
         path: config.path.clone(),
         agents: home.agents().into(),
         pool_pressure: config.pool_pressure.clone(),
-        // The app's own connections have no use for these agents.
-        shared_orchestration: crate::orchestrator::SharedOrchestration::new(),
+        // Keep separate agent registries but use the same host placement policy.
+        shared_orchestration: crate::orchestrator::SharedOrchestration::with_worktree_root(
+            config.shared_orchestration.worktree_root.clone(),
+        ),
         remote_sessions: config.remote_sessions.clone(),
     };
     let hosts = Arc::new(Hosts {
