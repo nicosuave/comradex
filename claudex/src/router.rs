@@ -101,6 +101,7 @@ pub(crate) use agents::ExternalCall;
 #[path = "router_cloud.rs"]
 mod cloud;
 pub use cloud::CloudCommand;
+pub(crate) use cloud::Config as CloudConfig;
 #[path = "router_cua.rs"]
 mod cua;
 #[path = "router_local_provider.rs"]
@@ -1018,9 +1019,10 @@ where
     router.remote_control = remote_control;
     router.rc_rpc_tx = rc_rpc_tx;
     router.is_remote_client = is_remote_client;
-    if external_calls.is_none() {
-        router.cloud = cloud::History::configured(is_remote_client);
-    }
+    router.cloud = match &external_calls {
+        Some(host) => host.cloud.clone().map(cloud::History::new),
+        None => cloud::History::configured(is_remote_client),
+    };
     router.serves_external = external_calls.is_some();
     if let Some(shared) = shared_remote_projects {
         router.remote_projects.set_shared(shared);
@@ -1033,6 +1035,7 @@ where
         router.agents.registry =
             crate::delegation::Registry::open(socket.with_extension("agents"))?;
         if let Some(host) = &external_calls {
+            host.restrict_cloud_agents(&mut router.agents.registry);
             router.agents.registry.events = Some(host.events.clone());
         }
         router.agents.sync_registry_into_shared();

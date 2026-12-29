@@ -265,10 +265,11 @@ claude_cli = "/Users/me/.local/bin/claude"
 # repo = "nicosuave/comradex"
 # environment = "asenvcfg_..."
 
-# All three default to false.
+# All four default to false.
 writable = false
 delegation = false
 remote_control = false
+external_mcp = false
 ```
 
 Set `COMRADEX_CLOUD_HISTORY` to the absolute TOML path in the shell
@@ -282,7 +283,7 @@ Cloud and `claude_cli` for Claude Code on the web. Leave `repo`, `environment`
 and `claude_repo` unset to use the current project. To allow Remote Control
 clients to view and delegate cloud work, also set `remote_control = true`
 on the host.
-External MCP sessions are excluded.
+For local stdio and remote HTTP clients, see [External MCP](#external-mcp).
 
 Open a cloud child under its parent to read its history. Send follow-ups
 through the parent using `followup_task`. Standalone sessions stay in the
@@ -357,6 +358,48 @@ using a different key. Cancellation during submission can leave remote work
 running, especially on Claude. Verify it in the provider session.
 Review patches in the cloud history before applying any changes locally.
 Hosted Antigravity sessions have no supported ACP transport in agy 1.6.1.
+
+## External MCP
+
+To let connected MCP clients start hosted work, set `writable = true`,
+`delegation = true` and `external_mcp = true` in the cloud TOML file used by
+the daemon. Restart the service and reconnect clients to refresh their tools.
+This applies to local stdio and to authenticated HTTP clients for configured
+projects, including clients already authorized. Read-only sessions cannot
+launch hosted work. Remote Control has its own setting.
+
+This grants access to the configured provider accounts and consumes their
+quota. Cloud tasks run with the provider’s permissions. Local sandbox and
+approval settings govern local execution. Review provider access before
+enabling this option.
+
+Use `spawn_agent` with `execution` set to `cloud`. For example, a remote client
+can send this request for a repository inside a project named `code`.
+
+```json
+{
+  "name": "review",
+  "project": "code",
+  "repository": "website",
+  "execution": "cloud",
+  "harness": "claude",
+  "model": "opus",
+  "message": "Review the latest pushed commit without making changes."
+}
+```
+
+Use `"harness": "codex"` and a Codex model for Codex Cloud. Local clients
+omit `project` and use their workspace. Omit `repository` when the workspace
+or project is already a Git checkout. For a collection, supply a direct
+checkout name. MCP clients cannot pass Desktop’s `repo` override, a local
+path, `show_in_codex: true`, `isolation`, `sandbox` or `approval_policy`.
+A configured repository pin must match the checkout. Saved Codex environments
+are unavailable over external MCP.
+
+Use the same task and agent names for results, reads and follow-ups.
+On restart, Comradex resumes observing the hosted session. Provider approval
+requests must be answered there. Stop active Claude work in Claude Code on
+the web. Disconnecting an MCP client does not cancel provider work.
 
 ## History behavior and limits
 

@@ -109,7 +109,7 @@ pub(super) struct Entry {
 
 #[derive(Clone, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Config {
+pub(crate) struct Config {
     pub(super) cwd: PathBuf,
     pub(super) codex: Option<PathBuf>,
     pub(super) codex_cli: Option<PathBuf>,
@@ -121,6 +121,8 @@ pub(super) struct Config {
     pub(super) delegation: bool,
     #[serde(default)]
     pub(super) remote_control: bool,
+    #[serde(default)]
+    pub(super) external_mcp: bool,
     pub(super) repo: Option<String>,
     pub(super) environment: Option<String>,
     pub(super) claude_repo: Option<PathBuf>,
@@ -140,6 +142,11 @@ pub(super) fn config_path() -> Option<PathBuf> {
 }
 
 impl Config {
+    pub(crate) fn for_external_mcp() -> Option<Self> {
+        let cfg = History::configured(false)?.config;
+        (cfg.external_mcp && cfg.writable && cfg.delegation).then_some(cfg)
+    }
+
     async fn identity(&self) -> Result<String> {
         let path = self
             .codex

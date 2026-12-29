@@ -142,8 +142,20 @@ fn followup_text(queued: &mut Vec<String>, message: &str, drain: bool) -> Result
     Ok(text)
 }
 
-fn check_access(snapshot: &Value) -> Result<()> {
+fn check_access(snapshot: &Value, external: bool) -> Result<()> {
     let permissions = delegation::permissions(snapshot)?;
+    if external {
+        // The operator grants hosted execution separately from local command
+        // permissions. Only a direct MCP request can exercise that grant.
+        ensure!(
+            matches!(
+                permissions["sandbox"]["type"].as_str(),
+                Some("workspaceWrite" | "dangerFullAccess")
+            ) && snapshot["remoteProject"].is_boolean(),
+            "Cloud delegation is disabled for this MCP session"
+        );
+        return Ok(());
+    }
     ensure!(
         permissions["sandbox"]["type"] == "dangerFullAccess"
             && permissions["approvalPolicy"] == "never"
@@ -155,6 +167,35 @@ fn check_access(snapshot: &Value) -> Result<()> {
         "Hosted work requires a persistent full-access parent with approval policy never and no disabled plugins. Cloud permissions are managed by the configured provider"
     );
     Ok(())
+}
+
+async fn launch_target(
+    cfg: &mut Config,
+    provider: Provider,
+    fixed: Option<String>,
+    external: bool,
+    cwd: Option<&Path>,
+    requested: Option<&str>,
+) -> Result<(String, Option<CloudProject>)> {
+    if !external && let Some(pin) = fixed {
+        return Ok((pin, None));
+    }
+    let cwd = cwd.context("Missing parent directory")?;
+    let (slug, project) = ops::resolve_project(cfg, provider, cwd, requested).await?;
+    // MCP project selection and a configured pin must agree. Never send
+    // another project's prompt to a fixed destination as a fallback.
+    if let Some(pin) = fixed {
+        let matches = match &project {
+            CloudProject::Codex => pin.eq_ignore_ascii_case(&slug),
+            CloudProject::Claude(root) => pin == format!("repo/{}", root.display()),
+        };
+        ensure!(
+            matches,
+            "Selected MCP project does not match the configured cloud target"
+        );
+        return Ok((pin, None));
+    }
+    Ok((slug, Some(project)))
 }
 
 impl Router {
@@ -171,8 +212,12 @@ impl Router {
             cfg.delegation
                 && cfg.writable
                 && (!self.is_remote_client || cfg.remote_control)
-                && !self.serves_external,
+                && (!self.serves_external || cfg.external_mcp),
             "Cloud delegation is disabled"
+        );
+        ensure!(
+            !self.serves_external || harness != Harness::Codex || cfg.environment.is_none(),
+            "MCP cloud delegation requires a GitHub project instead of a saved Codex environment"
         );
         let (provider, target) = match harness {
             Harness::Codex => (
@@ -226,7 +271,16 @@ impl Router {
     pub(super) fn launch_cloud(&mut self, call: String, mut agent: Agent, snapshot: Value) {
         let pending = &self.agents.pending[&call];
         let validation = (|| {
-            check_access(&snapshot)?;
+            if self.serves_external {
+                ensure!(
+                    agent.is_external()
+                        && pending.snapshot.is_some()
+                        && snapshot["cloudRoot"].is_string()
+                        && pending.arguments.get("repo").is_none(),
+                    "Cloud work must be requested directly from the selected MCP project"
+                );
+            }
+            check_access(&snapshot, self.serves_external)?;
             let (cfg, provider, target) = self.cloud_target(agent.harness)?;
             if target.is_some()
                 && let Some(requested) = pending.arguments["repo"].as_str()
@@ -282,25 +336,20 @@ impl Router {
         }
         self.agents.cloud_submissions.insert(call.clone(), None);
         // The provider's acknowledgement binds this task to a unique thread.
+        let external = self.serves_external;
         tokio::spawn(async move {
-            let (target, project) = match target {
-                Some(fixed) => (fixed, None),
-                None => {
-                    let Some(cwd) = cwd else {
-                        return answer(
-                            events,
-                            call,
-                            Err(anyhow::anyhow!("Missing parent directory")),
-                        )
-                        .await;
-                    };
-                    match ops::resolve_project(&mut cfg, provider, &cwd, args["repo"].as_str())
-                        .await
-                    {
-                        Ok((slug, project)) => (slug, Some(project)),
-                        Err(e) => return answer(events, call, Err(e)).await,
-                    }
-                }
+            let target = match launch_target(
+                &mut cfg,
+                provider,
+                target,
+                external,
+                cwd.as_deref(),
+                args["repo"].as_str(),
+            )
+            .await
+            {
+                Ok(target) => target,
+                Err(error) => return answer(events, call, Err(error)).await,
             };
             let result = ops::start(
                 &cfg,
@@ -322,7 +371,7 @@ impl Router {
                 agent,
                 result,
                 provider,
-                (target, project),
+                target,
                 digest(&cfg.logged_prompt(provider, &text)),
                 reader_name(&cfg, provider),
                 None,
@@ -344,7 +393,28 @@ impl Router {
             self.agent_limit(&self.agents.pending[call].parent),
             agent.harness,
         );
-        check_access(&snap)?;
+        if self.serves_external {
+            ensure!(
+                self.agents.pending[call].parent == agent.parent
+                    && self.agents.pending[call].snapshot.is_some()
+                    && agent.is_external(),
+                "Only the owning MCP session can control hosted work"
+            );
+            let access = agent
+                .access
+                .as_ref()
+                .context("Missing MCP project settings")?;
+            ensure!(
+                access["remoteProject"] == snap["remoteProject"]
+                    && access["cloudRoot"]
+                        == json!(
+                            Path::new(snap["cwd"].as_str().context("Missing project")?)
+                                .canonicalize()?
+                        ),
+                "This cloud agent belongs to another project"
+            );
+        }
+        check_access(&snap, self.serves_external)?;
         let (cfg, provider) = self.cloud_run_config(agent)?;
         Ok((
             cfg,
@@ -826,6 +896,7 @@ impl Router {
 
     pub(super) fn recover_cloud_agent(&mut self, agent: &Agent, retry: bool) {
         if !agent.running()
+            || self.serves_external != agent.serves_external()
             || self.agents.cloud_tasks.contains_key(&agent.id)
             || self.cloud_target(agent.harness).is_err()
         {

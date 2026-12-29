@@ -59,7 +59,12 @@ impl Daemon {
     }
 
     async fn serve(path: &Path) -> Child {
-        let child = Command::new(env!("CARGO_BIN_EXE_comradex"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_comradex"));
+        command.env_remove("COMRADEX_CLOUD_HISTORY");
+        if path.join("cloud.toml").is_file() {
+            command.env("COMRADEX_CLOUD_HISTORY", path.join("cloud.toml"));
+        }
+        let child = command
             .arg("--config")
             .arg(path.join("comradex.toml"))
             .arg("serve")
@@ -103,6 +108,24 @@ impl Daemon {
             assert!(tokio::time::Instant::now() < deadline, "{log:#?}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    async fn remote_key(&self) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_comradex"))
+            .arg("--config")
+            .arg(self.root.path().join("comradex.toml"))
+            .args(["remote-agents", "--new-key"])
+            .env("HOME", self.root.path())
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("New owner key: "))
+            .unwrap()
+            .to_owned()
     }
 
     async fn restart(&mut self) {
@@ -1489,6 +1512,297 @@ impl Remote {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
+}
+
+// Only the provider executables and Git upstream are fixtures. Exercise the
+// daemon, MCP transports, repository selection and task storage together.
+fn hosted_project(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let checkout = path.join("project/engine");
+    std::fs::create_dir(&checkout).unwrap();
+    init_git_repo(&checkout);
+    for args in [
+        vec!["remote", "add", "origin", "git@github.com:org/engine.git"],
+        vec!["config", "ssh.variant", "ssh"],
+        vec![
+            "config",
+            "core.sshCommand",
+            "sh -c 'exec git upload-pack .' fixture",
+        ],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&checkout)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let cli = path.join("hosted");
+    std::fs::write(&cli, r#"#!/bin/sh
+set -eu
+id=b2b2e9e3-80bf-4060-aec9-6ed72c8f97cd
+dir=$(dirname "$0")
+case "$1" in
+  identity) printf '{"principal":"%064d"}' 1 ;;
+  start-repo|send)
+    cat >/dev/null
+    if [ "$1" = start-repo ]; then
+      test "$3" = org/engine
+      message=$2
+      turn=t1
+    else
+      test "$2" = "$id"
+      message=$3
+      turn=t2
+    fi
+    echo "$turn" > "$dir/turn"
+    printf '{"sessionId":"%s","messageId":"%s","status":"started","turnId":"%s"}' "$id" "$message" "$turn" ;;
+  watch) printf '{"method":"cloud/attached","params":{"threadId":"%s"}}\n' "$id" ;;
+  read)
+    turn=$(cat "$dir/turn")
+    printf '{"id":"%s","turns":[{"id":"%s","status":"completed","items":[{"type":"agentMessage","id":"a","text":"Codex %s"}]}]}' "$id" "$turn" "$turn" ;;
+  --help) echo '--cloud description' ;;
+  --setting-sources)
+    test "$2" = user
+    case "$3" in
+      --cloud=*)
+        test "$(pwd -P)" = "$(cd "$dir/project/engine" && pwd -P)"
+        echo launch >> "$dir/starts"
+        printf '%s' "$3" | awk 'NR==1{sub(/^--cloud=/,"")} NR>1{printf "\\n"} {printf "%s",$0}' > "$dir/prompt"
+        printf 'Created cloud session: test\nView: https://claude.ai/code/session_project\n' ;;
+      -p)
+        test "$(cat)" = again
+        touch "$dir/next"
+        printf '{"ok":true,"session_id":"session_project"}' ;;
+      *) exit 2 ;;
+    esac ;;
+  events)
+    test "$2" = session_project
+    if [ -f "$dir/pending" ]; then
+      printf '{"ok":true,"session_id":"session_project","raw":[]}'
+      exit 0
+    fi
+    printf '{"ok":true,"session_id":"session_project","raw":[{"type":"user","event_id":"a","text":"%s"},{"type":"assistant","text":"Claude first"},{"type":"result","is_error":false}' "$(cat "$dir/prompt")"
+    if [ -e "$dir/next" ]; then
+      printf ',{"type":"user","event_id":"b","text":"again"},{"type":"assistant","text":"Claude next"},{"type":"result","is_error":false}'
+    fi
+    printf ']}' ;;
+  *) exit 3 ;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(path.join("cloud.toml"),format!(
+        "cwd={path:?}\ncodex={cli:?}\nclaude_cli={cli:?}\nclaude={cli:?}\nwritable=true\ndelegation=true\nexternal_mcp=true\n"
+    )).unwrap();
+}
+
+fn hosted_spawn(provider: &str) -> Value {
+    json!({"name":"review","message":"review","model":"test","harness":provider,
+        "execution":"cloud","repository":"engine"})
+}
+
+#[tokio::test]
+async fn external_mcp_cloud_stdio_scopes_tasks_and_rejects_unavailable_access() {
+    let mut daemon = Daemon::start_with(|path| {
+        hosted_project(path);
+        String::new()
+    })
+    .await;
+    let mut local = daemon.session("local", "cli", &[]);
+    let tools = local.request("tools/list", json!({})).await;
+    let props = &tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "spawn_agent")
+        .unwrap()["inputSchema"]["properties"];
+    assert!(
+        props["execution"].is_object()
+            && props["repository"].is_object()
+            && props["repo"].is_null()
+    );
+    let mut limited = daemon.session("limited", "cli", &["--max-sandbox", "read-only"]);
+    assert_eq!(
+        limited.call("spawn_agent", hosted_spawn("codex")).await["isError"],
+        true
+    );
+    let task = local.task("spawn_agent", hosted_spawn("codex")).await;
+    let done = local.until(&task, "completed").await;
+    assert_eq!(text(&done["result"]), "Codex t1");
+    let next = local
+        .task(
+            "followup_task",
+            json!({"agent_id":"review","message":"again"}),
+        )
+        .await;
+    assert_ne!(task, next);
+    assert_eq!(
+        text(&local.until(&next, "completed").await["result"]),
+        "Codex t2"
+    );
+    let record = daemon.record(&next);
+    assert_eq!(record["cloud"]["target"], "org/engine");
+    assert!(record["worktree"].is_null());
+    assert_eq!(
+        limited.request("tasks/get", json!({"taskId":task})).await["error"]["code"],
+        -32602
+    );
+    daemon.restart().await;
+    assert_eq!(
+        text(&local.until(&task, "completed").await["result"]),
+        "Codex t1"
+    );
+    assert_eq!(
+        text(&local.until(&next, "completed").await["result"]),
+        "Codex t2"
+    );
+    let config = daemon.root.path().join("cloud.toml");
+    let original = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "{original}repo = 'org/other'
+"
+        ),
+    )
+    .unwrap();
+    daemon.restart().await;
+    let mut pinned = daemon.session("pinned", "cli", &[]);
+    let mismatch = pinned.call("spawn_agent", hosted_spawn("codex")).await;
+    assert_eq!(mismatch["isError"], true);
+    assert!(
+        text(&mismatch).contains("configured cloud target"),
+        "{mismatch}"
+    );
+    let disabled = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("external_mcp=true", "");
+    std::fs::write(config, disabled).unwrap();
+    daemon.restart().await;
+    let mut fresh = daemon.session("other", "cli", &[]);
+    let denied = fresh.call("spawn_agent", hosted_spawn("codex")).await;
+    assert_eq!(denied["isError"], true);
+    assert!(text(&denied).contains("disabled"));
+    assert_eq!(
+        local.request("tasks/get", json!({"taskId":task})).await["error"]["code"],
+        -32602
+    );
+}
+
+#[tokio::test]
+async fn external_mcp_cloud_http_uses_only_selected_checkout_and_keeps_claude_receipts() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = port.local_addr().unwrap();
+    drop(port);
+    let url = format!("http://{address}/comradex");
+    let mut daemon = Daemon::start_with(|path| {
+        hosted_project(path);
+        std::fs::create_dir(path.join("other")).unwrap();
+        format!(
+            "[proxy.remote_agents]\naddress = \"{address}\"\npublic_url = \"{url}\"\n\
+           [proxy.remote_agents.projects]\ncode = {}\nother = {}\n",
+            json!(path.join("project")),
+            json!(path.join("other"))
+        )
+    })
+    .await;
+    let ready = async || {
+        tokio::time::timeout(DEADLINE, async {
+            while tokio::net::TcpStream::connect(address).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    ready().await;
+    let key = daemon.remote_key().await;
+    let cloud = Remote::connect(&url, &key).await;
+    let mut args = hosted_spawn("claude");
+    args["project"] = json!("code");
+    for extra in [
+        json!({"repository":"../engine"}),
+        json!({"repo":"other/repo"}),
+        json!({"isolation":"worktree"}),
+        json!({"show_in_codex":true}),
+        json!({"sandbox":"workspace-write"}),
+        json!({"harness":"acp"}),
+    ] {
+        let mut bad = args.clone();
+        bad.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let error = cloud.call("spawn_agent", bad).await;
+        assert_eq!(error["result"]["isError"], true, "{error}");
+    }
+    assert!(!daemon.root.path().join("prompt").exists());
+    let pending = daemon.root.path().join("pending");
+    std::fs::write(&pending, "").unwrap();
+    let first = cloud.call("spawn_agent", args).await;
+    let id = first["result"]["taskId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{first}"));
+    // Claude has acknowledged the session, but no provider turn exists yet.
+    let cancel = cloud.request("tasks/cancel", json!({"taskId":id})).await;
+    assert!(
+        cancel["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("provider"),
+        "{cancel}"
+    );
+    daemon.stop().await;
+    std::fs::remove_file(pending).unwrap();
+    daemon.process = Daemon::serve(daemon.root.path()).await;
+    ready().await;
+    assert_eq!(
+        text(&cloud.until(id, "completed").await["result"]),
+        "Claude first"
+    );
+    assert_eq!(
+        std::fs::read_to_string(daemon.root.path().join("starts")).unwrap(),
+        "launch
+"
+    );
+    let follow = json!({"agent_id":"review","project":"code","message":"again"});
+    let next = cloud.call("followup_task", follow).await;
+    let next_id = next["result"]["taskId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{next}"));
+    assert_ne!(id, next_id);
+    assert_eq!(
+        text(&cloud.until(next_id, "completed").await["result"]),
+        "Claude next"
+    );
+    let read = cloud
+        .call("read_agent", json!({"project":"code","agent_id":"review"}))
+        .await;
+    assert!(text(&read["result"]).contains("Claude next"), "{read}");
+    let wrong = cloud
+        .call(
+            "followup_task",
+            json!({"project":"other","agent_id":"review","message":"again"}),
+        )
+        .await;
+    assert_eq!(wrong["result"]["isError"], true);
+    daemon.restart().await;
+    ready().await;
+    assert_eq!(
+        text(&cloud.until(id, "completed").await["result"]),
+        "Claude first"
+    );
+    assert_eq!(
+        text(&cloud.until(next_id, "completed").await["result"]),
+        "Claude next"
+    );
+    assert!(
+        !daemon
+            .codex_log()
+            .iter()
+            .any(|m| m["method"] == "thread/start")
+    );
 }
 
 #[tokio::test]

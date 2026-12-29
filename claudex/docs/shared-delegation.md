@@ -138,7 +138,9 @@ is available to configured Desktop and Remote Control parents through
 `execution: "cloud"` for Codex or Claude. By default, Desktop uses the parent
 project’s GitHub origin. Pass an absolute checkout path as `repo` to select a
 different project, or a GitHub name for Codex. Fixed targets in the cloud
-configuration take precedence. Cloud workers use the provider's
+configuration take precedence. [External MCP clients](../../docs/cloud-history.md#external-mcp)
+require the separate `external_mcp` opt-in and use the selected project.
+Cloud workers use the provider's
 checkout and permissions. They cannot inherit a local worktree or narrower
 sandbox. For local delegation, custom permission profiles,
 external sandboxes and permission settings that the target cannot reproduce are

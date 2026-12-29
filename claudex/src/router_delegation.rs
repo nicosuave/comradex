@@ -653,6 +653,12 @@ impl Router {
         let access = registry
             .access(agent)
             .context("Missing original project settings")?;
+        if agent.cloud.is_some() {
+            if access["cloudRoot"] != json!(project) {
+                anyhow::bail!("This cloud agent belongs to a different project directory");
+            }
+            return Ok(());
+        }
         if access["remoteRoot"].is_null() {
             if access["cwd"] == json!(project)
                 && crate::worktree::remote_layout(&project)? == crate::worktree::RemoteLayout::Plain
@@ -3086,7 +3092,20 @@ impl Router {
                 PacingHarness::Claude => self.cloud_target(Harness::Claude).ok(),
                 PacingHarness::Acp => None,
             }
-            .map(|(_, _, target)| target.unwrap_or_else(|| "current project".into()));
+            .filter(|_| {
+                !self.serves_external
+                    || pending
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|s| s["sandbox"]["type"] != "readOnly")
+            })
+            .map(|(_, _, target)| {
+                if self.serves_external {
+                    "selected project".into()
+                } else {
+                    target.unwrap_or_else(|| "current project".into())
+                }
+            });
             harnesses.push(json!({
                 "harness": name,
                 "available": available,

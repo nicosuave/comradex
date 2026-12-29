@@ -998,7 +998,14 @@ impl Agent {
 
     /// The turns of the current work, oldest first.
     fn turns(&self) -> impl Iterator<Item = &String> {
-        self.earlier_turns.iter().chain(&self.turn_id)
+        // Cloud acknowledgements can precede the native turn ID. Use the
+        // submission generation throughout the MCP task, including on recovery.
+        let current = self
+            .cloud
+            .as_ref()
+            .map(|run| &run.generation)
+            .or(self.turn_id.as_ref());
+        self.earlier_turns.iter().chain(current)
     }
 
     pub fn note_finished(&mut self) {
