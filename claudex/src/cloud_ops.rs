@@ -3,6 +3,7 @@ use super::{
     cli::{self, CodexTarget},
     *,
 };
+use crate::delegation::CloudProject;
 use futures_util::StreamExt;
 use tokio_util::codec::{FramedRead, LinesCodec};
 
@@ -12,6 +13,62 @@ fn check_prompt(text: &str) -> Result<()> {
         "Expected 1 to 65536 characters of nonblank text"
     );
     Ok(())
+}
+
+pub(super) fn validate_repo(repo: &str) -> Result<()> {
+    let (owner, name) = repo.split_once('/').context("Expected OWNER/REPO")?;
+    for part in [owner, name] {
+        ensure!(
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_')),
+            "Invalid GitHub repository"
+        );
+    }
+    Ok(())
+}
+
+/// Resolve once per launch, on a private config clone. Codex accepts a GitHub
+/// slug directly. Claude needs the checkout to verify and launch its branch.
+pub(in super::super) async fn resolve_project(
+    cfg: &mut Config,
+    provider: Provider,
+    cwd: &Path,
+    requested: Option<&str>,
+) -> Result<(String, CloudProject)> {
+    let mut dir = cwd;
+    if let Some(repo) = requested {
+        if Path::new(repo).is_absolute() {
+            dir = Path::new(repo);
+        } else {
+            validate_repo(repo)?;
+            if provider == Provider::Codex {
+                cfg.repo = Some(repo.to_owned());
+                return Ok((repo.to_owned(), CloudProject::Codex));
+            }
+        }
+    }
+    let (root, slug) = timeout(Duration::from_secs(5), cli::direct::project(dir))
+        .await
+        .context("Git project lookup timed out")??;
+    let project = match provider {
+        Provider::Codex => {
+            cfg.repo = Some(slug.clone());
+            CloudProject::Codex
+        }
+        Provider::Claude => {
+            if let Some(repo) = requested {
+                ensure!(
+                    Path::new(repo).is_absolute() || repo.eq_ignore_ascii_case(&slug),
+                    "Claude needs a checkout of the requested repository. Pass its absolute path as repo"
+                );
+            }
+            cfg.claude_repo = Some(root.clone());
+            CloudProject::Claude(root)
+        }
+    };
+    Ok((slug, project))
 }
 
 pub(in super::super) async fn start(
@@ -44,21 +101,12 @@ pub(in super::super) async fn start(
             if let Some(env) = &cfg.environment {
                 cli::identifier(env)?;
             }
-            let target =
-                if let Some(repo) = &cfg.repo {
-                    let (owner, name) = repo.split_once('/').context("Expected OWNER/REPO")?;
-                    for part in [owner, name] {
-                        ensure!(
-                            !matches!(part, "" | "." | "..")
-                                && part.bytes().all(|c| c.is_ascii_alphanumeric()
-                                    || matches!(c, b'.' | b'-' | b'_')),
-                            "Invalid GitHub repository"
-                        );
-                    }
-                    CodexTarget::Repo(repo)
-                } else {
-                    CodexTarget::Start(cfg.environment.as_deref())
-                };
+            let target = if let Some(repo) = &cfg.repo {
+                validate_repo(repo)?;
+                CodexTarget::Repo(repo)
+            } else {
+                CodexTarget::Start(cfg.environment.as_deref())
+            };
             cli::codex(cfg, target, text, model, effort, None, client_id).await
         }
     }

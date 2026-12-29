@@ -167,6 +167,7 @@ impl Aliases {
         row["sessionId"] = json!(id);
         row["name"] = json!(format!("[{} cloud] {native}", provider.key()));
         Some(Entry {
+            claude_checkout: None,
             native,
             row,
             principal: None,

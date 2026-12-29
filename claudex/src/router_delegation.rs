@@ -1724,8 +1724,8 @@ impl Router {
             let harness: Harness =
                 serde_json::from_value(arguments["harness"].clone()).expect("validated harness");
             if arguments["execution"] == "cloud" {
-                if self.cloud_target(harness).is_err() {
-                    self.finish_agent_call(&id, Err("Cloud delegation is disabled or the selected provider has no configured target".into()));
+                if let Err(error) = self.cloud_target(harness) {
+                    self.finish_agent_call(&id, Err(error.to_string()));
                     return;
                 }
                 self.reserve_spawn(id, harness);
@@ -3081,16 +3081,18 @@ impl Router {
                 .agents
                 .shared
                 .pacing_status(pacing_harness, root, &pool);
+            let cloud_target = match pacing_harness {
+                PacingHarness::Codex => self.cloud_target(Harness::Codex).ok(),
+                PacingHarness::Claude => self.cloud_target(Harness::Claude).ok(),
+                PacingHarness::Acp => None,
+            }
+            .map(|(_, _, target)| target.unwrap_or_else(|| "current project".into()));
             harnesses.push(json!({
                 "harness": name,
                 "available": available,
                 "supported_sandboxes": sandboxes,
                 "supported_approval_policies": approvals,
-                "cloud_target": match pacing_harness {
-                    PacingHarness::Codex => self.cloud_target(Harness::Codex).ok().map(|(_,_,target)|target),
-                    PacingHarness::Claude => self.cloud_target(Harness::Claude).ok().map(|(_,_,target)|target),
-                    _ => None,
-                },
+                "cloud_target": cloud_target,
                 "supports_worktree": true,
                 "supports_notify_parent": true,
                 "pacing": pacing,

@@ -103,8 +103,8 @@ pub fn task_catalog() -> Vec<Value> {
             json!({
                 "harness":{"type":"string","enum":["codex","claude","acp"]},
                 "model":target,
-                "execution":{"type":"string","enum":["local","cloud"],"description":"Default local. Use cloud only for explicitly requested hosted work with a configured target. No local edits are uploaded."},
-                "repo":{"type":"string","minLength":1,"maxLength":256,"description":"For Codex cloud, verify the configured owner/repo target."},
+                "execution":{"type":"string","enum":["local","cloud"],"description":"Default local. Use cloud only for explicitly requested hosted work. Uses the current GitHub project unless pinned in cloud config. No local edits are uploaded."},
+                "repo":{"type":"string","minLength":1,"maxLength":256,"description":"Cloud only. Omit for the current project. Override with an absolute checkout path for either provider or OWNER/REPO for Codex. Claude requires a clean pushed branch. Fixed targets cannot be overridden."},
                 "message":text,
                 "name":{"type":"string","minLength":1,"maxLength":120},
                 "effort":{"type":"string","enum":["low","medium","high","xhigh","max","ultra","persistent"],
@@ -263,6 +263,19 @@ pub fn previous_dynamic_specs() -> Vec<Value> {
         "description":"Use an effort advertised by the selected model. Persistent is available on supported Codex models for long-running tasks."});
     let without_persistent =
         json!({"type":"string","enum":["low","medium","high","xhigh","max","ultra"]});
+    let fixed_targets = |mut tools: Vec<Value>| {
+        let spawn = tools
+            .iter_mut()
+            .find(|tool| tool["name"] == "spawn_agent")
+            .unwrap();
+        let props = &mut spawn["inputSchema"]["properties"];
+        props["execution"]["description"] = json!(
+            "Default local. Use cloud only for explicitly requested hosted work with a configured target. No local edits are uploaded."
+        );
+        props["repo"]["description"] =
+            json!("For Codex cloud, verify the configured owner/repo target.");
+        tools
+    };
     let previous = |mut tools: Vec<Value>, cloud: bool| {
         for tool in &mut tools {
             if tool["name"] == "followup_task" {
@@ -285,8 +298,11 @@ pub fn previous_dynamic_specs() -> Vec<Value> {
         .collect();
     let mut specs = Vec::new();
     for ns in [NAMESPACE, LEGACY_NAMESPACE] {
-        specs.push(dynamic_spec_from(ns, previous(catalog(), true)));
-        specs.push(dynamic_spec_from(ns, previous(task_catalog(), true)));
+        for tools in [catalog(), task_catalog()] {
+            let fixed = fixed_targets(tools);
+            specs.push(dynamic_spec_from(ns, previous(fixed.clone(), true)));
+            specs.push(dynamic_spec_from(ns, fixed));
+        }
         specs.push(dynamic_spec_from(ns, previous(catalog(), false)));
         specs.push(dynamic_spec_from(ns, previous(task_catalog(), false)));
         specs.push(dynamic_spec_from(ns, task_catalog()));
@@ -804,7 +820,16 @@ pub enum ParentWake {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum CloudProject {
+    Codex,
+    Claude(PathBuf),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CloudRun {
+    /// Absent on fixed targets and sessions saved before project selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<CloudProject>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
     pub session: String,
@@ -1775,6 +1800,30 @@ mod tests {
         .unwrap();
         assert!(permissions_within(&c_ro, &p_full, None));
         assert!(!permissions_within(&p_full, &c_ro, None));
+    }
+
+    #[test]
+    fn cloud_project_schema_keeps_previous_desktop_chats() {
+        let mut old = dynamic_spec();
+        let spawn = old["tools"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|tool| tool["name"] == "spawn_agent")
+            .unwrap();
+        let props = &mut spawn["inputSchema"]["properties"];
+        assert!(
+            props["repo"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("checkout")
+        );
+        props["repo"]["description"] =
+            json!("For Codex cloud, verify the configured owner/repo target.");
+        props["execution"]["description"] = json!(
+            "Default local. Use cloud only for explicitly requested hosted work with a configured target. No local edits are uploaded."
+        );
+        assert!(previous_dynamic_specs().contains(&old));
     }
 
     #[test]

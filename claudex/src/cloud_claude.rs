@@ -51,23 +51,17 @@ async fn probe(cmd: &mut Command) -> Result<String> {
     .context("Cloud preflight timed out")?
 }
 
-fn github_origin(url: &str) -> bool {
-    [
+fn github_slug(url: &str) -> Option<&str> {
+    let path = [
         "git@github.com:",
         "https://github.com/",
         "ssh://git@github.com/",
     ]
     .into_iter()
-    .find_map(|prefix| url.strip_prefix(prefix))
-    .and_then(|path| path.strip_suffix(".git").unwrap_or(path).split_once('/'))
-    .is_some_and(|(owner, name)| {
-        [owner, name].iter().all(|&part| {
-            !matches!(part, "" | "." | "..")
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        })
-    })
+    .find_map(|prefix| url.strip_prefix(prefix))?;
+    let slug = path.strip_suffix(".git").unwrap_or(path);
+    super::ops::validate_repo(slug).ok()?;
+    Some(slug)
 }
 
 async fn git(repo: &Path, args: &[&str]) -> Result<String> {
@@ -76,8 +70,23 @@ async fn git(repo: &Path, args: &[&str]) -> Result<String> {
 
 pub(in super::super) async fn origin(repo: &Path) -> Result<String> {
     let url = git(repo, &["remote", "get-url", "--all", "origin"]).await?;
-    ensure!(github_origin(&url), "Expected one GitHub origin");
+    ensure!(github_slug(&url).is_some(), "Expected one GitHub origin");
     Ok(url)
+}
+
+// Resolve the actual checkout, including linked worktrees and nested projects.
+pub(in super::super) async fn project(cwd: &Path) -> Result<(std::path::PathBuf, String)> {
+    ensure!(cwd.is_absolute(), "Expected an absolute project directory");
+    let root = git(cwd, &["rev-parse", "--show-toplevel"])
+        .await
+        .context("Cloud delegation requires a Git checkout or an explicit repo")?;
+    let root = std::path::PathBuf::from(root);
+    ensure!(root.is_absolute(), "Expected an absolute Git checkout");
+    let url = git(&root, &["remote", "get-url", "--all", "origin"])
+        .await
+        .context("Cloud delegation needs a GitHub origin")?;
+    let slug = github_slug(&url).context("Expected one GitHub origin")?;
+    Ok((root, slug.to_owned()))
 }
 
 pub(in super::super) async fn common_dir(repo: &Path) -> Result<std::path::PathBuf> {
