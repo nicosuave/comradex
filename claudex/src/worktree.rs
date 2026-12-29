@@ -24,18 +24,15 @@ pub fn remote_layout(root: &Path) -> RemoteLayout {
     if root.join(".git").exists() {
         return RemoteLayout::Repository;
     }
-    if root.join(".worktrees").exists()
-        || fs::read_dir(root).is_ok_and(|mut entries| {
-            entries.any(|entry| entry.is_ok_and(|e| e.path().join(".git").exists()))
-        })
-    {
+    if fs::read_dir(root).is_ok_and(|mut entries| {
+        entries.any(|entry| entry.is_ok_and(|e| e.path().join(".git").exists()))
+    }) {
         return RemoteLayout::Collection;
     }
     RemoteLayout::Plain
 }
 
-/// Only accept a directly contained primary checkout. Validate the destination
-/// one component at a time before git creates anything in it.
+/// Only accept a directly contained primary checkout.
 pub fn collection_repo(root: &Path, name: &str) -> Result<PathBuf> {
     if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) || name.contains('\0')
     {
@@ -49,27 +46,6 @@ pub fn collection_repo(root: &Path, name: &str) -> Result<PathBuf> {
         bail!("The selected repository must be a primary Git checkout inside the project");
     }
     Ok(repo)
-}
-
-fn collection_base(root: &Path, repo: &Path) -> Result<PathBuf> {
-    let name = repo.file_name().context("Missing repository name")?;
-    let mut base = root.to_owned();
-    for part in [
-        std::ffi::OsStr::new(".worktrees"),
-        std::ffi::OsStr::new("manual"),
-        name,
-    ] {
-        base.push(part);
-        match fs::create_dir(&base) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
-        }
-        if !base.is_dir() || base.canonicalize()? != base {
-            bail!("The project's worktree directory must not be redirected");
-        }
-    }
-    Ok(base)
 }
 
 /// Persisted metadata for an isolated git worktree owned by a delegated child.
@@ -166,7 +142,6 @@ fn create_checkout(
     let canonical_parent = fs::canonicalize(parent_cwd)
         .with_context(|| format!("Resolve parent cwd {}", parent_cwd.display()))?;
     let (repo_root, git_common_dir, mut head_commit) = inspect_repo(&canonical_parent)?;
-    let mut abs_base = None;
     if let Some(project) = remote {
         if repo_root != parent_cwd {
             bail!("Remote repository is not the selected checkout");
@@ -181,7 +156,6 @@ fn create_checkout(
             {
                 bail!("Selected repository does not belong to the project");
             }
-            abs_base = Some(collection_base(project, &repo_root)?);
         }
         // Fetch the default branch without changing the primary checkout,
         // its index or FETCH_HEAD. Local-only repositories use their HEAD.
@@ -214,10 +188,7 @@ fn create_checkout(
         .strip_prefix(&repo_root)
         .unwrap_or_else(|_| Path::new(""))
         .to_path_buf();
-    let abs_base = match abs_base {
-        Some(base) => base,
-        None => absolutize_base_dir(base_dir)?,
-    };
+    let abs_base = absolutize_base_dir(base_dir)?;
 
     let safe_slug: String = slug
         .chars()

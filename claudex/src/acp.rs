@@ -63,9 +63,16 @@ fn acp_command(executable: &Path, cwd: &Path, settings: &Value) -> Result<Comman
         // Git needs its common directory for the linked index and objects.
         let mut command = Command::new("/usr/bin/sandbox-exec");
         for (key, path) in [
-            ("ROOT", &checkout.root),
-            ("TASK", &checkout.path),
-            ("GIT", &checkout.git),
+            ("ROOT", checkout.root.as_path()),
+            (
+                "WORKTREES",
+                checkout
+                    .path
+                    .parent()
+                    .context("Missing worktree directory")?,
+            ),
+            ("TASK", checkout.path.as_path()),
+            ("GIT", checkout.git.as_path()),
         ] {
             command.arg("-D").arg(format!("{key}={}", path.display()));
         }
@@ -74,7 +81,7 @@ fn acp_command(executable: &Path, cwd: &Path, settings: &Value) -> Result<Comman
             .arg(
                 r#"(version 1)
             (allow default)
-            (deny file-write* (subpath (param "ROOT")))
+            (deny file-write* (subpath (param "ROOT")) (subpath (param "WORKTREES")))
             (allow file-write* (subpath (param "TASK")) (subpath (param "GIT")))"#,
             )
             .arg(executable);

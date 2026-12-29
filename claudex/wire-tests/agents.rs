@@ -1709,7 +1709,15 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
     cloud.until(id, "completed").await;
     let record = daemon.record(id);
     let checkout = Path::new(record["worktree"]["path"].as_str().unwrap());
-    assert!(checkout.starts_with(collection.join(".worktrees/manual/engine")));
+    let registry = daemon
+        .record_path(id)
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let managed = registry.join("worktrees");
+    assert_eq!(checkout.parent(), Some(managed.as_path()));
+    assert!(!checkout.starts_with(&collection));
     assert_eq!(record["sandbox"]["writableRoots"], json!([checkout]));
     assert!(checkout.join("trunk-only").is_file());
     assert!(!engine.join("trunk-only").exists());
@@ -1737,6 +1745,8 @@ async fn cloud_chats_run_agents_as_tasks_after_the_owner_lets_them_in() {
             .unwrap_or_else(|| panic!("{record}")),
     );
     assert_ne!(checkout, neon);
+    assert_eq!(neon.parent(), Some(managed.as_path()));
+    assert_eq!(std::fs::read_dir(&collection).unwrap().count(), 2);
     assert!(
         text(&done["result"]).contains(neon.to_str().unwrap()),
         "{done}"

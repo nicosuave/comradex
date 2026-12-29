@@ -129,8 +129,8 @@ A remote agent working on a Git repository gets its own detached worktree.
 For a project containing several checkouts, pass the checkout name as
 `repository` to `spawn_agent`. For example, if `code` points to a directory
 containing `website/.git`, select project `code` and repository `website`.
-Comradex puts the checkout in `.worktrees/manual/website/` under that project.
-It uses the current default branch from `origin`, or local HEAD when there
+Comradex uses the same managed worktree directory as other isolated agents.
+The worktree starts at the current default branch from `origin`, or local HEAD when there
 is no origin. `list_agents` shows the path. Follow-ups reuse it, including
 after a restart. Start a new agent for work previously done in a shared root.
 
