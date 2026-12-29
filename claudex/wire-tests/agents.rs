@@ -1594,7 +1594,7 @@ esac
 "#).unwrap();
     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(path.join("cloud.toml"),format!(
-        "cwd={path:?}\ncodex={cli:?}\nclaude_cli={cli:?}\nclaude={cli:?}\nwritable=true\ndelegation=true\nexternal_mcp=true\n"
+        "cwd={path:?}\ncodex={cli:?}\nclaude_cli={cli:?}\nclaude={cli:?}\nwritable=true\ndelegation=true\n"
     )).unwrap();
 }
 
@@ -1660,14 +1660,7 @@ async fn external_mcp_cloud_stdio_scopes_tasks_and_rejects_unavailable_access() 
     );
     let config = daemon.root.path().join("cloud.toml");
     let original = std::fs::read_to_string(&config).unwrap();
-    std::fs::write(
-        &config,
-        format!(
-            "{original}repo = 'org/other'
-"
-        ),
-    )
-    .unwrap();
+    std::fs::write(&config, format!("{original}repo = 'org/other'\n")).unwrap();
     daemon.restart().await;
     let mut pinned = daemon.session("pinned", "cli", &[]);
     let mismatch = pinned.call("spawn_agent", hosted_spawn("codex")).await;
@@ -1676,9 +1669,7 @@ async fn external_mcp_cloud_stdio_scopes_tasks_and_rejects_unavailable_access() 
         text(&mismatch).contains("configured cloud target"),
         "{mismatch}"
     );
-    let disabled = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("external_mcp=true", "");
+    let disabled = original.replace("delegation=true", "delegation=false");
     std::fs::write(config, disabled).unwrap();
     daemon.restart().await;
     let mut fresh = daemon.session("other", "cli", &[]);

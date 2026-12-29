@@ -68,9 +68,9 @@ In Antigravity, the call runs in the background and returns the report.
 
 ### Provider-hosted tasks
 
-To let local or remote MCP clients run Codex or Claude tasks on the provider’s
-servers, [enable external MCP cloud delegation](cloud-history.md#external-mcp).
-Ask explicitly for cloud execution. Local execution remains the default.
+[Enabling cloud delegation](cloud-history.md#external-mcp) for Desktop also
+lets local and remote MCP clients run Codex or Claude tasks on the provider’s
+servers. Ask explicitly for cloud execution. Local execution remains the default.
 
 ### Optional Claude Code events
 

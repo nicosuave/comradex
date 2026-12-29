@@ -121,8 +121,6 @@ pub(crate) struct Config {
     pub(super) delegation: bool,
     #[serde(default)]
     pub(super) remote_control: bool,
-    #[serde(default)]
-    pub(super) external_mcp: bool,
     pub(super) repo: Option<String>,
     pub(super) environment: Option<String>,
     pub(super) claude_repo: Option<PathBuf>,
@@ -142,9 +140,13 @@ pub(super) fn config_path() -> Option<PathBuf> {
 }
 
 impl Config {
+    pub(super) fn delegation_enabled(&self) -> bool {
+        self.writable && self.delegation
+    }
+
     pub(crate) fn for_external_mcp() -> Option<Self> {
         let cfg = History::configured(false)?.config;
-        (cfg.external_mcp && cfg.writable && cfg.delegation).then_some(cfg)
+        cfg.delegation_enabled().then_some(cfg)
     }
 
     async fn identity(&self) -> Result<String> {

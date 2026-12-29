@@ -265,11 +265,10 @@ claude_cli = "/Users/me/.local/bin/claude"
 # repo = "nicosuave/comradex"
 # environment = "asenvcfg_..."
 
-# All four default to false.
+# All three default to false.
 writable = false
 delegation = false
 remote_control = false
-external_mcp = false
 ```
 
 Set `COMRADEX_CLOUD_HISTORY` to the absolute TOML path in the shell
@@ -361,9 +360,9 @@ Hosted Antigravity sessions have no supported ACP transport in agy 1.6.1.
 
 ## External MCP
 
-To let connected MCP clients start hosted work, set `writable = true`,
-`delegation = true` and `external_mcp = true` in the cloud TOML file used by
-the daemon. Restart the service and reconnect clients to refresh their tools.
+Desktop and external MCP share the same cloud settings. Set `writable = true`
+and `delegation = true` in the daemon’s cloud TOML file. Restart the service
+and reconnect clients to refresh their tools.
 This applies to local stdio and to authenticated HTTP clients for configured
 projects, including clients already authorized. Read-only sessions cannot
 launch hosted work. Remote Control has its own setting.

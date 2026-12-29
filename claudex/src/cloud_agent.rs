@@ -209,10 +209,7 @@ impl Router {
             .context("Cloud sessions are not configured")?
             .config;
         ensure!(
-            cfg.delegation
-                && cfg.writable
-                && (!self.is_remote_client || cfg.remote_control)
-                && (!self.serves_external || cfg.external_mcp),
+            cfg.delegation_enabled() && (!self.is_remote_client || cfg.remote_control),
             "Cloud delegation is disabled"
         );
         ensure!(
