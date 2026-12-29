@@ -83,6 +83,11 @@ pub const REMOTE_SESSION: &str = "remote-";
 const CARRY_ON_ATTEMPTS: u32 = 8;
 const CARRY_ON_MAX_DELAY: Duration = Duration::from_secs(30);
 
+/// Include provider access in the remote connector's consent screen.
+pub fn cloud_enabled() -> bool {
+    router::CloudConfig::for_external_mcp().is_some()
+}
+
 pub fn socket(root: &Path) -> PathBuf {
     root.join("sockets/agents.sock")
 }
@@ -269,11 +274,48 @@ struct State {
 }
 
 pub(crate) struct ExternalCalls {
+    pub cloud: Option<router::CloudConfig>,
+    remote_sessions: Arc<[Hello]>,
     pub incoming: mpsc::Receiver<ExternalCall>,
     pub events: Arc<events::Journal>,
 }
 
+impl ExternalCalls {
+    pub(crate) fn restrict_cloud_agents(&self, registry: &mut delegation::Registry) {
+        restrict_cloud_agents(registry, self.cloud.is_some(), &self.remote_sessions);
+    }
+}
+
+// A project name may be removed or mapped to another folder while the
+// daemon is down. Never reattach its hosted sessions to the new project.
+fn restrict_cloud_agents(registry: &mut delegation::Registry, enabled: bool, sessions: &[Hello]) {
+    registry.agents.retain(|_, agent| {
+        if agent.cloud.is_none() || !agent.serves_external() {
+            return true;
+        }
+        if !enabled {
+            return false;
+        }
+        let Some(access) = &agent.access else {
+            return false;
+        };
+        if access["remoteProject"] == false {
+            return true;
+        }
+        let session = agent.root.strip_prefix(delegation::EXTERNAL_PREFIX);
+        sessions.iter().any(|hello| {
+            hello.session.as_deref() == session
+                && hello.sandbox != Sandbox::ReadOnly
+                && hello
+                    .cwd
+                    .canonicalize()
+                    .is_ok_and(|path| access["cloudRoot"] == json!(path))
+        })
+    });
+}
+
 struct Host {
+    cloud: Option<router::CloudConfig>,
     config: Config,
     events: Arc<events::Journal>,
     /// Where these agents live, unless in the person's own homes.
@@ -385,11 +427,13 @@ fn snapshot(hello: &Hello, folders: &[PathBuf]) -> Value {
 
 /// Inspect the project before dispatch so directory walks never stall the
 /// shared router. A remote chat selects a checkout by name, never by path.
-fn prepare_remote_spawn(snapshot: &mut Value, args: &mut Value) -> Result<()> {
+fn prepare_project_spawn(snapshot: &mut Value, args: &mut Value) -> Result<()> {
     use crate::worktree::{RemoteLayout, collection_repo, remote_layout};
     let project =
         Path::new(snapshot["cwd"].as_str().context("Missing remote project")?).canonicalize()?;
+    let hosted = args["execution"] == "cloud";
     let repo = match remote_layout(&project)? {
+        RemoteLayout::Plain if hosted => bail!("Cloud delegation needs a GitHub checkout"),
         RemoteLayout::Plain => return Ok(()),
         RemoteLayout::Repository => project.clone(),
         RemoteLayout::Collection => {
@@ -404,6 +448,16 @@ fn prepare_remote_spawn(snapshot: &mut Value, args: &mut Value) -> Result<()> {
             )?
         }
     };
+    if hosted {
+        // The provider owns the checkout. Never create a detached local worktree
+        // or accept a free-form path or GitHub slug from a connected client.
+        if args.get("repo").is_some() || args.get("repository").is_some() {
+            bail!("Select a checkout by repository name only for a multi-repository project");
+        }
+        snapshot["cloudRoot"] = json!(project);
+        snapshot["cwd"] = json!(repo);
+        return Ok(());
+    }
     if !args.is_object() || args.get("isolation").is_some_and(|mode| mode != "worktree") {
         bail!("Git repositories require worktree isolation when accessed through remote MCP");
     }
@@ -414,7 +468,7 @@ fn prepare_remote_spawn(snapshot: &mut Value, args: &mut Value) -> Result<()> {
 }
 
 /// The shared tools, described for a session outside Codex Desktop.
-fn tools(hello: &Hello) -> Vec<Value> {
+fn tools(hello: &Hello, cloud: bool) -> Vec<Value> {
     let access = match hello.sandbox {
         Sandbox::ReadOnly if hello.acp_full_access => {
             "Agents here are limited to read-only access, which only the codex harness supports, except that acp agents may have full access and ask before using it."
@@ -441,7 +495,15 @@ fn tools(hello: &Hello) -> Vec<Value> {
                 let properties = tool["inputSchema"]["properties"]
                     .as_object_mut()
                     .expect("tool schemas have properties");
-                properties.remove("execution");
+                if cloud && hello.sandbox != Sandbox::ReadOnly {
+                    properties["execution"]["description"] = json!("Defaults to local. For explicitly requested hosted Codex or Claude work use cloud. The provider controls permissions. Omit local options and show_in_codex.");
+                    if !hello.remote {
+                        properties.insert("repository".into(), json!({"type":"string","minLength":1,
+                            "description":"For cloud work in a folder containing multiple checkouts, name a direct child repository."}));
+                    }
+                } else {
+                    properties.remove("execution");
+                }
                 properties.remove("repo");
                 properties.remove("notify_parent");
                 properties.remove("idempotency_key");
@@ -949,6 +1011,8 @@ impl Host {
                     remote_control: None,
                     is_remote_client: false,
                     external_calls: Some(ExternalCalls {
+                        cloud: this.cloud.clone(),
+                        remote_sessions: config.remote_sessions.clone(),
                         incoming: external_calls,
                         events: this.events.clone(),
                     }),
@@ -1138,6 +1202,11 @@ impl Host {
             if asks_itself && !tracked && state["task_turn"].is_string() {
                 self.track(&caller, task_id(&state), &state, None, true);
             }
+            if agent.cloud.is_some() {
+                // The router reattaches to hosted work. A local carry-on turn
+                // would duplicate the provider's submission.
+                return;
+            }
             for attempt in 0..CARRY_ON_ATTEMPTS {
                 let arguments = json!({"agent_id":id});
                 match self.call(&caller, delegation::CARRY_ON, arguments).await {
@@ -1286,9 +1355,16 @@ impl Host {
         mut arguments: Value,
     ) -> Result<Value, String> {
         let mut snapshot = caller.snapshot.clone();
-        if name == "spawn_agent" && snapshot["remoteProject"] == true {
+        let hosted = name == "spawn_agent" && arguments["execution"] == "cloud";
+        if hosted && arguments.get("isolation").is_some() {
+            return Err("Omit local isolation for provider-hosted work".into());
+        }
+        if hosted && (self.cloud.is_none() || snapshot["sandbox"]["type"] == "readOnly") {
+            return Err("Cloud delegation is disabled for this MCP session".into());
+        }
+        if name == "spawn_agent" && (snapshot["remoteProject"] == true || hosted) {
             (snapshot, arguments) = tokio::task::spawn_blocking(move || {
-                prepare_remote_spawn(&mut snapshot, &mut arguments)?;
+                prepare_project_spawn(&mut snapshot, &mut arguments)?;
                 Ok::<_, anyhow::Error>((snapshot, arguments))
             })
             .await
@@ -1376,6 +1452,10 @@ impl Host {
             };
             match result {
                 Ok(state) if is_running(&state) => {
+                    if let Some(error) = state["observation_error"].as_str() {
+                        self.state().lose(&id, error.to_owned());
+                        return;
+                    }
                     failures = 0;
                     if state["set_aside"] == true {
                         self.carry_on_unfinished(delegation::Agent::abandoned);
@@ -1393,7 +1473,7 @@ impl Host {
                 }
                 Ok(state) => {
                     failures = 0;
-                    if caller.reviewed() {
+                    if caller.reviewed() && state["execution"] != "cloud" {
                         self.hear_turn_end(&agent, &state["turn_id"]).await;
                     }
                     // The agent may have more to do once the person answers.
@@ -1545,12 +1625,12 @@ impl Host {
 
     /// Stop a task's agent. This finishes before the client is answered, so it
     /// cannot stop work the client starts afterwards.
-    async fn cancel_task(self: &Arc<Self>, caller: &Caller, id: &str) {
+    async fn cancel_task(self: &Arc<Self>, caller: &Caller, id: &str) -> Result<(), String> {
         let agent = {
             let mut state = self.state();
             state.drop_questions(id, "the task was stopped", |_| true);
             let Some(task) = state.tasks.get_mut(id).filter(|task| task.open()) else {
-                return;
+                return Ok(());
             };
             task.message = "Stopping".into();
             task.stopping = true;
@@ -1561,8 +1641,14 @@ impl Host {
             .call(caller, "interrupt_agent", json!({"agent_id":agent}))
             .await
         {
-            eprintln!("Could not stop agent {agent}: {error}");
+            if let Some(task) = self.state().tasks.get_mut(id).filter(|task| task.open()) {
+                task.stopping = false;
+                task.message = error.clone();
+                task.touch();
+            }
+            return Err(error);
         }
+        Ok(())
     }
 
     fn tick(&self) {
@@ -1633,10 +1719,16 @@ impl Host {
         if !directory.is_dir() {
             return delegation::Registry::default();
         }
-        delegation::Registry::open(directory).unwrap_or_else(|error| {
+        let mut registry = delegation::Registry::open(directory).unwrap_or_else(|error| {
             eprintln!("Cannot read agents: {error:#}");
             delegation::Registry::default()
-        })
+        });
+        restrict_cloud_agents(
+            &mut registry,
+            self.cloud.is_some(),
+            &self.config.remote_sessions,
+        );
+        registry
     }
 
     fn has_agent(&self, session: &str, target: &str) -> bool {
@@ -1681,6 +1773,9 @@ impl Hosts {
             Some(Value::Bool(show)) => show,
             Some(_) => return Err(format!("{SHOW} must be true or false")),
         };
+        if show && arguments["execution"] == "cloud" {
+            return Err("show_in_codex is only available for local agents".into());
+        }
         let (host, other) = if show {
             (&self.chats, &self.agents)
         } else {
@@ -2008,7 +2103,7 @@ impl Client {
             }
             "ping" => json!({}),
             "tools/list" => {
-                let mut tools = tools(&self.hello);
+                let mut tools = tools(&self.hello, self.hosts.agents.cloud.is_some());
                 if !self.needs_wait_agent(mode) {
                     tools.retain(|tool| tool["name"] != "wait_agent");
                 }
@@ -2053,7 +2148,9 @@ impl Client {
             Err(error) => return Err((UNAVAILABLE, error)),
         }
         if method == "tasks/cancel" {
-            host.cancel_task(&caller, id).await;
+            host.cancel_task(&caller, id)
+                .await
+                .map_err(|error| (UNAVAILABLE, error))?;
             return Ok(json!({}));
         }
         // Under one lock with the answer below, so that an app that cannot show
@@ -2233,7 +2330,9 @@ impl Client {
                 }
                 _ = cancelled.cancelled(), if !stopping => {
                     stopping = true;
-                    host.cancel_task(&caller, id).await;
+                    if let Err(error) = host.cancel_task(&caller, id).await {
+                        return tool_text(error, true);
+                    }
                 }
             }
         }
@@ -2247,8 +2346,11 @@ pub(crate) async fn serve(
     shutdown: CancellationToken,
 ) {
     let events = Arc::new(events::Journal::new(home.root.join("events")));
-    let host = |config, home| {
+    let host = |config, home: Option<AgentHome>| {
         Arc::new(Host {
+            cloud: home
+                .as_ref()
+                .and_then(|_| router::CloudConfig::for_external_mcp()),
             events: events.clone(),
             config,
             home,
@@ -2365,6 +2467,7 @@ fn is_remote_agent(registry: &delegation::Registry, agent: &delegation::Agent) -
 /// which agents are recorded. Returns how many there were.
 pub fn abandon_remote(facades: &[PathBuf]) -> Result<usize> {
     let mut left = 0;
+    let mut hosted = 0;
     for facade in facades {
         let directory = facade.with_extension("agents");
         if !directory.is_dir() {
@@ -2373,6 +2476,10 @@ pub fn abandon_remote(facades: &[PathBuf]) -> Result<usize> {
         let registry = delegation::Registry::open(directory)?;
         for agent in registry.agents.values() {
             if agent.running() && is_remote_agent(&registry, agent) {
+                if agent.cloud.is_some() {
+                    hosted += 1;
+                    continue;
+                }
                 let mut agent = agent.clone();
                 agent.status = "interrupted".into();
                 agent.note_finished();
@@ -2380,6 +2487,9 @@ pub fn abandon_remote(facades: &[PathBuf]) -> Result<usize> {
                 left += 1;
             }
         }
+    }
+    if hosted > 0 {
+        bail!("{hosted} hosted task(s) may still be running. Stop them at the provider");
     }
     Ok(left)
 }

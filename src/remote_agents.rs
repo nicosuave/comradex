@@ -263,7 +263,10 @@ fn rpc_error(status: StatusCode, id: &Value, code: i64, message: impl Into<Strin
     )
 }
 
-async fn body(request: Request<Incoming>, limit: usize) -> Result<Bytes, Reply> {
+async fn body(
+    request: Request<Incoming>,
+    limit: usize,
+) -> Result<Bytes, (StatusCode, &'static str)> {
     match tokio::time::timeout(
         READ_TIMEOUT,
         Limited::new(request.into_body(), limit).collect(),
@@ -271,11 +274,10 @@ async fn body(request: Request<Incoming>, limit: usize) -> Result<Bytes, Reply> 
     .await
     {
         Ok(Ok(body)) => Ok(body.to_bytes()),
-        Ok(Err(error)) if error.is::<http_body_util::LengthLimitError>() => Err(plain(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "The request is too large",
-        )),
-        _ => Err(plain(
+        Ok(Err(error)) if error.is::<http_body_util::LengthLimitError>() => {
+            Err((StatusCode::PAYLOAD_TOO_LARGE, "The request is too large"))
+        }
+        _ => Err((
             StatusCode::BAD_REQUEST,
             "The request was not received in full",
         )),
@@ -378,7 +380,7 @@ impl Server {
         let headers = request.headers().clone();
         let body = match body(request, MAX_MESSAGE).await {
             Ok(body) => body,
-            Err(reply) => return reply,
+            Err((status, text)) => return plain(status, text),
         };
         let Ok(message) = serde_json::from_slice::<Value>(&body) else {
             return rpc_error(
@@ -524,11 +526,11 @@ impl Server {
             }
             if only_code {
                 schema["properties"]["isolation"] = json!({"type":"string","enum":["worktree"],
-                    "description":"Each agent runs in a separate Git worktree."});
+                    "description":"Local agents use separate Git worktrees. Omit isolation for cloud execution."});
             }
             if !collections.is_empty() {
                 schema["properties"]["repository"] = json!({"type":"string","minLength":1,
-                    "description":format!("Required for {}. Name one repository directly under the project. The server creates a separate worktree for this agent.", collections.join(", "))});
+                    "description":format!("Required for {}. Name one repository directly under the project. Local agents get separate worktrees. Cloud agents use the selected repository at the provider.", collections.join(", "))});
                 if collections.len() == self.config.projects.len() {
                     schema["required"]
                         .as_array_mut()
@@ -589,6 +591,7 @@ pub async fn stop_agents(
     }
     tokio::time::timeout(READ_TIMEOUT, async {
         let mut stopped = BTreeSet::new();
+        let mut hosted = BTreeSet::new();
         // A request let in just before could still be starting an agent, so
         // look until there was nothing to stop, and at least twice.
         for round in 0.. {
@@ -620,9 +623,19 @@ pub async fn stop_agents(
                     ) {
                         continue;
                     }
-                    idle = false;
                     let id = agent["agent_id"].as_str().context("an agent has no ID")?;
-                    call("interrupt_agent", json!({"agent_id":id})).await?;
+                    if hosted.contains(id) {
+                        continue;
+                    }
+                    if let Err(error) = call("interrupt_agent", json!({"agent_id":id})).await {
+                        if agent["execution"] != "cloud" {
+                            return Err(error);
+                        }
+                        // Claude cannot be interrupted here. Still stop the other agents.
+                        hosted.insert(id.to_owned());
+                        continue;
+                    }
+                    idle = false;
                     stopped.insert(id.to_owned());
                 }
             }
@@ -631,6 +644,11 @@ pub async fn stop_agents(
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+        ensure!(
+            hosted.is_empty(),
+            "{} hosted task(s) may still be running. Stop them at the provider",
+            hosted.len()
+        );
         Ok(stopped.len())
     })
     .await
@@ -669,12 +687,16 @@ fn access(config: &RemoteAgentsConfig) -> String {
             "run agents with full access to this computer: any command, any file, and the network"
         }
     };
+    let mut access = access.to_owned();
     if config.acp_full_access && config.max_sandbox != Sandbox::DangerFullAccess {
-        return format!(
-            "{access}. ACP agents, such as Antigravity, can get full access to this computer when approved"
+        access.push_str(
+            ". ACP agents, such as Antigravity, can get full access to this computer when approved",
         );
     }
-    access.to_owned()
+    if config.max_sandbox != Sandbox::ReadOnly && agent_host::cloud_enabled() {
+        access.push_str(". Connected apps can also run hosted tasks in these projects using your cloud subscriptions and provider permissions");
+    }
+    access
 }
 
 #[cfg(test)]

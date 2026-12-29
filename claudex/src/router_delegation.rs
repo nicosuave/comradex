@@ -653,6 +653,12 @@ impl Router {
         let access = registry
             .access(agent)
             .context("Missing original project settings")?;
+        if agent.cloud.is_some() {
+            if access["cloudRoot"] != json!(project) {
+                anyhow::bail!("This cloud agent belongs to a different project directory");
+            }
+            return Ok(());
+        }
         if access["remoteRoot"].is_null() {
             if access["cwd"] == json!(project)
                 && crate::worktree::remote_layout(&project)? == crate::worktree::RemoteLayout::Plain
@@ -1724,8 +1730,8 @@ impl Router {
             let harness: Harness =
                 serde_json::from_value(arguments["harness"].clone()).expect("validated harness");
             if arguments["execution"] == "cloud" {
-                if self.cloud_target(harness).is_err() {
-                    self.finish_agent_call(&id, Err("Cloud delegation is disabled or the selected provider has no configured target".into()));
+                if let Err(error) = self.cloud_target(harness) {
+                    self.finish_agent_call(&id, Err(error.to_string()));
                     return;
                 }
                 self.reserve_spawn(id, harness);
@@ -3081,16 +3087,31 @@ impl Router {
                 .agents
                 .shared
                 .pacing_status(pacing_harness, root, &pool);
+            let cloud_target = match pacing_harness {
+                PacingHarness::Codex => self.cloud_target(Harness::Codex).ok(),
+                PacingHarness::Claude => self.cloud_target(Harness::Claude).ok(),
+                PacingHarness::Acp => None,
+            }
+            .filter(|_| {
+                !self.serves_external
+                    || pending
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|s| s["sandbox"]["type"] != "readOnly")
+            })
+            .map(|(_, _, target)| {
+                if self.serves_external {
+                    "selected project".into()
+                } else {
+                    target.unwrap_or_else(|| "current project".into())
+                }
+            });
             harnesses.push(json!({
                 "harness": name,
                 "available": available,
                 "supported_sandboxes": sandboxes,
                 "supported_approval_policies": approvals,
-                "cloud_target": match pacing_harness {
-                    PacingHarness::Codex => self.cloud_target(Harness::Codex).ok().map(|(_,_,target)|target),
-                    PacingHarness::Claude => self.cloud_target(Harness::Claude).ok().map(|(_,_,target)|target),
-                    _ => None,
-                },
+                "cloud_target": cloud_target,
                 "supports_worktree": true,
                 "supports_notify_parent": true,
                 "pacing": pacing,

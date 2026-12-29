@@ -234,12 +234,12 @@ impl OAuth {
             }
             (&Method::POST, "/oauth/register") => match body(request, MAX_FORM).await {
                 Ok(body) => self.register(&body).await,
-                Err(reply) => reply,
+                Err((status, text)) => plain(status, text),
             },
             (&Method::POST, path @ ("/oauth/authorize" | "/oauth/token" | "/oauth/revoke")) => {
                 let form = match body(request, MAX_FORM).await {
                     Ok(body) => parse_form(&body),
-                    Err(reply) => return reply,
+                    Err((status, text)) => return plain(status, text),
                 };
                 let Some(form) = form else {
                     return invalid("A parameter is repeated");

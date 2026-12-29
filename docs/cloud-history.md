@@ -193,8 +193,8 @@ A reply that still uses the condensed log carries `formatting: "flattened"`,
 including short answers. Check this before copying indented code. Shortened
 prompts and replies also carry `truncated` and `omittedChars`.
 
-With `claude_repo` set, Comradex prefers the original reply from a matching
-local Claude Code import. It first checks live access and matches the session
+When a Claude checkout is available, Comradex prefers the original reply from
+a matching local Claude Code import. It first checks live access and matches the session
 URL, reply order and condensed text. Only assistant messages marked as remote
 are eligible. Local continuations stay private. Without a match, the live log
 remains available. A recognized omission carries `truncated: true` and
@@ -202,15 +202,15 @@ remains available. A recognized omission carries `truncated: true` and
 
 ### Automatic import of shortened Claude replies
 
-With `claude_cli` and a trusted `claude_repo`, automatic import is on by
-default. Set `claude_auto_import = false` to disable it. An explicit external
-reader overrides the native reader. Without a configured repository,
+With `claude_cli`, automatic import is on by default for delegated projects
+and for a trusted `claude_repo`. Set `claude_auto_import = false` to disable it.
+An explicit external reader overrides the native reader. Without a checkout,
 Comradex can still read the condensed log.
 
 When a completed turn contains a shortened reply, Comradex first
 looks for a matching native transcript. On a miss it runs
 `claude --safe-mode --teleport <session-id>` in an empty directory with
-isolated Git metadata. The configured repository supplies its GitHub origin.
+isolated Git metadata. The selected checkout supplies its GitHub origin.
 Git transports are disabled during import. No worktree is added, no source
 files are checked out and the active branch stays unchanged.
 
@@ -258,11 +258,11 @@ codex = "/Users/me/.local/bin/comradex-cloud-history"
 # claude = "/Users/me/.local/bin/cloud-sessions" # optional raw reader override
 codex_cli = "/opt/homebrew/bin/codex"
 claude_cli = "/Users/me/.local/bin/claude"
-claude_repo = "/Users/me/Code/comradex" # trusted checkout for native imports and delegation
 # claude_auto_import = false # disable automatic recovery of shortened replies
 
-# Optional delegation targets. Choose repo or environment for Codex.
-repo = "nicosuave/comradex"
+# Optional fixed targets. Omit these to use the parent project.
+# claude_repo = "/Users/me/Code/comradex"
+# repo = "nicosuave/comradex"
 # environment = "asenvcfg_..."
 
 # All three default to false.
@@ -277,10 +277,12 @@ the Desktop router. Connect a new client after starting the configured host.
 
 ## Delegating hosted work
 
-Set `writable = true` and `delegation = true` and configure a target and
-reader for each provider you use. To allow Remote Control clients to view
-and delegate cloud work, also set `remote_control = true` on the host.
-External MCP sessions are excluded.
+Set `writable = true` and `delegation = true`. Configure `codex` for Codex
+Cloud and `claude_cli` for Claude Code on the web. Leave `repo`, `environment`
+and `claude_repo` unset to use the current project. To allow Remote Control
+clients to view and delegate cloud work, also set `remote_control = true`
+on the host.
+For local stdio and remote HTTP clients, see [External MCP](#external-mcp).
 
 Open a cloud child under its parent to read its history. Send follow-ups
 through the parent using `followup_task`. Standalone sessions stay in the
@@ -293,17 +295,33 @@ access, approval policy `never` and no disabled plugins can use the following `s
 {
   "harness": "codex",
   "execution": "cloud",
-  "repo": "nicosuave/comradex",
   "model": "gpt-6.3-astra",
   "message": "Review the latest pushed changes and report findings.",
   "idempotency_key": "review-pushed-changes"
 }
 ```
 
-`repo` checks the configured Codex slug. It cannot change the destination.
-Omit it for saved environments and for `harness: "claude"`. Claude uses
-the pushed branch of `claude_repo`. Comradex passes model and effort flags
-to the CLI, but the launch receipt does not confirm the effective model.
+Desktop finds the Git checkout containing the parent’s working directory,
+including subdirectories and linked worktrees. The checkout needs one GitHub
+`origin` over HTTPS or SSH. If Comradex cannot identify the project, the launch
+stops before it sends the prompt. The cloud configuration’s `cwd` is only for
+display.
+
+- **Codex** receives the GitHub repository name. The hosted environment chooses
+  the checkout. It does not receive your local branch or uncommitted changes.
+  To select a different repo, pass `"repo": "owner/name"` to `spawn_agent`.
+- **Claude** starts from the checkout’s clean, named branch. Push or synchronize
+  the branch first. A GitHub name alone can only confirm the current
+  checkout’s origin.
+- Both providers accept an absolute checkout path as `repo`. Follow-ups and
+  recovery stay with the original cloud session if the parent changes projects.
+
+To pin a destination across projects, set `repo` or `environment` for Codex,
+or `claude_repo` for Claude. Omit the tool’s `repo` argument for pinned targets.
+A matching Codex repository name is also accepted. A task cannot override a pin.
+
+Comradex passes model and effort flags to the CLI, but the launch receipt
+does not confirm the effective model.
 Codex uses the hosted checkout for the selected repository or environment.
 Comradex never pushes a commit. Confirm the revision in the result when an
 exact checkout matters.
@@ -339,6 +357,48 @@ using a different key. Cancellation during submission can leave remote work
 running, especially on Claude. Verify it in the provider session.
 Review patches in the cloud history before applying any changes locally.
 Hosted Antigravity sessions have no supported ACP transport in agy 1.6.1.
+
+## External MCP
+
+Desktop and external MCP share the same cloud settings. Set `writable = true`
+and `delegation = true` in the daemon’s cloud TOML file. Restart the service
+and reconnect clients to refresh their tools.
+This applies to local stdio and to authenticated HTTP clients for configured
+projects, including clients already authorized. Read-only sessions cannot
+launch hosted work. Remote Control has its own setting.
+
+This grants access to the configured provider accounts and consumes their
+quota. Cloud tasks run with the provider’s permissions. Local sandbox and
+approval settings govern local execution. Review provider access before
+enabling this option.
+
+Use `spawn_agent` with `execution` set to `cloud`. For example, a remote client
+can send this request for a repository inside a project named `code`.
+
+```json
+{
+  "name": "review",
+  "project": "code",
+  "repository": "website",
+  "execution": "cloud",
+  "harness": "claude",
+  "model": "opus",
+  "message": "Review the latest pushed commit without making changes."
+}
+```
+
+Use `"harness": "codex"` and a Codex model for Codex Cloud. Local clients
+omit `project` and use their workspace. Omit `repository` when the workspace
+or project is already a Git checkout. For a collection, supply a direct
+checkout name. MCP clients cannot pass Desktop’s `repo` override, a local
+path, `show_in_codex: true`, `isolation`, `sandbox` or `approval_policy`.
+A configured repository pin must match the checkout. Saved Codex environments
+are unavailable over external MCP.
+
+Use the same task and agent names for results, reads and follow-ups.
+On restart, Comradex resumes observing the hosted session. Provider approval
+requests must be answered there. Stop active Claude work in Claude Code on
+the web. Disconnecting an MCP client does not cancel provider work.
 
 ## History behavior and limits
 

@@ -66,6 +66,12 @@ show it, so Comradex declines it there.
 
 In Antigravity, the call runs in the background and returns the report.
 
+### Provider-hosted tasks
+
+[Enabling cloud delegation](cloud-history.md#external-mcp) for Desktop also
+lets local and remote MCP clients run Codex or Claude tasks on the provider’s
+servers. Ask explicitly for cloud execution. Local execution remains the default.
+
 ### Optional Claude Code events
 
 Claude Code already delivers task reports. To also hear when **any** agent in
@@ -133,7 +139,7 @@ website = "/Users/me/Code/website"
 `projects` names the folders that agents may be started in. `max_sandbox` and
 `approvals` work as in the plugin and default to the values above.
 
-When a chat uses remote MCP to start an agent in a Git repository, Comradex
+When a chat uses remote MCP to start a local agent in a Git repository, Comradex
 creates a detached worktree for that agent on your computer.
 For a project containing several checkouts, pass the checkout name as
 `repository` to `spawn_agent`. For example, if `code` points to a directory
@@ -190,7 +196,8 @@ own. `comradex remote-agents` lists the connected apps.
 
 If a login or the owner key may have leaked, run
 `comradex remote-agents --revoke-all`. It disconnects every app, stops the agents
-they started and replaces the owner key. If you changed `projects` since the
+they started locally and replaces the owner key. Check provider-hosted sessions
+separately and stop any remaining work at the provider. If you changed `projects` since the
 service started, run `comradex service restart` too.
 
 Restart the service for a change to these settings to take effect. Agents then

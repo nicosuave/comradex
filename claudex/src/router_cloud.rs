@@ -101,6 +101,7 @@ pub(super) fn is_cloud(p: &Value) -> bool {
 
 #[derive(Clone)]
 pub(super) struct Entry {
+    claude_checkout: Option<PathBuf>,
     principal: Option<String>,
     native: String,
     pub(super) row: Value,
@@ -108,7 +109,7 @@ pub(super) struct Entry {
 
 #[derive(Clone, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Config {
+pub(crate) struct Config {
     pub(super) cwd: PathBuf,
     pub(super) codex: Option<PathBuf>,
     pub(super) codex_cli: Option<PathBuf>,
@@ -139,6 +140,15 @@ pub(super) fn config_path() -> Option<PathBuf> {
 }
 
 impl Config {
+    pub(super) fn delegation_enabled(&self) -> bool {
+        self.writable && self.delegation
+    }
+
+    pub(crate) fn for_external_mcp() -> Option<Self> {
+        let cfg = History::configured(false)?.config;
+        cfg.delegation_enabled().then_some(cfg)
+    }
+
     async fn identity(&self) -> Result<String> {
         let path = self
             .codex
@@ -279,8 +289,13 @@ impl Config {
             );
         }
         ensure!(
-            cfg.claude_auto_import != Some(true) || cfg.auto_import(),
-            "claude_auto_import requires claude_cli and claude_repo without an external reader"
+            cfg.claude_auto_import != Some(true)
+                || cfg.auto_import()
+                || (cfg.writable
+                    && cfg.delegation
+                    && cfg.claude.is_none()
+                    && cfg.claude_cli.is_some()),
+            "claude_auto_import requires claude_cli and a checkout or delegation without an external reader"
         );
         cfg.aliases = desktop::Aliases::open(path)?;
         Ok(cfg)
@@ -340,6 +355,10 @@ impl History {
         agent.decorate(&mut row);
         row["canAcceptDirectInput"] = json!(false);
         Some(Entry {
+            claude_checkout: match &run.project {
+                Some(crate::delegation::CloudProject::Claude(root)) => Some(root.clone()),
+                _ => None,
+            },
             principal: run.principal.clone(),
             native: run.session.clone(),
             row,
@@ -415,6 +434,9 @@ impl History {
                 .clone()
         };
         let mut config = self.config.clone();
+        if let Some(root) = entry.claude_checkout {
+            config.claude_repo = Some(root);
+        }
         if let Err(failure) = config.bind_account(entry.principal.as_deref()) {
             let _ = client.try_send(error(rpc_id, failure.to_string()));
             return;
@@ -679,6 +701,7 @@ fn catalog_rows(config: &Config, provider: Provider, body: &Value) -> Vec<Entry>
             row["sessionId"] = json!(alias);
         }
         rows.push(Entry {
+            claude_checkout: None,
             principal: None,
             native: id.to_owned(),
             row,

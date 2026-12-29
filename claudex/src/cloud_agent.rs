@@ -1,7 +1,7 @@
 //! Hosted children share the parent's task tree, admission guards and wake
 //! mailbox. Provider threads never enter the local harness dispatch table.
 use super::*;
-use crate::delegation::CloudRun;
+use crate::delegation::{CloudProject, CloudRun};
 use anyhow::{bail, ensure};
 use cloud::{Config, Provider, ops};
 use sha2::{Digest, Sha256};
@@ -142,8 +142,20 @@ fn followup_text(queued: &mut Vec<String>, message: &str, drain: bool) -> Result
     Ok(text)
 }
 
-fn check_access(snapshot: &Value) -> Result<()> {
+fn check_access(snapshot: &Value, external: bool) -> Result<()> {
     let permissions = delegation::permissions(snapshot)?;
+    if external {
+        // The operator grants hosted execution separately from local command
+        // permissions. Only a direct MCP request can exercise that grant.
+        ensure!(
+            matches!(
+                permissions["sandbox"]["type"].as_str(),
+                Some("workspaceWrite" | "dangerFullAccess")
+            ) && snapshot["remoteProject"].is_boolean(),
+            "Cloud delegation is disabled for this MCP session"
+        );
+        return Ok(());
+    }
     ensure!(
         permissions["sandbox"]["type"] == "dangerFullAccess"
             && permissions["approvalPolicy"] == "never"
@@ -157,44 +169,73 @@ fn check_access(snapshot: &Value) -> Result<()> {
     Ok(())
 }
 
+async fn launch_target(
+    cfg: &mut Config,
+    provider: Provider,
+    fixed: Option<String>,
+    external: bool,
+    cwd: Option<&Path>,
+    requested: Option<&str>,
+) -> Result<(String, Option<CloudProject>)> {
+    if !external && let Some(pin) = fixed {
+        return Ok((pin, None));
+    }
+    let cwd = cwd.context("Missing parent directory")?;
+    let (slug, project) = ops::resolve_project(cfg, provider, cwd, requested).await?;
+    // MCP project selection and a configured pin must agree. Never send
+    // another project's prompt to a fixed destination as a fallback.
+    if let Some(pin) = fixed {
+        let matches = match &project {
+            CloudProject::Codex => pin.eq_ignore_ascii_case(&slug),
+            CloudProject::Claude(root) => pin == format!("repo/{}", root.display()),
+        };
+        ensure!(
+            matches,
+            "Selected MCP project does not match the configured cloud target"
+        );
+        return Ok((pin, None));
+    }
+    Ok((slug, Some(project)))
+}
+
 impl Router {
-    pub(super) fn cloud_target(&self, harness: Harness) -> Result<(Config, Provider, String)> {
+    pub(super) fn cloud_target(
+        &self,
+        harness: Harness,
+    ) -> Result<(Config, Provider, Option<String>)> {
         let cfg = &self
             .cloud
             .as_ref()
             .context("Cloud sessions are not configured")?
             .config;
         ensure!(
-            cfg.delegation
-                && cfg.writable
-                && (!self.is_remote_client || cfg.remote_control)
-                && !self.serves_external,
+            cfg.delegation_enabled() && (!self.is_remote_client || cfg.remote_control),
             "Cloud delegation is disabled"
+        );
+        ensure!(
+            !self.serves_external || harness != Harness::Codex || cfg.environment.is_none(),
+            "MCP cloud delegation requires a GitHub project instead of a saved Codex environment"
         );
         let (provider, target) = match harness {
             Harness::Codex => (
                 Provider::Codex,
-                if let Some(repo) = &cfg.repo {
-                    repo.clone()
-                } else {
-                    format!(
-                        "environment/{}",
-                        cfg.environment
-                            .as_deref()
-                            .context("Configure a Codex cloud repo or environment")?
-                    )
-                },
+                cfg.repo.clone().or_else(|| {
+                    cfg.environment
+                        .as_ref()
+                        .map(|id| format!("environment/{id}"))
+                }),
             ),
             Harness::Claude => {
                 ensure!(
                     cfg.claude_cli.is_some(),
                     "Configure the signed-in Claude Code CLI"
                 );
-                let repo = cfg
-                    .claude_repo
-                    .as_deref()
-                    .context("Configure claude_repo")?;
-                (Provider::Claude, format!("repo/{}", repo.display()))
+                (
+                    Provider::Claude,
+                    cfg.claude_repo
+                        .as_ref()
+                        .map(|repo| format!("repo/{}", repo.display())),
+                )
             }
             Harness::Acp => bail!("Hosted ACP is unavailable"),
         };
@@ -205,15 +246,45 @@ impl Router {
         Ok((cfg.clone(), provider, target))
     }
 
+    // Never resolve a new checkout on resume. A fixed target remains a constraint,
+    // including for agents saved by versions that required one.
+    fn cloud_run_config(&self, agent: &Agent) -> Result<(Config, Provider)> {
+        let run = agent.cloud.as_ref().context("Missing cloud session")?;
+        let (mut cfg, provider, fixed) = self.cloud_target(agent.harness)?;
+        match (&run.project, fixed, provider) {
+            (None, Some(target), _) if target == run.target => {}
+            (Some(CloudProject::Codex), None, Provider::Codex) => {
+                cfg.repo = Some(run.target.clone())
+            }
+            (Some(CloudProject::Claude(root)), None, Provider::Claude) => {
+                cfg.claude_repo = Some(root.clone())
+            }
+            _ => bail!("The configured cloud target has changed"),
+        }
+        cfg.bind_account(run.principal.as_deref())?;
+        Ok((cfg, provider))
+    }
+
     pub(super) fn launch_cloud(&mut self, call: String, mut agent: Agent, snapshot: Value) {
         let pending = &self.agents.pending[&call];
         let validation = (|| {
-            check_access(&snapshot)?;
+            if self.serves_external {
+                ensure!(
+                    agent.is_external()
+                        && pending.snapshot.is_some()
+                        && snapshot["cloudRoot"].is_string()
+                        && pending.arguments.get("repo").is_none(),
+                    "Cloud work must be requested directly from the selected MCP project"
+                );
+            }
+            check_access(&snapshot, self.serves_external)?;
             let (cfg, provider, target) = self.cloud_target(agent.harness)?;
-            if let Some(requested) = pending.arguments["repo"].as_str() {
+            if target.is_some()
+                && let Some(requested) = pending.arguments["repo"].as_str()
+            {
                 ensure!(
                     provider == Provider::Codex && cfg.repo.as_deref() == Some(requested),
-                    "Requested repository does not match the configured Codex cloud target"
+                    "Requested repository does not match the configured cloud target"
                 );
             }
             Ok::<_, anyhow::Error>((
@@ -223,18 +294,16 @@ impl Router {
                 self.events.clone().context("Cloud router unavailable")?,
             ))
         })();
-        let (cfg, provider, target, events) = match validation {
+        let (mut cfg, provider, target, events) = match validation {
             Ok(ok) => ok,
             Err(e) => {
                 self.finish_agent_call(&call, Err(e.to_string()));
                 return;
             }
         };
-        // Desktop requests children under their parent's working directory.
-        // This is display metadata only. The launch target stays provider-owned.
-        agent.thread["cwd"] = snapshot["cwd"]
-            .as_str()
-            .map_or_else(|| json!(cfg.cwd), |cwd| json!(cwd));
+        // Display under the parent even when the caller explicitly selects another project.
+        let cwd = snapshot["cwd"].as_str().map(PathBuf::from);
+        agent.thread["cwd"] = json!(cwd.as_ref().unwrap_or(&cfg.cwd));
         let args = pending.arguments.clone();
         if provider == Provider::Claude {
             self.agents.pending.get_mut(&call).unwrap().deadline =
@@ -264,7 +333,21 @@ impl Router {
         }
         self.agents.cloud_submissions.insert(call.clone(), None);
         // The provider's acknowledgement binds this task to a unique thread.
+        let external = self.serves_external;
         tokio::spawn(async move {
+            let target = match launch_target(
+                &mut cfg,
+                provider,
+                target,
+                external,
+                cwd.as_deref(),
+                args["repo"].as_str(),
+            )
+            .await
+            {
+                Ok(target) => target,
+                Err(error) => return answer(events, call, Err(error)).await,
+            };
             let result = ops::start(
                 &cfg,
                 provider,
@@ -307,18 +390,29 @@ impl Router {
             self.agent_limit(&self.agents.pending[call].parent),
             agent.harness,
         );
-        check_access(&snap)?;
-        let (mut cfg, provider, target) = self.cloud_target(agent.harness)?;
-        cfg.bind_account(
-            agent
-                .cloud
+        if self.serves_external {
+            ensure!(
+                self.agents.pending[call].parent == agent.parent
+                    && self.agents.pending[call].snapshot.is_some()
+                    && agent.is_external(),
+                "Only the owning MCP session can control hosted work"
+            );
+            let access = agent
+                .access
                 .as_ref()
-                .and_then(|run| run.principal.as_deref()),
-        )?;
-        ensure!(
-            agent.cloud.as_ref().is_some_and(|run| run.target == target),
-            "The configured cloud target has changed"
-        );
+                .context("Missing MCP project settings")?;
+            ensure!(
+                access["remoteProject"] == snap["remoteProject"]
+                    && access["cloudRoot"]
+                        == json!(
+                            Path::new(snap["cwd"].as_str().context("Missing project")?)
+                                .canonicalize()?
+                        ),
+                "This cloud agent belongs to another project"
+            );
+        }
+        check_access(&snap, self.serves_external)?;
+        let (cfg, provider) = self.cloud_run_config(agent)?;
         Ok((
             cfg,
             provider,
@@ -431,7 +525,7 @@ impl Router {
                     agent,
                     result,
                     provider,
-                    run.target,
+                    (run.target, run.project),
                     digest(&cfg.logged_prompt(provider, &text)),
                     reader_name(&cfg, provider),
                     previous,
@@ -445,10 +539,9 @@ impl Router {
         let run = agent.cloud.as_ref().unwrap();
         let validation = (|| {
             ensure!(agent.running(), "Agent has no active cloud turn");
-            let (mut cfg, provider, target) = self.cloud_target(agent.harness)?;
-            cfg.bind_account(run.principal.as_deref())?;
+            let (cfg, provider) = self.cloud_run_config(agent)?;
             ensure!(
-                provider == Provider::Codex && target == run.target,
+                provider == Provider::Codex,
                 "Cannot interrupt this hosted agent here. Use the provider's session controls"
             );
             Ok::<_, anyhow::Error>((
@@ -800,6 +893,7 @@ impl Router {
 
     pub(super) fn recover_cloud_agent(&mut self, agent: &Agent, retry: bool) {
         if !agent.running()
+            || self.serves_external != agent.serves_external()
             || self.agents.cloud_tasks.contains_key(&agent.id)
             || self.cloud_target(agent.harness).is_err()
         {
@@ -818,24 +912,17 @@ impl Router {
     }
 
     fn observe_cloud(&mut self, agent: &Agent) {
-        let (Ok((mut cfg, provider, target)), Some(events), Some(run)) = (
-            self.cloud_target(agent.harness),
-            self.events.clone(),
-            agent.cloud.clone(),
-        ) else {
+        let (Some(events), Some(run)) = (self.events.clone(), agent.cloud.clone()) else {
             return;
         };
-        if run.target != target {
-            self.observation_failed(
-                &agent.id,
-                "Cloud target changed. Restore the original configuration",
-            );
-            return;
-        }
-        if let Err(error) = cfg
-            .bind_account(run.principal.as_deref())
-            .and_then(|_| check_reader(&run, &cfg, provider))
-        {
+        let (cfg, provider) = match self.cloud_run_config(agent) {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.observation_failed(&agent.id, &error.to_string());
+                return;
+            }
+        };
+        if let Err(error) = check_reader(&run, &cfg, provider) {
             self.observation_failed(&agent.id, &error.to_string());
             return;
         }
@@ -883,7 +970,7 @@ async fn submit_result(
     mut agent: Agent,
     result: Result<Value>,
     provider: Provider,
-    target: String,
+    (target, project): (String, Option<CloudProject>),
     prompt_digest: String,
     reader: &str,
     previous: Option<String>,
@@ -907,6 +994,7 @@ async fn submit_result(
         agent.thread["name"] = json!(agent.name);
     }
     agent.cloud = Some(CloudRun {
+        project,
         principal: None,
         session,
         target,
@@ -1195,6 +1283,273 @@ esac"#,path.display())).unwrap();
 
     fn spawn() -> Value {
         json!({"execution":"cloud","repo":"org/repo","harness":"codex","model":"gpt-test","message":"review","idempotency_key":"once"})
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn checkout(dir: &Path, origin: &str) -> PathBuf {
+        let root = dir.join("project");
+        git(dir, &["init", "-b", "main", "project"]);
+        git(&root, &["commit", "--allow-empty", "-m", "initial"]);
+        git(&root, &["remote", "add", "origin", origin]);
+        root.canonicalize().unwrap()
+    }
+
+    #[tokio::test]
+    async fn cloud_agent_codex_uses_linked_worktree_and_keeps_target_after_reconnect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = checkout(tmp.path(), "https://github.com/org/repo.git");
+        git(&root, &["worktree", "add", "--detach", "../linked"]);
+        let nested = tmp.path().join("linked/src");
+        fs::create_dir(&nested).unwrap();
+        let (mut r, mut out, mut input, _rx) = setup(tmp.path());
+        r.cloud.as_mut().unwrap().config.repo = None;
+        r.agents.snapshots.get_mut("p").unwrap()["cwd"] = json!(nested);
+        let mut args = spawn();
+        args.as_object_mut().unwrap().remove("repo");
+        call(&mut r, "spawn_agent", args);
+        pump(&mut r, &mut input).await;
+        let reply = out.try_recv().unwrap();
+        assert_eq!(reply["result"]["success"], true, "{reply}");
+        let child = Provider::Codex.public_id(ID);
+        assert_eq!(
+            r.agents.registry.agents[&child].thread["cwd"],
+            json!(nested)
+        );
+        assert!(r.cloud.as_ref().unwrap().config.repo.is_none());
+        r.stop_agents();
+        drop(r);
+
+        git(
+            &root,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@github.com:other/project.git",
+            ],
+        );
+        let (mut r, mut out, mut input, _rx) = setup(tmp.path());
+        r.cloud.as_mut().unwrap().config.repo = None;
+        r.recover_agents();
+        while r.agents.registry.agents[&child].running() {
+            pump(&mut r, &mut input).await;
+        }
+        call(
+            &mut r,
+            "followup_task",
+            json!({"agent_id":child,"message":"again"}),
+        );
+        pump(&mut r, &mut input).await;
+        let reply = out.try_recv().unwrap();
+        assert_eq!(reply["result"]["success"], true, "{reply}");
+        let saved = Registry::open(tmp.path().join("agents")).unwrap();
+        let agent = &saved.agents[&child];
+        assert_eq!(agent.cloud.as_ref().unwrap().target, "org/repo");
+        assert_eq!(agent.turn_id.as_deref(), Some("t2"));
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("next")).unwrap(),
+            "again"
+        );
+        r.cloud.as_mut().unwrap().config.repo = Some("different/pin".into());
+        assert!(r.cloud_run_config(agent).is_err());
+    }
+
+    #[tokio::test]
+    async fn cloud_agent_claude_launches_from_selected_pushed_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = checkout(tmp.path(), "git@github.com:org/claude-project.git");
+        let nested = root.join("nested");
+        fs::create_dir(&nested).unwrap();
+        // Serve the fixture's pushed refs locally, without a network connection.
+        let remote = tmp.path().join("upstream.git");
+        git(&root, &["clone", "--bare", ".", remote.to_str().unwrap()]);
+        git(&root, &["config", "ssh.variant", "ssh"]);
+        git(
+            &root,
+            &[
+                "config",
+                "core.sshCommand",
+                &format!(
+                    "sh -c 'exec git upload-pack \"$1\"' fixture \"{}\"",
+                    remote.display()
+                ),
+            ],
+        );
+        let script = tmp.path().join("claude");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+set -eu
+case "$1" in
+  --help) echo '--cloud description' ;;
+  --setting-sources)
+    test "$2" = user
+    case "$3" in --cloud=*) ;; *) exit 2 ;; esac
+    pwd -P > '{}/launched'
+    printf 'Created cloud session: test\nView: https://claude.ai/code/session_project\n' ;;
+  *) exit 3 ;;
+esac"#,
+                tmp.path().display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let (mut r, mut out, mut input, _rx) = setup(tmp.path());
+        r.cloud.as_mut().unwrap().config.claude_cli = Some(script);
+        r.agents.snapshots.get_mut("p").unwrap()["cwd"] = json!(nested);
+        let args =
+            json!({"execution":"cloud","harness":"claude","model":"opus","message":"review"});
+        fs::write(root.join("untracked"), "local only").unwrap();
+        call(&mut r, "spawn_agent", args.clone());
+        pump(&mut r, &mut input).await;
+        let reply = out.try_recv().unwrap();
+        assert!(reply.to_string().contains("clean checkout"), "{reply}");
+        fs::remove_file(root.join("untracked")).unwrap();
+        call(&mut r, "spawn_agent", args);
+        pump(&mut r, &mut input).await;
+        let reply = out.try_recv().unwrap();
+        assert_eq!(reply["result"]["success"], true, "{reply}");
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("launched"))
+                .unwrap()
+                .trim(),
+            root.to_str().unwrap()
+        );
+        let saved = Registry::open(tmp.path().join("agents")).unwrap();
+        let child = Provider::Claude.public_id("session_project");
+        let agent = &saved.agents[&child];
+        let run = agent.cloud.as_ref().unwrap();
+        assert_eq!(run.target, "org/claude-project");
+        assert_eq!(
+            run.verified_head.as_ref().unwrap(),
+            &git(&root, &["rev-parse", "HEAD"])
+        );
+        assert!(r.cloud.as_ref().unwrap().config.claude_repo.is_none());
+        assert_eq!(r.cloud_run_config(agent).unwrap().0.claude_repo, Some(root));
+    }
+
+    #[tokio::test]
+    async fn cloud_agent_project_overrides_and_invalid_origins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        let mut cfg = Config::default();
+        let root = checkout(cwd, "ssh://git@github.com/owner/demo.git");
+        for provider in [Provider::Claude, Provider::Codex] {
+            assert!(
+                ops::resolve_project(&mut cfg, provider, cwd, None)
+                    .await
+                    .is_err()
+            );
+            let (target, _) = ops::resolve_project(&mut cfg, provider, cwd, root.to_str())
+                .await
+                .unwrap();
+            assert_eq!(target, "owner/demo");
+        }
+        assert!(
+            ops::resolve_project(&mut cfg, Provider::Claude, &root, Some("other/name"))
+                .await
+                .is_err()
+        );
+        ops::resolve_project(&mut cfg, Provider::Codex, cwd, Some("other/name"))
+            .await
+            .unwrap();
+        assert_eq!(cfg.repo.as_deref(), Some("other/name"));
+        for url in [
+            "https://example.com/org/repo.git",
+            "https://github.com/org/../repo",
+            "https://user@github.com/org/repo",
+            "https://github.com/org/repo?extra",
+        ] {
+            git(&root, &["remote", "set-url", "origin", url]);
+            let error = ops::resolve_project(&mut cfg, Provider::Codex, &root, None)
+                .await
+                .unwrap_err();
+            assert!(!error.to_string().contains(url));
+        }
+        git(
+            &root,
+            &["remote", "set-url", "origin", "https://github.com/org/repo"],
+        );
+        git(
+            &root,
+            &[
+                "remote",
+                "set-url",
+                "--add",
+                "origin",
+                "git@github.com:org/two.git",
+            ],
+        );
+        assert!(
+            ops::resolve_project(&mut cfg, Provider::Claude, &root, None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "starts one hosted task per provider in COMRADEX_TEST_PROJECT"]
+    async fn cloud_agent_live_parent_project() {
+        let cfg = Config::load(cloud::config_path().unwrap()).unwrap();
+        assert!(cfg.writable && cfg.delegation);
+        assert!(cfg.repo.is_none() && cfg.environment.is_none() && cfg.claude_repo.is_none());
+        let cwd = std::env::var("COMRADEX_TEST_PROJECT").unwrap();
+        let expected = std::env::var("COMRADEX_TEST_REPO").unwrap();
+        for (harness, model) in [("codex", "gpt-6.3-astra"), ("claude", "opus")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut r, mut out, mut input, _rx) = setup(tmp.path());
+            r.cloud = Some(cloud::History::new(cfg.clone()));
+            r.agents.snapshots.get_mut("p").unwrap()["cwd"] = json!(cwd);
+            call(
+                &mut r,
+                "spawn_agent",
+                json!({
+                    "execution":"cloud", "harness":harness, "model":model,
+                    "message":"Connectivity test. No tools, file access or edits. Reply only PROJECT_OK."
+                }),
+            );
+            tokio::time::timeout(Duration::from_secs(240), async {
+                loop {
+                    let Some(Input::CloudAgent(event)) = input.recv().await else {
+                        panic!("Missing cloud event for {harness}");
+                    };
+                    r.cloud_agent_event(*event);
+                    if let Ok(reply) = out.try_recv() {
+                        assert_eq!(reply["result"]["success"], true, "{reply}");
+                    }
+                    let Some(agent) = r.agents.registry.agents.values().next() else {
+                        continue;
+                    };
+                    assert!(!observation_lost(agent));
+                    assert_eq!(agent.cloud.as_ref().unwrap().target, expected);
+                    if !agent.running() {
+                        assert_eq!(agent.report.as_deref(), Some("PROJECT_OK"));
+                        eprintln!("{harness} returned PROJECT_OK for {expected}");
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("Check the hosted session before retrying");
+        }
     }
 
     #[tokio::test]
@@ -1632,6 +1987,7 @@ esac"#,
 
     fn register_completed(r: &mut Router, harness: Harness, session: &str) -> String {
         let (_, provider, target) = r.cloud_target(harness).unwrap();
+        let target = target.unwrap();
         let child = provider.public_id(session);
         let agent: Agent = serde_json::from_value(json!({
             "id":child, "parent":"p","root":"p","harness":harness,"name":"test",
